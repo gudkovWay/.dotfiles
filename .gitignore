@@ -48,3 +48,5 @@ config/fish/conf.d/zai.fish
 config/OpenRGB/logs/
 config/OpenRGB/Configuration.json
 config/gtk-3.0/bookmarks
+config/quickshell/scripts/bin/
+*.qslog

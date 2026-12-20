@@ -1,0 +1,976 @@
+import QtQuick
+import QtQuick.Effects
+import Quickshell
+import Quickshell.Io
+import Quickshell.Services.Mpris
+import qs.config
+import qs.components
+import qs.services
+
+// Super+M: now playing on a drop shade. The blurred cover fills the shade,
+// the visualizer runs along its bottom edge, the current lyric line sits under the title
+Scope {
+    id: root
+
+    readonly property var players: Players.music
+    readonly property MprisPlayer player: Players.current
+    readonly property bool isTmus: Tmus.isTmusPlayer(player)
+    readonly property bool canLikeTmus: isTmus && Tmus.trackId !== ""
+    readonly property bool canLikeSpotify: SpotifyLike.known && player === SpotifyLike.player
+    readonly property bool trackLiked: canLikeTmus
+        ? Tmus.ratingOf(Tmus.trackId) === "liked"
+        : (canLikeSpotify && SpotifyLike.liked)
+    readonly property bool hasTrack: !!player && !!player.trackTitle
+    readonly property real length: player?.length ?? 0
+    readonly property bool seekable: (player?.canSeek ?? false) && (player?.positionSupported ?? false) && length > 0
+    readonly property string art: Art.local(player?.trackArtUrl ?? "")
+    readonly property string lyric: Lyrics.player === player ? (Lyrics.lines[Lyrics.index]?.text ?? "") : ""
+    readonly property bool canSetVolume: (player?.volumeSupported ?? false) && (player?.canControl ?? false)
+    readonly property real volume: Math.max(0, Math.min(1, canSetVolume ? (player?.volume ?? 0) : 0))
+    readonly property bool muted: volume === 0
+    property real restoreVolume: 0.5
+
+    function setVolume(value, dragging = false) {
+        if (!canSetVolume)
+            return;
+
+        const next = Math.max(0, Math.min(1, value));
+        const changed = Math.abs(next - volume) >= 0.005;
+        const tick = dragging ? Math.round(next * 20) !== Math.round(volume * 20) : changed;
+        if (next !== player.volume)
+            player.volume = next;
+        if (tick)
+            Sfx.play("slide", 45);
+    }
+
+    function toggleMute() {
+        if (!canSetVolume)
+            return;
+
+        if (muted) {
+            player.volume = restoreVolume;
+        } else {
+            restoreVolume = volume;
+            player.volume = 0;
+        }
+    }
+
+    // Black and white along with a B&W, Invertible or bw-mode wallpaper
+    property real gray: Accent.mono ? 1 : 0
+    Behavior on gray { NumberAnimation { duration: 600; easing.type: Easing.InOutQuad } }
+
+    property bool wantOpen: false
+    property bool dropVisible: false
+    readonly property bool dropOpen: dropLoader.item?.open ?? false
+    readonly property bool dropLanded: dropLoader.item?.landed ?? false
+
+    property real musicResponse: dropOpen && dropLanded && hasTrack && (player?.isPlaying ?? false) ? 1 : 0
+    Behavior on musicResponse { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    readonly property real glowPulse: dropVisible && musicResponse > 0
+        ? Math.min(1, Cava.bass * 0.85 + Cava.level * 0.25) * musicResponse
+        : 0
+
+    // MprisPlayer.position is computed on read, so it is sampled
+    property real position: 0
+    property real seekPreview: -1
+    readonly property real displayedPosition: seekPreview >= 0 ? seekPreview * length : position
+
+    // Список tmus (очередь/поиск/библиотека) заменяет плеер в центре шторки
+    property bool queue: false
+
+    function sync() {
+        position = player?.position ?? 0;
+    }
+
+    function seekTo(frac) {
+        if (!seekable)
+            return;
+        position = Math.max(0, Math.min(1, frac)) * length;
+        player.position = position;
+    }
+
+    function fmt(s) {
+        s = Math.max(0, Math.floor(s));
+        const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = String(s % 60).padStart(2, "0");
+        return h ? h + ":" + String(m).padStart(2, "0") + ":" + sec : m + ":" + sec;
+    }
+
+    onPlayerChanged: {
+        restoreVolume = 0.5;
+        seekPreview = -1;
+        sync();
+    }
+
+    function focusActiveSurface() {
+        const d = dropLoader.item;
+        if (!d || !d.open)
+            return;
+        if (root.queue)
+            d.tmusView.forceActiveFocus();
+        else
+            d.keysItem.forceActiveFocus();
+    }
+
+    function openListTab(tabName) {
+        if (root.dropOpen && root.queue && Tmus.tab === tabName) {
+            dropLoader.item?.toggle();
+            return;
+        }
+        Tmus.tab = tabName;
+        root.sync();
+        root.queue = true;
+        if (!root.dropOpen) {
+            root.wantOpen = true;
+            dropLoader.item?.toggle();
+        }
+        Qt.callLater(root.focusActiveSurface);
+    }
+
+    onQueueChanged: Qt.callLater(root.focusActiveSurface)
+
+    IpcHandler {
+        target: "mediashade"
+
+        function toggle(): void {
+            root.sync();
+            if (!root.dropOpen)
+                root.wantOpen = true;
+            dropLoader.item?.toggle();
+        }
+        // Super+Alt+M: тот же экран, сразу со списком tmus (повторное нажатие закрывает)
+        function queue(): void {
+            root.openListTab("queue");
+        }
+        function library(): void {
+            root.openListTab("library");
+        }
+        // Диагностика без визуального осмотра
+        function state(): string {
+            const tv = dropLoader.item?.tmusView;
+            return JSON.stringify({
+                open: root.dropOpen, queue: root.queue, hasTrack: root.hasTrack,
+                title: root.player?.trackTitle ?? "", tab: Tmus.tab,
+                queueIndex: Tmus.queueIndex,
+                queueRows: Tmus.queue.length, libraryRows: Tmus.library.length,
+                tracks: Tmus.playlistTracks.length,
+                scrollOffset: Math.round(tv?.scrollOffset ?? 0),
+                queueScrollManual: tv?.queueScrollManual ?? false,
+                playingInView: tv?.playingInView ?? false,
+                error: Tmus.lastError
+            });
+        }
+    }
+
+    Timer {
+        interval: 250
+        repeat: true
+        running: root.dropOpen && (root.player?.isPlaying ?? false)
+        onTriggered: root.sync()
+    }
+
+    Connections {
+        target: root.player
+        function onPositionChanged() { root.sync(); }
+        function onPostTrackChanged() {
+            root.seekPreview = -1;
+            root.sync();
+        }
+    }
+
+    property bool keepLoaded: false
+    onWantOpenChanged: {
+        if (wantOpen) {
+            shadeCool.stop();
+            keepLoaded = true;
+        }
+    }
+    Timer {
+        id: shadeCool
+        interval: 2000
+        onTriggered: if (!root.wantOpen && !root.dropVisible) root.keepLoaded = false
+    }
+
+    LazyLoader {
+        id: dropLoader
+        active: root.wantOpen || root.dropVisible || root.keepLoaded
+
+        DropShade {
+            id: drop
+
+            readonly property alias tmusView: tmusView
+            readonly property alias keysItem: keys
+
+            namespace: "mediashade"
+            followMotion: true
+            onOpenChanged: {
+                Sfx.play(open ? "open" : "close");
+                if (open) {
+                    if (root.isTmus)
+                        Tmus.refreshRatings();
+                    Qt.callLater(root.focusActiveSurface);
+                } else {
+                    root.queue = false;
+                }
+            }
+            onVisibleChanged: {
+                if (visible) {
+                    shadeCool.stop();
+                    root.keepLoaded = true;
+                } else {
+                    shadeCool.restart();
+                    root.wantOpen = false;
+                }
+                root.dropVisible = visible;
+            }
+            Component.onCompleted: root.dropVisible = visible
+            Component.onDestruction: root.dropVisible = false
+
+        // Blurred cover over the whole shade; bigger than it, so the blur doesn't darken the edges
+        Item {
+            anchors.fill: parent
+            opacity: root.hasTrack ? 0.55 : 0
+            visible: drop.visible && opacity > 0
+            layer.enabled: root.gray > 0
+            layer.effect: MultiEffect { saturation: -root.gray }
+            Behavior on opacity { NumberAnimation { duration: 600 } }
+
+            Cover {
+                id: backdrop
+                anchors.fill: parent
+                anchors.margins: -120
+                url: root.art
+                size: 128
+                visible: false
+            }
+
+            MultiEffect {
+                anchors.fill: backdrop
+                source: backdrop
+                blurEnabled: true
+                blur: 1
+                blurMax: 64
+                saturation: 0.2
+            }
+
+            Rectangle {
+                anchors.fill: parent
+                color: Qt.alpha(Theme.bg, 0.55)
+            }
+        }
+
+        // Visualizer standing on the bottom edge
+        Row {
+            anchors.bottom: parent.bottom
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 6
+            opacity: drop.landed && Cava.active ? 0.35 : 0
+            Behavior on opacity { NumberAnimation { duration: 500 } }
+
+            Repeater {
+                // Only create bars while enabled and shown, so hidden bars do not animate
+                model: Settings.mediaShadeVisualizer && drop.visible ? Cava.bars : 0
+
+                Rectangle {
+                    required property int index
+
+                    anchors.bottom: parent.bottom
+                    width: (drop.width - 6 * (Cava.bars - 1)) / Cava.bars
+                    height: 4 + Math.min(1, Cava.values[index] ?? 0) * 140
+                    topLeftRadius: 4
+                    topRightRadius: 4
+                    color: Theme.accent
+                    Behavior on height { NumberAnimation { duration: 90 } }
+                }
+            }
+        }
+
+        Item {
+            id: keys
+
+            anchors.fill: parent
+            z: root.queue ? 5 : 0
+            focus: true
+
+            // Key codes, not text, so both EN and RU layouts work
+            Keys.onPressed: event => {
+                const p = root.player;
+                const shift = event.modifiers & Qt.ShiftModifier;
+                const ctrl = event.modifiers & Qt.ControlModifier;
+                if (root.canSetVolume && ctrl && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+                    const step = event.key === Qt.Key_Up ? 1 : -1;
+                    volumeControl.reveal();
+                    root.setVolume((Math.round(root.volume * 100) + step) / 100);
+                } else if (event.key === Qt.Key_Escape && root.queue && root.hasTrack)
+                    root.queue = false;
+                else if (event.key === Qt.Key_Escape)
+                    drop.hide();
+                else if (root.queue)
+                    return;
+                else if (event.key === Qt.Key_Space && p?.canTogglePlaying)
+                    p.togglePlaying();
+                else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && shift && root.seekable)
+                    root.seekTo((root.position + (event.key === Qt.Key_Left ? -5 : 5)) / root.length);
+                else if (event.key === Qt.Key_Left && p?.canGoPrevious)
+                    p.previous();
+                else if (event.key === Qt.Key_Right && p?.canGoNext)
+                    p.next();
+                else
+                    return;
+                event.accepted = true;
+            }
+        }
+
+        // Centered in the space below the bar
+        Column {
+            id: main
+
+            anchors.centerIn: parent
+            anchors.verticalCenterOffset: Theme.barHeight / 2
+            spacing: 0
+            visible: root.hasTrack && opacity > 0
+            enabled: !root.queue
+            opacity: root.queue ? 0 : 1
+            Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+
+            // The cover drops in a beat after the shade lands
+            Item {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 340
+                height: 340
+                scale: drop.landed && drop.open ? 1 : 0.6
+                opacity: drop.landed && drop.open ? 1 : 0
+                Behavior on scale { NumberAnimation { duration: 560; easing.type: Easing.OutBack; easing.overshoot: 1.8 } }
+                Behavior on opacity { NumberAnimation { duration: 300 } }
+
+                RectangularShadow {
+                    anchors.fill: parent
+                    radius: 28
+                    blur: 72 + 56 * root.glowPulse
+                    spread: 4 + 20 * root.glowPulse
+                    color: Theme.accent
+                    opacity: 0.18 + 0.26 * root.glowPulse
+                }
+
+                Cover {
+                    id: cover
+                    anchors.fill: parent
+                    url: root.art
+                    size: 512
+                    visible: false
+                }
+
+                Rectangle {
+                    id: coverMask
+                    anchors.fill: parent
+                    radius: 28
+                    visible: false
+                    layer.enabled: true
+                }
+
+                MultiEffect {
+                    anchors.fill: parent
+                    source: cover
+                    maskEnabled: true
+                    maskSource: coverMask
+                    maskThresholdMin: 0.5
+                    maskSpreadAtMin: 1
+                    // Grayed in its own pass, like the ring's cover
+                    layer.enabled: root.gray > 0
+                    layer.effect: MultiEffect { saturation: -root.gray }
+                }
+            }
+
+            Item { width: 1; height: 36 }
+
+            Pop {
+                order: 1
+                Label {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(implicitWidth, 760)
+                    text: root.player?.trackTitle ?? ""
+                    font.pixelSize: 34
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    color: Theme.text
+                }
+            }
+
+            Item { width: 1; height: 6 }
+
+            Pop {
+                order: 1
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 8
+
+                    Rectangle {
+                        id: shadeProvBadge
+                        readonly property color badgeColor: Tmus.trackProvider === "ytmusic"
+                            ? "#ff5252"
+                            : Tmus.trackProvider === "soundcloud"
+                                ? "#ff7a29"
+                                : Theme.subtext
+
+                        visible: root.isTmus && Tmus.trackProviderTag.length > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: shadeProvLabel.implicitWidth + 10
+                        height: 20
+                        radius: 6
+                        color: Qt.alpha(badgeColor, 0.2)
+
+                        Label {
+                            id: shadeProvLabel
+                            anchors.centerIn: parent
+                            text: Tmus.trackProviderTag
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                            color: shadeProvBadge.badgeColor
+                        }
+                    }
+
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, shadeProvBadge.visible ? 710 : 760)
+                        text: root.player?.trackArtist ?? ""
+                        font.pixelSize: 18
+                        elide: Text.ElideRight
+                        color: Theme.subtext
+                    }
+                }
+            }
+
+            // Current lyric line, crossfading as it changes
+            Item {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 760
+                height: 52
+
+                Label {
+                    id: lyricLabel
+                    anchors.centerIn: parent
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
+                    font.pixelSize: 20
+                    color: Theme.accent
+                    opacity: drop.landed ? 1 : 0
+                    text: root.lyric
+
+                    Behavior on text {
+                        SequentialAnimation {
+                            NumberAnimation { target: lyricLabel; property: "opacity"; to: 0; duration: 140 }
+                            PropertyAction {}
+                            NumberAnimation { target: lyricLabel; property: "opacity"; to: 1; duration: 220 }
+                        }
+                    }
+                }
+            }
+
+            Pop {
+                order: 2
+                width: 560
+                height: 40
+
+                Item {
+                    id: bar
+
+                    width: parent.width
+                    height: 16
+                    readonly property real frac: root.length > 0 ? Math.min(1, root.displayedPosition / root.length) : 0
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: seekArea.containsMouse || seekArea.pressed ? 8 : 6
+                        radius: height / 2
+                        color: Qt.alpha(Theme.text, 0.15)
+                        Behavior on height { NumberAnimation { duration: Theme.anim } }
+
+                        Rectangle {
+                            width: Math.max(parent.height, parent.width * bar.frac)
+                            height: parent.height
+                            radius: height / 2
+                            color: Theme.accent
+                        }
+                    }
+
+                    Rectangle {
+                        readonly property real d: 14
+
+                        width: d
+                        height: d
+                        radius: d / 2
+                        color: Theme.text
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: Math.max(0, Math.min(bar.width - d, bar.width * bar.frac - d / 2))
+                        opacity: seekArea.pressed || seekArea.containsMouse ? 1 : 0
+                        scale: seekArea.pressed ? 1.15 : 1
+                        Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                        Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    }
+
+                    MouseArea {
+                        id: seekArea
+
+                        // Ticks like a slider, only when the spot really moves
+                        property real lastTick: -1
+                        function fractionAt(x) {
+                            return Math.max(0, Math.min(1, (x + anchors.margins) / bar.width));
+                        }
+                        function preview(x) {
+                            const v = fractionAt(x);
+                            root.seekPreview = v;
+                            if (Math.abs(v - lastTick) >= 0.02) {
+                                lastTick = v;
+                                Sfx.play("slide", 45);
+                            }
+                        }
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        hoverEnabled: true
+                        enabled: drop.open && root.seekable
+                        cursorShape: Qt.PointingHandCursor
+                        onPressed: mouse => {
+                            lastTick = -1;
+                            preview(mouse.x);
+                        }
+                        onPositionChanged: mouse => {
+                            if (pressed && root.seekPreview >= 0)
+                                preview(mouse.x);
+                        }
+                        onReleased: mouse => {
+                            if (root.seekPreview >= 0) {
+                                root.seekTo(fractionAt(mouse.x));
+                                root.seekPreview = -1;
+                            }
+                        }
+                        onCanceled: root.seekPreview = -1
+                        onEnabledChanged: if (!enabled) root.seekPreview = -1
+                    }
+                }
+
+                Label {
+                    anchors.left: parent.left
+                    anchors.bottom: parent.bottom
+                    text: root.fmt(root.displayedPosition)
+                    font.pixelSize: 13
+                    color: Theme.subtext
+                }
+
+                Label {
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    text: root.fmt(root.length)
+                    font.pixelSize: 13
+                    color: Theme.subtext
+                }
+            }
+
+            Item { width: 1; height: 28 }
+
+            Row {
+                id: transport
+
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 28
+
+                RoundButton {
+                    order: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 56
+                    nerd: root.trackLiked ? "\u{f02d1}" : "\u{f02d5}"
+                    iconSize: 24
+                    on: root.trackLiked
+                    enabled: root.canLikeTmus || root.canLikeSpotify
+                    onClicked: {
+                        if (root.canLikeTmus)
+                            Tmus.toggleLike(Tmus.trackId);
+                        else if (root.canLikeSpotify)
+                            SpotifyLike.toggle();
+                    }
+                }
+
+                RoundButton {
+                    order: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 76
+                    icon: "skip_previous"
+                    enabled: root.player?.canGoPrevious ?? false
+                    onClicked: root.player.previous()
+                }
+
+                RoundButton {
+                    order: 5
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 104
+                    icon: (root.player?.isPlaying ?? false) ? "pause" : "play_arrow"
+                    iconSize: 52
+                    filled: true
+                    enabled: root.player?.canTogglePlaying ?? false
+                    onClicked: root.player.togglePlaying()
+                }
+
+                RoundButton {
+                    order: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 76
+                    icon: "skip_next"
+                    enabled: root.player?.canGoNext ?? false
+                    onClicked: root.player.next()
+                }
+
+                RoundButton {
+                    order: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 56
+                    icon: "queue_music"
+                    iconSize: 24
+                    on: root.queue
+                    enabled: !!root.player
+                    onClicked: root.queue = !root.queue
+                }
+            }
+        }
+
+        Item {
+            id: volumeControl
+
+            readonly property bool active: drop.open && drop.landed && root.hasTrack && !root.queue && root.canSetVolume
+            readonly property int percent: Math.round(root.volume * 100)
+            readonly property real trackWidth: 280
+            readonly property bool sliderReady: progress > 0.3
+            property real progress: active && (pointer.containsMouse || pointer.pressed || hideSlider.running) ? 1 : 0
+            property real level: pointer.pressed && pointer.dragging ? pointer.held : root.volume
+
+            anchors.horizontalCenter: parent.horizontalCenter
+            // Halfway between the bottom of the play button and the screen edge
+            y: (main.y + transport.y + transport.height + parent.height - height) / 2
+            width: trackWidth + 24
+            height: 56
+            visible: opacity > 0
+            opacity: active ? 1 : 0
+
+            Behavior on opacity { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
+            Behavior on progress { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+            Behavior on level {
+                enabled: !pointer.pressed && volumeControl.progress > 0
+                NumberAnimation { duration: 145; easing.type: Easing.OutCubic }
+            }
+
+            function reveal() {
+                if (active)
+                    hideSlider.restart();
+            }
+
+            onActiveChanged: if (!active) {
+                hideSlider.stop();
+                hidePercent.stop();
+            }
+            onPercentChanged: if (active) hidePercent.restart()
+            Connections {
+                target: root
+                function onMutedChanged() {
+                    if (volumeControl.active) hidePercent.restart();
+                }
+            }
+
+            Timer { id: hideSlider; interval: 600 }
+            Timer { id: hidePercent; interval: 1000 }
+
+            Icon {
+                anchors.centerIn: parent
+                text: root.muted ? "volume_off" : root.volume < 0.34 ? "volume_mute" : root.volume < 0.67 ? "volume_down" : "volume_up"
+                font.pixelSize: 34
+                fill: 1
+                color: root.muted ? Theme.subtext : Theme.text
+                opacity: 0.75 * (1 - volumeControl.progress)
+            }
+
+            // Include the side padding so the knob can overhang the track at either end.
+            Item {
+                anchors.centerIn: parent
+                width: volumeControl.width * volumeControl.progress
+                height: 32
+                clip: true
+                opacity: volumeControl.progress
+
+                Item {
+                    anchors.centerIn: parent
+                    width: volumeControl.trackWidth
+                    height: parent.height
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 6
+                        radius: 3
+                        color: Qt.alpha(Theme.text, 0.18)
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(6, parent.width * volumeControl.level)
+                        height: 6
+                        radius: 3
+                        color: root.muted ? Theme.subtext : Theme.accent
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: parent.width * volumeControl.level - width / 2
+                        width: pointer.containsMouse || pointer.pressed ? 18 : 14
+                        height: width
+                        radius: width / 2
+                        color: root.muted ? Theme.subtext : Theme.accent
+                        Behavior on width { NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
+                    }
+                }
+            }
+
+            Label {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: (parent.height - height) / 2 - 34
+                text: root.muted ? "Muted" : volumeControl.percent + "%"
+                font.pixelSize: 17
+                font.weight: Font.Medium
+                color: Theme.text
+                opacity: hidePercent.running ? 0.6 : 0
+                Behavior on opacity {
+                    NumberAnimation { duration: hidePercent.running ? 120 : 380; easing.type: Easing.OutCubic }
+                }
+            }
+
+            MouseArea {
+                id: pointer
+
+                property bool dragging: false
+                property real held: 0
+
+                anchors.centerIn: parent
+                width: volumeControl.sliderReady ? parent.width : 56
+                height: volumeControl.sliderReady ? 40 : 56
+                enabled: volumeControl.active
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+
+                function moveVolume(x) {
+                    held = Math.max(0, Math.min(1, (x - 12) / volumeControl.trackWidth));
+                    root.setVolume(held, true);
+                }
+
+                onContainsMouseChanged: {
+                    if (!containsMouse)
+                        volumeControl.reveal();
+                    else if (!pressed)
+                        Sfx.play("hover");
+                }
+                onPressed: mouse => {
+                    dragging = volumeControl.sliderReady;
+                    if (dragging)
+                        moveVolume(mouse.x);
+                    else
+                        root.toggleMute();
+                }
+                onPositionChanged: mouse => {
+                    if (pressed && dragging)
+                        moveVolume(mouse.x);
+                }
+                onPressedChanged: if (!pressed) {
+                    dragging = false;
+                    volumeControl.reveal();
+                }
+                onWheel: wheel => {
+                    if (wheel.angleDelta.y === 0)
+                        return;
+                    volumeControl.reveal();
+                    root.setVolume(root.volume + (wheel.angleDelta.y > 0 ? 0.05 : -0.05));
+                }
+            }
+        }
+
+        TmusView {
+            id: tmusView
+            parent: keys
+            anchors.centerIn: parent
+            anchors.verticalCenterOffset: Theme.barHeight / 2
+            width: Math.min(720, Math.max(420, drop.width - 80))
+            active: root.queue && drop.open
+            enabled: root.queue
+            opacity: root.queue ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            onBack: {
+                if (!root.hasTrack) {
+                    drop.hide();
+                } else {
+                    root.queue = false;
+                    keys.forceActiveFocus();
+                }
+            }
+        }
+
+        Column {
+            anchors.centerIn: parent
+            anchors.verticalCenterOffset: Theme.barHeight / 2
+            spacing: 16
+            visible: !root.hasTrack && !root.queue
+            opacity: drop.landed ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: 300 } }
+
+            Icon {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "music_off"
+                font.pixelSize: 96
+                fill: 0
+                weight: 300
+                color: Theme.subtext
+            }
+
+            Label {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Nothing playing"
+                font.pixelSize: 20
+                color: Theme.subtext
+            }
+        }
+        }
+    }
+
+    // Pops in after the shade lands, staggered by order
+    component Pop: Item {
+        property int order: 0
+
+        anchors.horizontalCenter: parent?.horizontalCenter
+        width: 760
+        height: childrenRect.height
+        opacity: root.dropLanded && root.dropOpen ? 1 : 0
+        transform: Translate {
+            y: root.dropLanded && root.dropOpen ? 0 : 24
+            Behavior on y {
+                SequentialAnimation {
+                    PauseAnimation { duration: root.dropOpen ? 60 + order * 50 : 0 }
+                    NumberAnimation { duration: 480; easing.type: Easing.OutBack; easing.overshoot: 1.6 }
+                }
+            }
+        }
+        Behavior on opacity {
+            SequentialAnimation {
+                PauseAnimation { duration: root.dropOpen ? 60 + order * 50 : 0 }
+                NumberAnimation { duration: 260 }
+            }
+        }
+    }
+
+    // Round transport button with the power menu's soft hover glow
+    component RoundButton: Item {
+        id: rb
+
+        property int order: 0
+        property int diameter: 76
+        property string icon: ""
+        property string nerd: ""
+        property int iconSize: 36
+        property bool filled: false
+        property bool on: false
+        signal clicked
+
+        width: diameter
+        height: diameter
+        opacity: !enabled ? 0.35 : drop.landed && drop.open ? 1 : 0
+        scale: drop.landed && drop.open ? (area.pressed ? 0.92 : area.containsMouse ? 1.06 : 1) : 0.5
+        Behavior on opacity { NumberAnimation { duration: 260 } }
+        Behavior on scale { NumberAnimation { duration: 420 + rb.order * 40; easing.type: Easing.OutBack; easing.overshoot: 2 } }
+
+        RectangularShadow {
+            anchors.fill: parent
+            radius: width / 2
+            blur: 32
+            spread: 2
+            color: Theme.accent
+            opacity: area.containsMouse && rb.enabled ? 0.45 : rb.filled ? 0.18 : 0
+            Behavior on opacity { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: width / 2
+            color: rb.filled ? Theme.accent : area.containsMouse ? Qt.tint(Theme.surface, Qt.alpha(Theme.accent, 0.16)) : Qt.alpha(Theme.surface, 0.8)
+            Behavior on color { ColorAnimation { duration: Theme.anim } }
+        }
+
+        Icon {
+            anchors.centerIn: parent
+            visible: rb.icon !== ""
+            text: rb.icon
+            font.pixelSize: rb.iconSize
+            fill: 1
+            weight: 500
+            color: rb.filled ? Theme.bg : Theme.text
+        }
+
+        NerdIcon {
+            anchors.centerIn: parent
+            visible: rb.nerd !== ""
+            text: rb.nerd
+            font.pixelSize: rb.iconSize
+            color: rb.on ? Theme.accent : Theme.text
+        }
+
+        MouseArea {
+            id: area
+            onContainsMouseChanged: if (containsMouse) Sfx.play("hover")
+            onReleased: if (containsMouse) Sfx.tap("click")
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: rb.enabled
+            cursorShape: Qt.PointingHandCursor
+            onClicked: rb.clicked()
+        }
+    }
+
+    // Two images taking turns, so a new cover fades in over the old one once it has loaded
+    component Cover: Item {
+        id: coverItem
+
+        property string url
+        property int size: 256
+        property bool showA: true
+
+        function load() {
+            const back = showA ? picB : picA;
+            if (back.source.toString() === url && back.status === Image.Ready)
+                showA = !showA;
+            else
+                back.source = url;
+        }
+
+        onUrlChanged: load()
+        Component.onCompleted: picA.source = url
+
+        Pic {
+            id: picA
+            size: coverItem.size
+            opacity: coverItem.showA ? 1 : 0
+            onStatusChanged: if (status === Image.Ready && !coverItem.showA && source.toString() === coverItem.url) coverItem.showA = true
+        }
+
+        Pic {
+            id: picB
+            size: coverItem.size
+            opacity: coverItem.showA ? 0 : 1
+            onStatusChanged: if (status === Image.Ready && coverItem.showA && source.toString() === coverItem.url) coverItem.showA = false
+        }
+    }
+
+    component Pic: Image {
+        property int size
+
+        anchors.fill: parent
+        fillMode: Image.PreserveAspectCrop
+        sourceSize.width: size
+        sourceSize.height: size
+        smooth: true
+        mipmap: true
+        Behavior on opacity { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+    }
+}
