@@ -1,0 +1,16 @@
+# Personal deploy manifest for quickshell-dots (`wt ship`).
+[ship]
+default_branch = "main"
+verify = [
+  "bash -n .config/quickshell/scripts/scheme.sh",
+]
+
+[deploy]
+reload = [
+  "hyprctl reload >/dev/null 2>&1 || true",
+]
+health = [
+  "test -L \"$HOME/.config/quickshell\"",
+]
+symlinks = ["~/.config/quickshell"]
+rollback_hint = "git -C \"$WT_DEPLOY_ROOT\" checkout \"$WT_PREV_SHA\" && hyprctl reload"

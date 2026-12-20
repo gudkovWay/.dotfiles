@@ -1,0 +1,25 @@
+# Personal deploy manifest for tern-companion (`wt ship`).
+[ship]
+default_branch = "main"
+verify = [
+  "cargo test --offline --locked",
+]
+
+[deploy]
+build = [
+  "cargo build --release --locked",
+]
+reload = [
+  "systemctl --user daemon-reload",
+  "systemctl --user restart tern-companion.service tern-companion-stt.service",
+]
+health = [
+  "systemctl --user is-active --quiet tern-companion.service",
+  "systemctl --user is-active --quiet tern-companion-stt.service",
+  "curl -fsS http://127.0.0.1:7390/v1/health >/dev/null",
+]
+systemd_units = [
+  "tern-companion.service",
+  "tern-companion-stt.service",
+]
+rollback_hint = "git -C \"$WT_DEPLOY_ROOT\" checkout \"$WT_PREV_SHA\" && cargo build --release --locked && systemctl --user restart tern-companion.service tern-companion-stt.service"

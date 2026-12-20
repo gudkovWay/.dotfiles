@@ -1,0 +1,20 @@
+# Personal deploy manifest for Tern fork (`wt ship`).
+[ship]
+default_branch = "main"
+verify = [
+  "python3 tools/framework-boundary.py",
+  "cargo check -p tern",
+]
+
+[deploy]
+build = [
+  "\"$HOME/.config/worktrunk/projects/guarded-run\" --need 12G --elastic --ceiling 22G --tasks 512 --wait 60 --runtime 600 -- cargo build --release -p tern",
+]
+install = [
+  "install -Dm755 target/release/tern \"$HOME/.local/opt/tern-fork/tern.new\" && mv -f \"$HOME/.local/opt/tern-fork/tern.new\" \"$HOME/.local/opt/tern-fork/tern\"",
+]
+health = [
+  "test -x \"$HOME/.local/opt/tern-fork/tern\"",
+]
+symlinks = ["~/.local/bin/tern"]
+rollback_hint = "git -C \"$WT_DEPLOY_ROOT\" checkout \"$WT_PREV_SHA\" && wt -C \"$WT_DEPLOY_ROOT\" ship --deploy-only"

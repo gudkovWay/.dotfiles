@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""Personal Rice & Tools Ship Pipeline (`wt ship` / `personal-ship`).
+
+Lightweight 5-stage workflow strictly for personal repositories:
+  1. Isolated worktree dev (live desktop runs from clean primary@default / ~/.local/opt)
+  2. Pre-ship verification gate inside the worktree (verify + optional public audit + FF check)
+  3. Clean --ff-only merge into default branch + push (or optional --pr GitHub trail)
+  4. Deterministic live deploy hook executed ONLY from clean primary@default + drift check
+  5. Automatic worktree cleanup via post-merge-cleanup / Worktrunk
+
+Fail-closed work-repo guard (exit 2, zero mutations):
+  1. Fails closed if ~/.config/agents/work-repos.yaml is missing/unreadable/invalid
+     (unless WT_PERSONAL_SHIP_ALLOW_NO_WORK_REGISTRY=1 is explicitly set).
+  2. Refuses any path or git-common-dir matching work-repos.yaml.
+  3. Refuses any remote URL matching work-repos.yaml or any private/corporate forge host
+     dynamically extracted from work-repos.yaml (zero hardcoded corporate domains).
+  4. Refuses any path inside ~/dev/work (or WT_WORK_ROOTS), even if unregistered.
+  5. Requires the repo to live under personal roots (WT_PERSONAL_ROOTS, default
+     ~/dev/qol:~/dev/ai) or carry an explicit personal manifest (.wt-ship.toml with
+     [ship] personal = true, or ~/.config/worktrunk/deploy/<repo>.toml).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from typing import Any
+
+PUBLIC_FORGE_HOSTS = frozenset(
+    {"github.com", "gitlab.com", "codeberg.org", "bitbucket.org"}
+)
+
+EXIT_GUARD_REFUSED = 2
+EXIT_ERROR = 1
+
+
+class GuardRefused(Exception):
+    """Fail-closed refusal (exit code 2, zero mutations)."""
+
+
+class ShipError(Exception):
+    """Operational ship/verify/deploy error (exit code 1)."""
+
+
+def run(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def run_shell(
+    cmd: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", cmd],
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def git(cwd: Path, *args: str) -> str:
+    res = run(["git", "-C", str(cwd), *args], check=False)
+    if res.returncode != 0:
+        raise ShipError(
+            f"git {' '.join(args)} failed ({res.returncode}): {res.stderr.strip()}"
+        )
+    return res.stdout.strip()
+
+
+def canonical_target(path: str | Path) -> str:
+    expanded = os.path.expanduser(str(path))
+    return os.path.realpath(os.path.abspath(expanded))
+
+
+def inside(path: str, root: str) -> bool:
+    norm_path = os.path.normpath(path)
+    norm_root = os.path.normpath(root)
+    return norm_path == norm_root or norm_path.startswith(norm_root + os.sep)
+
+
+def normalize_remote(url: str | None) -> str:
+    if not url:
+        return ""
+    s = url.strip().removesuffix("/").removesuffix(".git")
+    for prefix in ("https://", "http://", "ssh://"):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+            if "@" in s.split("/", 1)[0]:
+                s = s.split("@", 1)[1]
+            return s.lower()
+    if "@" in s and ":" in s:
+        host_part, path_part = s.split(":", 1)
+        host = host_part.split("@", 1)[-1]
+        return f"{host}/{path_part.lstrip('/')}".lower()
+    return s.lower()
+
+
+def remote_host(url: str | None) -> str:
+    norm = normalize_remote(url)
+    if not norm:
+        return ""
+    host = norm.split("/", 1)[0]
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    return host.lower()
+
+
+def _load_work_repos_module() -> Any | None:
+    agents_dir = Path.home() / ".config/agents"
+    if (agents_dir / "work_repos.py").is_file():
+        if str(agents_dir) not in sys.path:
+            sys.path.insert(0, str(agents_dir))
+        try:
+            import work_repos  # type: ignore
+
+            return work_repos
+        except Exception:
+            return None
+    return None
+
+
+def _parse_yaml_minimal(text: str) -> list[dict[str, Any]]:
+    """Strict minimal fallback parser for work-repos.yaml if work_repos.py/PyYAML absent."""
+    repos: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    in_repos = False
+    seen_repos = False
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if "\t" in raw:
+            raise ValueError(f"Tab indentation on line {lineno}")
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.lstrip(" ")
+        if indent == 0:
+            if stripped == "repos:":
+                in_repos = True
+                seen_repos = True
+                continue
+            if stripped == "repos: []":
+                in_repos = False
+                seen_repos = True
+                continue
+            if ":" not in stripped:
+                raise ValueError(f"Malformed top-level line {lineno}")
+            in_repos = False
+            continue
+        if not in_repos:
+            raise ValueError(f"Unexpected indent on line {lineno}")
+        if stripped.startswith("- "):
+            if cur is not None:
+                repos.append(cur)
+            cur = {}
+            rest = stripped[2:].strip()
+            if rest:
+                k, sep, v = rest.partition(":")
+                if not sep:
+                    raise ValueError(f"Expected key: value on line {lineno}")
+                cur[k.strip()] = v.strip().strip("'\"")
+            continue
+        if cur is None or ":" not in stripped:
+            raise ValueError(f"Malformed entry on line {lineno}")
+        k, _, v = stripped.partition(":")
+        cur[k.strip()] = v.strip().strip("'\"")
+    if cur is not None:
+        repos.append(cur)
+    if not seen_repos:
+        raise ValueError("Missing required top-level 'repos:' list")
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(repos):
+        p = entry.get("path")
+        if not isinstance(p, str) or not p.strip():
+            raise ValueError(f"Entry #{idx} missing path")
+        item = dict(entry)
+        item["realpath"] = canonical_target(p)
+        item.setdefault("id", os.path.basename(item["realpath"]))
+        out.append(item)
+    return out
+
+
+def load_work_registry() -> list[dict[str, Any]]:
+    """Layer 1: Fail-closed loader for ~/.config/agents/work-repos.yaml."""
+    override = os.environ.get("AGENTS_WORK_REPOS_FILE")
+    reg_path = Path(override) if override else Path.home() / ".config/agents/work-repos.yaml"
+    allow_missing = os.environ.get("WT_PERSONAL_SHIP_ALLOW_NO_WORK_REGISTRY") == "1"
+
+    if not reg_path.exists():
+        if allow_missing and not override:
+            return []
+        raise GuardRefused(
+            f"Fail-closed: work-repo registry missing at {reg_path}. "
+            "Refusing to run personal-ship without verifying work-repo exclusions."
+        )
+
+    mod = _load_work_repos_module()
+    try:
+        if mod is not None:
+            return list(mod.load_repos(reg_path))
+        text = reg_path.read_text(encoding="utf-8")
+        if not text.strip():
+            raise ValueError("Empty registry")
+        try:
+            import yaml  # type: ignore
+
+            data = yaml.safe_load(text)
+            if not isinstance(data, dict) or not isinstance(data.get("repos"), list):
+                raise ValueError("Missing repos list")
+            out = []
+            for entry in data["repos"]:
+                if not isinstance(entry, dict) or not entry.get("path"):
+                    raise ValueError("Invalid repo entry")
+                item = dict(entry)
+                item["realpath"] = canonical_target(item["path"])
+                item.setdefault("id", os.path.basename(item["realpath"]))
+                out.append(item)
+            return out
+        except ImportError:
+            return _parse_yaml_minimal(text)
+    except Exception as exc:
+        raise GuardRefused(
+            f"Fail-closed: unable to parse work-repo registry {reg_path}: {exc}"
+        ) from exc
+
+
+def git_repo_roots(cwd: Path) -> tuple[Path | None, Path | None]:
+    """Return (worktree_top, primary_root), or (None, None) if not inside a git repo."""
+    top_res = run(
+        ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--show-toplevel"],
+        check=False,
+    )
+    if top_res.returncode != 0 or not top_res.stdout.strip():
+        return None, None
+    top = Path(canonical_target(top_res.stdout.strip()))
+    common_res = run(
+        ["git", "-C", str(top), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        check=False,
+    )
+    if common_res.returncode != 0 or not common_res.stdout.strip():
+        return top, top
+    common = Path(canonical_target(common_res.stdout.strip()))
+    primary = common.parent if common.name == ".git" else common
+    return top, primary
+
+
+def all_git_remotes(repo_dir: Path) -> list[tuple[str, str]]:
+    res = run(["git", "-C", str(repo_dir), "remote", "-v"], check=False)
+    if res.returncode != 0:
+        return []
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            pair = (parts[0], parts[1])
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+    return out
+
+
+def env_path_list(var_name: str, default_paths: list[Path]) -> list[str]:
+    raw = os.environ.get(var_name)
+    if raw is not None and raw.strip():
+        return [canonical_target(p.strip()) for p in raw.split(os.pathsep) if p.strip()]
+    return [canonical_target(p) for p in default_paths]
+
+
+def deploy_manifest_dir() -> Path:
+    override = os.environ.get("WT_DEPLOY_DIR")
+    if override:
+        return Path(os.path.expanduser(override))
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+    return base / "worktrunk" / "deploy"
+
+
+def find_manifest(worktree: Path, primary: Path) -> tuple[Path | None, dict[str, Any]]:
+    candidates: list[Path] = [
+        worktree / ".wt-ship.toml",
+        primary / ".wt-ship.toml",
+    ]
+    repo_name = primary.name.lstrip(".")
+    d_dir = deploy_manifest_dir()
+    candidates.append(d_dir / f"{primary.name}.toml")
+    if repo_name != primary.name:
+        candidates.append(d_dir / f"{repo_name}.toml")
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = tomllib.loads(cand.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ShipError(f"Invalid TOML in deploy manifest {cand}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ShipError(f"Manifest {cand} must be a TOML table")
+            return cand, data
+    return None, {}
+
+
+def assert_not_work_repo(
+    cwd: Path,
+    primary: Path | None,
+    work_repos: list[dict[str, Any]],
+) -> None:
+    """Layers 2-4: Refuse any work repo by registry path, remote/host, or ~/dev/work root."""
+    real_cwd = canonical_target(cwd)
+    real_primary = canonical_target(primary) if primary else None
+
+    # Layer 4: Hard work-root boundary (~/dev/work by default)
+    work_roots = env_path_list("WT_WORK_ROOTS", [Path.home() / "dev" / "work"])
+    for root in work_roots:
+        if inside(real_cwd, root) or (real_primary and inside(real_primary, root)):
+            raise GuardRefused(
+                f"Refused: path is inside protected work root ({root}). "
+                "Use PR/MR workflow (wt mr / gh pr create), never personal-ship."
+            )
+
+    # Layer 2: Path / git-common-dir match against work-repos.yaml
+    for repo in work_repos:
+        rpath = repo["realpath"]
+        if inside(real_cwd, rpath) or (real_primary and inside(real_primary, rpath)):
+            rid = repo.get("id", rpath)
+            raise GuardRefused(
+                f"Refused: work repo '{rid}' is registered in work-repos.yaml. "
+                "Autonomous merge is forbidden on work repos; use PR/MR workflow."
+            )
+
+    # Layer 3: Remote URL and dynamically learned corporate forge hosts
+    if primary is not None:
+        work_remotes: dict[str, str] = {}
+        private_work_hosts: set[str] = set()
+        for repo in work_repos:
+            rem = repo.get("remote")
+            if isinstance(rem, str) and rem.strip():
+                norm = normalize_remote(rem)
+                if norm:
+                    work_remotes[norm] = str(repo.get("id", norm))
+                host = remote_host(rem)
+                if host and host not in PUBLIC_FORGE_HOSTS:
+                    private_work_hosts.add(host)
+
+        for rname, rurl in all_git_remotes(primary):
+            norm = normalize_remote(rurl)
+            if norm in work_remotes:
+                raise GuardRefused(
+                    f"Refused: remote '{rname}' matches registered work repo "
+                    f"'{work_remotes[norm]}' in work-repos.yaml."
+                )
+            host = remote_host(rurl)
+            if host and host in private_work_hosts:
+                raise GuardRefused(
+                    f"Refused: remote '{rname}' uses private work forge host '{host}' "
+                    "learned from work-repos.yaml."
+                )
+
+
+def assert_personal_allowlist(
+    primary: Path, manifest_path: Path | None, manifest: dict[str, Any]
+) -> None:
+    """Layer 5: Require repo to reside under personal roots or have explicit personal opt-in."""
+    real_primary = canonical_target(primary)
+    personal_roots = env_path_list(
+        "WT_PERSONAL_ROOTS", [Path.home() / "dev" / "qol", Path.home() / "dev" / "ai"]
+    )
+    if any(inside(real_primary, root) for root in personal_roots):
+        return
+    ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
+    if ship_cfg.get("personal") is True:
+        return
+    if manifest_path is not None and inside(
+        canonical_target(manifest_path), canonical_target(deploy_manifest_dir())
+    ):
+        return
+    raise GuardRefused(
+        f"Refused: {primary} is outside personal roots ({', '.join(personal_roots)}) "
+        "and has no explicit [ship] personal = true or ~/.config/worktrunk/deploy/<repo>.toml opt-in."
+    )
+
+
+def resolve_default_branch(
+    primary: Path, manifest: dict[str, Any], explicit: str | None
+) -> str:
+    if explicit:
+        return explicit
+    ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
+    if isinstance(ship_cfg.get("default_branch"), str) and ship_cfg["default_branch"].strip():
+        return ship_cfg["default_branch"].strip()
+    res = run(
+        ["git", "-C", str(primary), "config", "--local", "worktrunk.default-branch"],
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    res = run(
+        ["git", "-C", str(primary), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip().startswith("origin/"):
+        return res.stdout.strip()[len("origin/") :]
+    for cand in ("main", "master", "v2", "dev"):
+        if (
+            run(
+                ["git", "-C", str(primary), "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"],
+                check=False,
+            ).returncode
+            == 0
+        ):
+            return cand
+    raise ShipError("Cannot determine default branch; pass --target <branch>")
+
+
+def has_origin(primary: Path) -> bool:
+    return (
+        run(["git", "-C", str(primary), "remote", "get-url", "origin"], check=False).returncode
+        == 0
+    )
+
+
+def current_branch(repo_dir: Path) -> str:
+    res = run(["git", "-C", str(repo_dir), "symbolic-ref", "--short", "HEAD"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return ""
+
+
+def is_dirty(repo_dir: Path) -> list[str]:
+    res = run(["git", "-C", str(repo_dir), "status", "--porcelain"], check=False)
+    if res.returncode != 0:
+        return ["<git status failed>"]
+    entries: list[str] = []
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        # Worktrunk stores linked worktrees under <repo>/.worktrees/; do not
+        # falsely flag an untracked .worktrees/ container dir as dirty primary state.
+        if line in ("?? .worktrees/", "?? .worktrees"):
+            continue
+        entries.append(line)
+    return entries
+
+
+def check_deploy_drift(deploy_cfg: dict[str, Any]) -> list[str]:
+    """Post-deploy assertion: ensure listed symlinks and systemd units never reference .worktrees/."""
+    issues: list[str] = []
+    symlinks = deploy_cfg.get("symlinks", [])
+    if isinstance(symlinks, list):
+        for raw_link in symlinks:
+            p = Path(os.path.expanduser(str(raw_link)))
+            if p.is_symlink():
+                target = os.readlink(p)
+                resolved = canonical_target(p)
+                if "/.worktrees/" in target or "/.worktrees/" in resolved:
+                    issues.append(f"symlink {p} -> {target} points into .worktrees/")
+    units = deploy_cfg.get("systemd_units", [])
+    if isinstance(units, list):
+        unit_dir = Path.home() / ".config/systemd/user"
+        for unit in units:
+            unit_path = unit_dir / str(unit)
+            if unit_path.is_file():
+                text = unit_path.read_text(encoding="utf-8", errors="replace")
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if line.lstrip().startswith(("ExecStart=", "WorkingDirectory=")):
+                        if "/.worktrees/" in line:
+                            issues.append(
+                                f"systemd unit {unit_path}:{lineno} references .worktrees/: {line.strip()}"
+                            )
+                        if line.lstrip().startswith("WorkingDirectory="):
+                            wd = line.split("=", 1)[1].strip().replace("%h", str(Path.home()))
+                            if (Path(wd) / ".git").is_file():
+                                issues.append(
+                                    f"systemd unit {unit_path}:{lineno} WorkingDirectory is a linked worktree: {wd}"
+                                )
+    return issues
+
+
+def run_deploy_stage(
+    primary: Path,
+    manifest: dict[str, Any],
+    prev_sha: str,
+    new_sha: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    deploy_cfg = manifest.get("deploy") if isinstance(manifest.get("deploy"), dict) else {}
+    if not deploy_cfg:
+        return {"status": "skipped", "reason": "no [deploy] section in manifest"}
+
+    env = os.environ.copy()
+    env["WT_DEPLOY_ROOT"] = str(primary)
+    env["WT_DEPLOY_SHA"] = new_sha[:9]
+    env["WT_DEPLOY_FULL_SHA"] = new_sha
+    env["WT_PREV_SHA"] = prev_sha
+
+    steps: list[dict[str, Any]] = []
+    for phase in ("build", "install", "reload", "health"):
+        cmds = deploy_cfg.get(phase, [])
+        if isinstance(cmds, str):
+            cmds = [cmds]
+        if not isinstance(cmds, list):
+            raise ShipError(f"[deploy].{phase} must be a string or list of strings")
+        for cmd in cmds:
+            if dry_run:
+                steps.append({"phase": phase, "cmd": cmd, "status": "dry-run"})
+                continue
+            res = run_shell(cmd, cwd=primary, env=env)
+            steps.append(
+                {
+                    "phase": phase,
+                    "cmd": cmd,
+                    "returncode": res.returncode,
+                    "stdout": res.stdout.strip()[-400:],
+                    "stderr": res.stderr.strip()[-400:],
+                }
+            )
+            if res.returncode != 0:
+                rollback = deploy_cfg.get(
+                    "rollback_hint",
+                    f"git -C {primary} checkout {prev_sha[:9]}",
+                )
+                raise ShipError(
+                    f"Deploy phase '{phase}' failed (rc={res.returncode}): {cmd}\n"
+                    f"stderr: {res.stderr.strip()}\n"
+                    f"Rollback hint: {rollback}"
+                )
+
+    drift_issues = [] if dry_run else check_deploy_drift(deploy_cfg)
+    if drift_issues:
+        raise ShipError(
+            "Post-deploy drift check failed:\n  - " + "\n  - ".join(drift_issues)
+        )
+    return {"status": "dry-run" if dry_run else "ok", "steps": steps, "drift_issues": drift_issues}
+
+
+def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
+    """Read-only drift scan across personal repos, symlinks, systemd units, and /proc."""
+    work_realpaths = {r["realpath"] for r in work_repos}
+    personal_roots = env_path_list(
+        "WT_PERSONAL_ROOTS", [Path.home() / "dev" / "qol", Path.home() / "dev" / "ai"]
+    )
+    repos: list[Path] = []
+    seen: set[str] = set()
+    for root_str in personal_roots:
+        root = Path(root_str)
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, _ in os.walk(root):
+            p = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d
+                not in (
+                    ".git",
+                    ".worktrees",
+                    "node_modules",
+                    "target",
+                    "dist",
+                    "build",
+                    ".venv",
+                    "venv",
+                    "__pycache__",
+                )
+            ]
+            if (p / ".git").exists():
+                rp = canonical_target(p)
+                if rp not in seen and not any(inside(rp, wr) for wr in work_realpaths):
+                    seen.add(rp)
+                    repos.append(p)
+                dirnames[:] = []
+
+    repo_findings: list[dict[str, Any]] = []
+    total_wts = 0
+    for repo in sorted(repos):
+        is_linked_root = (repo / ".git").is_file()
+        br = current_branch(repo) or "DETACHED"
+        try:
+            default_br = resolve_default_branch(repo, {}, None)
+        except ShipError:
+            default_br = ""
+        dirty = len(is_dirty(repo))
+        wt_count = 0
+        if not is_linked_root:
+            wt_res = run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], check=False)
+            if wt_res.returncode == 0:
+                wt_count = max(
+                    0,
+                    sum(1 for l in wt_res.stdout.splitlines() if l.startswith("worktree ")) - 1,
+                )
+                total_wts += wt_count
+        if is_linked_root or br != default_br or dirty > 0 or wt_count > 0:
+            repo_findings.append(
+                {
+                    "repo": str(repo),
+                    "linked_worktree_as_root": is_linked_root,
+                    "branch": br,
+                    "default": default_br,
+                    "dirty": dirty,
+                    "worktrees": wt_count,
+                }
+            )
+
+    # Check live systemd units for .worktrees/ or linked-worktree WorkingDirectory
+    systemd_findings: list[str] = []
+    sd_dir = Path.home() / ".config/systemd/user"
+    if sd_dir.is_dir():
+        for unit in sorted(sd_dir.glob("*.service")):
+            try:
+                text = unit.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if line.lstrip().startswith(("ExecStart=", "WorkingDirectory=")):
+                    if "/.worktrees/" in line:
+                        systemd_findings.append(f"{unit.name}:{lineno}: {line.strip()}")
+                    elif line.lstrip().startswith("WorkingDirectory="):
+                        wd = line.split("=", 1)[1].strip().replace("%h", str(Path.home()))
+                        if (Path(wd) / ".git").is_file():
+                            systemd_findings.append(
+                                f"{unit.name}:{lineno}: WorkingDirectory is linked worktree ({wd})"
+                            )
+
+    # Check ~/.local/bin symlinks for .worktrees/
+    symlink_findings: list[str] = []
+    bin_dir = Path.home() / ".local/bin"
+    if bin_dir.is_dir():
+        for entry in sorted(bin_dir.iterdir()):
+            if entry.is_symlink():
+                raw = os.readlink(entry)
+                if "/.worktrees/" in raw:
+                    symlink_findings.append(f"{entry} -> {raw}")
+
+    # Check /proc for running processes pinned to /.worktrees/
+    proc_findings: list[str] = []
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for p in proc_root.iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                exe = os.readlink(p / "exe")
+                cwd_p = os.readlink(p / "cwd")
+            except OSError:
+                continue
+            if "/.worktrees/" in exe or "/.worktrees/" in cwd_p:
+                proc_findings.append(f"pid={p.name} exe={exe} cwd={cwd_p}")
+
+    report = {
+        "mode": "doctor",
+        "repos_scanned": len(repos),
+        "drifted_repos": len(repo_findings),
+        "total_linked_worktrees": total_wts,
+        "systemd_worktree_pins": systemd_findings,
+        "bin_symlink_worktree_pins": symlink_findings,
+        "proc_worktree_pins": proc_findings,
+        "repos": repo_findings,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"personal-ship --doctor: scanned {len(repos)} personal repos | "
+            f"drifted={len(repo_findings)} | linked_worktrees={total_wts} | "
+            f"systemd_pins={len(systemd_findings)} | bin_pins={len(symlink_findings)} | "
+            f"proc_pins={len(proc_findings)}"
+        )
+        for s in systemd_findings:
+            print(f"  [SYSTEMD PIN] {s}")
+        for s in symlink_findings:
+            print(f"  [SYMLINK PIN] {s}")
+        for s in proc_findings:
+            print(f"  [PROC PIN]    {s}")
+        for rf in repo_findings:
+            flags = []
+            if rf["linked_worktree_as_root"]:
+                flags.append("LINKED-WT-ROOT")
+            if rf["branch"] != rf["default"]:
+                flags.append(f"br={rf['branch']}!=def({rf['default']})")
+            if rf["dirty"]:
+                flags.append(f"dirty={rf['dirty']}")
+            if rf["worktrees"]:
+                flags.append(f"wts={rf['worktrees']}")
+            print(f"  [REPO] {rf['repo']} ({', '.join(flags)})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="personal-ship",
+        description=(
+            "Personal Rice & Tools Ship Pipeline (`wt ship`): "
+            "verify -> --ff-only merge+push -> live deploy from primary@default -> cleanup. "
+            "Strictly fail-closed against work-repos.yaml and ~/dev/work."
+        ),
+    )
+    p.add_argument("--cwd", default=None, help="Working directory (defaults to current directory)")
+    p.add_argument("--target", default=None, help="Override target default branch (e.g. main, master, v2)")
+    p.add_argument("--dry-run", action="store_true", help="Validate guard/gates and print plan without mutating")
+    p.add_argument("--pr", action="store_true", help="Use GitHub PR trail (gh pr create --fill && gh pr merge --ff-only)")
+    p.add_argument("--rebase", action="store_true", help="Rebase branch onto target if behind before merging")
+    p.add_argument("--local-only", action="store_true", help="Skip fetch/push (for local-only repos without origin)")
+    p.add_argument("--no-verify", action="store_true", help="Skip [ship].verify commands (explicit override)")
+    p.add_argument("--no-deploy", action="store_true", help="Skip Stage 4 live deploy hook")
+    p.add_argument("--no-cleanup", action="store_true", help="Skip Stage 5 automatic worktree cleanup")
+    p.add_argument(
+        "--deploy-only",
+        action="store_true",
+        help="Run Stage 4 deploy + drift check directly on clean primary@default (no merge/cleanup)",
+    )
+    p.add_argument("--doctor", action="store_true", help="Read-only drift scan across personal repos, services & procs")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cwd = Path(canonical_target(args.cwd or os.getcwd()))
+
+    try:
+        # Layer 1: Always load work-repos.yaml fail-closed first
+        work_repos = load_work_registry()
+
+        worktree, primary = git_repo_roots(cwd)
+
+        # Layers 2-4: Refuse any work repo BEFORE doing anything (even --doctor or --dry-run!)
+        assert_not_work_repo(cwd, primary, work_repos)
+
+        if args.doctor:
+            return run_doctor(work_repos, as_json=args.json)
+
+        if worktree is None or primary is None:
+            raise ShipError(f"{cwd} is not inside a git repository")
+
+        manifest_path, manifest = find_manifest(worktree, primary)
+
+        # Layer 5: Require personal root or explicit personal opt-in
+        assert_personal_allowlist(primary, manifest_path, manifest)
+
+        default_branch = resolve_default_branch(primary, manifest, args.target)
+        branch = current_branch(worktree)
+        if not branch:
+            raise ShipError(f"HEAD is detached in {worktree}; checkout a branch first")
+
+        if args.deploy_only:
+            if canonical_target(worktree) != canonical_target(primary):
+                raise ShipError("--deploy-only must run from the primary checkout, not a linked worktree")
+            if branch != default_branch:
+                raise ShipError(f"--deploy-only requires primary on '{default_branch}', found '{branch}'")
+            dirty_p = is_dirty(primary)
+            if dirty_p:
+                raise ShipError(f"Primary checkout is dirty ({len(dirty_p)} entries); commit or clean first")
+            sha = git(primary, "rev-parse", "HEAD")
+            deploy_res = run_deploy_stage(primary, manifest, sha, sha, dry_run=args.dry_run)
+            out = {
+                "mode": "deploy-only",
+                "primary": str(primary),
+                "branch": branch,
+                "sha": sha,
+                "manifest": str(manifest_path) if manifest_path else None,
+                "deploy": deploy_res,
+            }
+            print(json.dumps(out, indent=2) if args.json else f"deploy-only {primary.name}@{sha[:9]}: {deploy_res['status']}")
+            return 0
+
+        # Stage 1: Worktree & cleanliness invariants
+        if canonical_target(worktree) == canonical_target(primary):
+            raise ShipError(
+                f"Refusing to ship from primary checkout ({primary}). "
+                "Create/use a linked worktree (`wt switch --create feat/<slug>`) or pass `--deploy-only`."
+            )
+        if branch == default_branch or branch in {"main", "master", "dev"} or branch.startswith("release"):
+            raise ShipError(f"Refusing to ship protected/default branch '{branch}'")
+
+        wt_dirty = is_dirty(worktree)
+        if wt_dirty:
+            raise ShipError(
+                f"Worktree {worktree} has {len(wt_dirty)} uncommitted/untracked entries. "
+                "Make clean atomic commits before `wt ship`."
+            )
+        primary_dirty = is_dirty(primary)
+        if primary_dirty:
+            raise ShipError(
+                f"Primary checkout {primary} is dirty ({len(primary_dirty)} entries). "
+                "Clean primary before integrating."
+            )
+
+        origin_present = has_origin(primary) and not args.local_only
+        if args.pr and not origin_present:
+            raise ShipError("--pr requires an 'origin' remote and cannot be combined with --local-only")
+
+        # Stage 2: Pre-ship verification gate inside worktree
+        ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
+        verify_steps: list[dict[str, Any]] = []
+        if not args.no_verify:
+            verify_cmds = ship_cfg.get("verify", [])
+            if isinstance(verify_cmds, str):
+                verify_cmds = [verify_cmds]
+            for cmd in verify_cmds:
+                if args.dry_run:
+                    verify_steps.append({"cmd": cmd, "status": "dry-run"})
+                else:
+                    res = run_shell(cmd, cwd=worktree, env=os.environ.copy())
+                    verify_steps.append({"cmd": cmd, "returncode": res.returncode})
+                    if res.returncode != 0:
+                        raise ShipError(
+                            f"Pre-ship verify failed (rc={res.returncode}): {cmd}\n{res.stderr.strip()}"
+                        )
+            if ship_cfg.get("public_audit") is True:
+                audit_cmd = str(
+                    ship_cfg.get("public_audit_cmd", "python3 scripts/audit-public.py")
+                )
+                if args.dry_run:
+                    verify_steps.append({"cmd": audit_cmd, "status": "dry-run"})
+                else:
+                    res = run_shell(audit_cmd, cwd=worktree, env=os.environ.copy())
+                    verify_steps.append({"cmd": audit_cmd, "returncode": res.returncode})
+                    if res.returncode != 0:
+                        raise ShipError(
+                            f"Public audit failed (rc={res.returncode}): {audit_cmd}\n{res.stderr.strip()}"
+                        )
+
+        if origin_present and not args.dry_run:
+            git(primary, "fetch", "--prune", "origin")
+
+        base_ref = (
+            f"origin/{default_branch}"
+            if origin_present
+            and run(
+                ["git", "-C", str(primary), "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{default_branch}"],
+                check=False,
+            ).returncode
+            == 0
+            else default_branch
+        )
+
+        # Ensure primary is on default_branch before FF check/merge
+        primary_branch = current_branch(primary)
+        if primary_branch != default_branch and not args.dry_run:
+            git(primary, "checkout", default_branch)
+        if origin_present and not args.dry_run and base_ref.startswith("origin/"):
+            git(primary, "merge", "--ff-only", base_ref)
+
+        is_ff = (
+            run(
+                ["git", "-C", str(worktree), "merge-base", "--is-ancestor", base_ref, "HEAD"],
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not is_ff:
+            if args.rebase and not args.dry_run:
+                git(worktree, "rebase", base_ref)
+            elif not args.rebase:
+                raise ShipError(
+                    f"Branch '{branch}' is not a fast-forward ahead of '{base_ref}'. "
+                    "Rebase first or pass --rebase."
+                )
+
+        prev_sha = git(primary, "rev-parse", default_branch)
+        tip_sha = git(worktree, "rev-parse", "HEAD")
+
+        # Stage 3: Integrate into default branch & push
+        integrate_info: dict[str, Any] = {
+            "mode": "pr" if args.pr else "ff",
+            "target": default_branch,
+            "prev_sha": prev_sha,
+            "tip_sha": tip_sha,
+            "origin_push": origin_present,
+        }
+        if not args.dry_run:
+            if args.pr:
+                git(worktree, "push", "-u", "origin", branch)
+                pr_create = run(
+                    ["gh", "pr", "create", "--fill", "--base", default_branch, "--head", branch],
+                    cwd=worktree,
+                    check=False,
+                )
+                if pr_create.returncode != 0:
+                    raise ShipError(f"gh pr create failed: {pr_create.stderr.strip()}")
+                pr_merge = run(
+                    ["gh", "pr", "merge", "--ff-only", "--delete-branch", branch],
+                    cwd=worktree,
+                    check=False,
+                )
+                if pr_merge.returncode != 0:
+                    raise ShipError(f"gh pr merge failed: {pr_merge.stderr.strip()}")
+                git(primary, "fetch", "--prune", "origin")
+                git(primary, "checkout", default_branch)
+                git(primary, "merge", "--ff-only", f"origin/{default_branch}")
+            else:
+                git(primary, "checkout", default_branch)
+                git(primary, "merge", "--ff-only", branch)
+                if origin_present:
+                    git(primary, "push", "origin", default_branch)
+                    remote_sha = git(primary, "rev-parse", f"origin/{default_branch}")
+                    local_sha = git(primary, "rev-parse", "HEAD")
+                    if remote_sha != local_sha:
+                        raise ShipError(
+                            f"Post-push mismatch: local {local_sha} != origin/{default_branch} {remote_sha}"
+                        )
+            integrate_info["landed_sha"] = git(primary, "rev-parse", "HEAD")
+
+        # Stage 4: Deterministic Live Deploy Hook (from clean primary@default)
+        if args.no_deploy:
+            deploy_info: dict[str, Any] = {"status": "skipped", "reason": "--no-deploy"}
+        else:
+            landed_sha = integrate_info.get("landed_sha", tip_sha)
+            deploy_info = run_deploy_stage(
+                primary, manifest, prev_sha, landed_sha, dry_run=args.dry_run
+            )
+
+        # Stage 5: Automatic Worktree Cleanup
+        cleanup_info: dict[str, Any] = {"status": "skipped"}
+        if args.no_cleanup:
+            cleanup_info = {"status": "skipped", "reason": "--no-cleanup"}
+        elif args.dry_run:
+            cleanup_info = {"status": "dry-run", "branch": branch}
+        else:
+            cleanup_script = Path.home() / ".config/worktrunk/projects/post-merge-cleanup"
+            if origin_present and cleanup_script.is_file():
+                c_res = run(
+                    [
+                        sys.executable,
+                        str(cleanup_script),
+                        "--cwd",
+                        str(primary),
+                        "--branch",
+                        branch,
+                        "--target",
+                        default_branch,
+                        "--no-forge",
+                    ],
+                    check=False,
+                )
+                cleanup_info = {
+                    "status": "ok" if c_res.returncode == 0 else "deferred",
+                    "returncode": c_res.returncode,
+                    "output": (c_res.stdout or c_res.stderr).strip()[-400:],
+                }
+            else:
+                wt_bin = shutil.which("wt")
+                if wt_bin:
+                    r_res = run(
+                        [wt_bin, "-C", str(primary), "remove", "--foreground", branch],
+                        check=False,
+                    )
+                    cleanup_info = {
+                        "status": "ok" if r_res.returncode == 0 else "deferred",
+                        "returncode": r_res.returncode,
+                        "output": (r_res.stdout or r_res.stderr).strip()[-400:],
+                    }
+                else:
+                    git(primary, "worktree", "remove", str(worktree))
+                    git(primary, "branch", "-d", branch)
+                    cleanup_info = {"status": "ok", "method": "git-worktree-remove"}
+
+        result = {
+            "status": "dry-run" if args.dry_run else "shipped",
+            "primary": str(primary),
+            "worktree": str(worktree),
+            "branch": branch,
+            "target": default_branch,
+            "manifest": str(manifest_path) if manifest_path else None,
+            "verify": verify_steps,
+            "integrate": integrate_info,
+            "deploy": deploy_info,
+            "cleanup": cleanup_info,
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"[{result['status']}] {primary.name}: {branch} -> {default_branch} "
+                f"({tip_sha[:9]}) | deploy={deploy_info['status']} | cleanup={cleanup_info['status']}"
+            )
+        return 0
+
+    except GuardRefused as exc:
+        if args.json:
+            print(json.dumps({"status": "refused", "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR [guard]: {exc}", file=sys.stderr)
+        return EXIT_GUARD_REFUSED
+    except ShipError as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

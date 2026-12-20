@@ -1,0 +1,24 @@
+# Personal deploy manifest for skwd-paper (`wt ship`).
+[ship]
+default_branch = "main"
+verify = [
+  "TMPDIR=/var/tmp cargo test -p skwd-wall-vk",
+]
+
+[deploy]
+build = [
+  "\"$HOME/.config/worktrunk/projects/guarded-run\" --need 6G --elastic --ceiling 14G --tasks 256 --wait 60 --runtime 600 -- cargo build --release -p skwd-wall-vk --features shared-device",
+]
+install = [
+  "mkdir -p \"$HOME/.local/share/skwd-wall/rollback\"",
+  "cp -a \"$HOME/.local/bin/skwd-wall-vk\" \"$HOME/.local/share/skwd-wall/rollback/skwd-wall-vk.prev\" 2>/dev/null || true",
+  "install -Dm755 target/release/skwd-wall-vk \"$HOME/.local/bin/skwd-wall-vk.new\" && mv -f \"$HOME/.local/bin/skwd-wall-vk.new\" \"$HOME/.local/bin/skwd-wall-vk\"",
+]
+reload = [
+  "systemctl --user restart skwd-walld.service",
+]
+health = [
+  "systemctl --user is-active --quiet skwd-walld.service",
+]
+systemd_units = ["skwd-walld.service"]
+rollback_hint = "cp -a \"$HOME/.local/share/skwd-wall/rollback/skwd-wall-vk.prev\" \"$HOME/.local/bin/skwd-wall-vk\" && systemctl --user restart skwd-walld.service"

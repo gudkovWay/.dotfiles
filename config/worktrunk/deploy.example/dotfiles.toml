@@ -1,0 +1,22 @@
+# Personal deploy manifest for .dotfiles (`wt ship`).
+[ship]
+default_branch = "main"
+public_audit = true
+public_audit_cmd = "python3 scripts/audit-public.py ${DOTFILES_AUDIT_DENYLIST:+--denylist \"$DOTFILES_AUDIT_DENYLIST\"}"
+verify = [
+  "bash -n install.sh",
+  "bash tests/install-smoke.sh",
+]
+
+[deploy]
+install = [
+  "./install.sh",
+]
+reload = [
+  "systemctl --user daemon-reload",
+  "hyprctl reload >/dev/null 2>&1 || true",
+]
+health = [
+  "python3 -c 'import pathlib, tomllib; tomllib.loads((pathlib.Path.home()/\".config/worktrunk/config.toml\").read_text())'",
+]
+rollback_hint = "git -C \"$WT_DEPLOY_ROOT\" checkout \"$WT_PREV_SHA\" && ./install.sh"
