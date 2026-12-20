@@ -1,23 +1,23 @@
 <div align="center">
 
-# .dotfiles
-
-A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
-
-<p>
-  <img src="./assets/badges/cachyos.svg" height="28" alt="CachyOS">
-  <img src="./assets/badges/hyprland.svg" height="28" alt="Hyprland Lua">
-  <img src="./assets/badges/quickshell.svg" height="28" alt="Quickshell">
-  <img src="./assets/badges/tern.svg" height="28" alt="Tern">
-  <img src="./assets/badges/worktrunk.svg" height="28" alt="Worktrunk">
-</p>
-
-<a href="./assets/desktop.webp"><img src="./assets/showcase.gif" width="100%" alt="Hyprland + Quickshell live desktop showcase"></a>
+<img src="./assets/banner.svg" width="100%" alt=".dotfiles — Wayland workstation built around Hyprland Lua, low-RAM Quickshell, Tern and Worktrunk">
 
 <br><br>
 
-<a href="#gallery"><kbd>&ensp;Gallery&ensp;</kbd></a>&ensp;
-<a href="#fetch"><kbd>&ensp;Fetch&ensp;</kbd></a>&ensp;
+<p>
+  <a href="https://cachyos.org/"><img src="./assets/badges/cachyos.svg" height="28" alt="CachyOS"></a>
+  <a href="https://hyprland.org/"><img src="./assets/badges/hyprland.svg" height="28" alt="Hyprland Lua"></a>
+  <a href="https://github.com/gudkovWay/quickshell"><img src="./assets/badges/quickshell.svg" height="28" alt="Quickshell (~200 MiB)"></a>
+  <a href="https://github.com/gudkovWay/tern"><img src="./assets/badges/tern.svg" height="28" alt="Tern"></a>
+  <a href="https://github.com/max-sixty/worktrunk"><img src="./assets/badges/worktrunk.svg" height="28" alt="Worktrunk"></a>
+</p>
+
+<a href="./assets/tern-workspace.webp"><img src="./assets/showcase.gif" width="100%" alt="Hyprland Lua + Quickshell + skwd-wall-v2 + Tern live showcase"></a>
+
+<br><br>
+
+<a href="#showcase"><kbd>&ensp;Showcase&ensp;</kbd></a>&ensp;
+<a href="#highlights"><kbd>&ensp;Highlights&ensp;</kbd></a>&ensp;
 <a href="#stack"><kbd>&ensp;Stack&ensp;</kbd></a>&ensp;
 <a href="#keybindings"><kbd>&ensp;Keybindings&ensp;</kbd></a>&ensp;
 <a href="#install"><kbd>&ensp;Install&ensp;</kbd></a>&ensp;
@@ -25,52 +25,53 @@ A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 
 </div>
 
----
+<br>
 
-<a id="gallery"></a>
-
-## Gallery
+<a id="showcase"></a>
+<p align="center"><img src="./assets/headers/showcase.svg" width="100%" alt="01 SHOWCASE — SKWD-WALL-V2 · TERN · QUICKSHELL 3D OVERVIEW"></p>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="./assets/desktop.webp"><img src="./assets/desktop.webp" alt="Tiled Hyprland desktop with Quickshell bar, live wallpaper, pixfetch, btop and hyprland.lua"></a>
-      <br><sub><b>Desktop</b> — Hyprland Lua · Quickshell bar · live wallpaper</sub>
+      <a href="./assets/skwd-wall-v2.webp"><img src="./assets/skwd-wall-v2.webp" alt="Diagonal slashed parallax wallpaper picker (skwd-wall-v2) with native palette swatches"></a>
+      <br><sub><b>skwd-wall-v2</b> — Diagonal parallax picker · live palette swatches</sub>
     </td>
     <td width="50%" align="center">
-      <a href="./assets/quicksettings.webp"><img src="./assets/quicksettings.webp" alt="Quickshell QuickSettings card styled with live wallpaper accent"></a>
-      <br><sub><b>Quick settings</b> — Wallpaper-matched accent controls</sub>
+      <a href="./assets/tern-workspace.webp"><img src="./assets/tern-workspace.webp" alt="Tern GPU terminal in Rail layout over live wallpaper with Quickshell bar"></a>
+      <br><sub><b>Tern workspace</b> — Native Rust GPU terminal · Rail layout · Hyprland Lua</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="./assets/wallpaper-picker.webp"><img src="./assets/wallpaper-picker.webp" alt="Quickshell WallpaperPicker carousel over live wallpaper"></a>
-      <br><sub><b>Wallpaper picker</b> — Carousel preview over live engine</sub>
+      <a href="./assets/overview.webp"><img src="./assets/overview.webp" alt="Quickshell 3D CoverFlow workspace overview"></a>
+      <br><sub><b>3D Overview</b> — Quickshell CoverFlow workspace switcher</sub>
     </td>
     <td width="50%" align="center">
-      <a href="./assets/overview.webp"><img src="./assets/overview.webp" alt="Quickshell 3D CoverFlow workspace overview"></a>
-      <br><sub><b>Overview</b> — 3D CoverFlow workspace switcher</sub>
+      <a href="./assets/quicksettings.webp"><img src="./assets/quicksettings.webp" alt="Quickshell QuickSettings panel matched to live wallpaper accent"></a>
+      <br><sub><b>Quick settings</b> — Wallpaper-matched accent controls</sub>
     </td>
   </tr>
 </table>
 
-<a id="fetch"></a>
+<br>
 
-<div align="center">
-  <br>
-  <img src="./assets/fetch.png" width="72%" alt="pixfetch system summary inside Tern on CachyOS + Hyprland">
-</div>
+<a id="highlights"></a>
+<p align="center"><img src="./assets/headers/highlights.svg" width="100%" alt="02 HIGHLIGHTS — MEMORY OPTIMIZATION · WAYLAND ARCHITECTURE"></p>
 
----
+- **Low-RAM Quickshell (~185–300 MiB vs 1 GiB+ stock):** Custom [`gudkovWay/quickshell`](https://github.com/gudkovWay/quickshell) engine fork (`image://qscover/` native-pixel bounded wallpaper decoding + Qt 6.12 fixes) paired with the QML shell config built right into [`config/quickshell/`](config/quickshell/) (serialized decoding, on-demand panels/surfaces, lazy launcher/media models, `nothp` + jemalloc tuning).
+- **4K@60fps live wallpapers at ~148 MiB RAM (16× drop):** [`skwd-paper`](https://github.com/gudkovWay/skwd-paper) + NVIDIA LoadMonitor profile drop-in (`nv/nvidia-application-profiles-rc.d/20-skwd-wall-no-load-monitor`) + isolated systemd Vulkan layer stripping (`systemd/user/skwd-walld.service.d/10-memory.conf`) eliminate multi-gigabyte driver telemetry leaks while keeping zero-copy Wayland dmabuf presentation smooth at 60fps.
+- **Lua-driven Hyprland + hardware integration:** Modular [`config/hypr/hyprland.lua`](config/hypr/hyprland.lua) wired into [`shell-openrgb-sync`](https://github.com/gudkovWay/shell-openrgb-sync) (LED PWM gamma `2.2`, night-dimming, DPMS blackout) and [`shell-gamepad-launcher`](https://github.com/gudkovWay/shell-gamepad-launcher) (shake-to-open Flydigi Vader 5 Pro HID gestures).
+- **Resource-aware parallel AI agents:** Deterministic `systemd` / cgroup v2 `guarded-run` with persistent per-job RAM profiling across disposable Git worktrees, plus `wt ship` for personal repos → **[`docs/worktrunk.md`](docs/worktrunk.md)**.
+
+<br>
 
 <a id="stack"></a>
-
-## What's inside
+<p align="center"><img src="./assets/headers/stack.svg" width="100%" alt="03 STACK — COMPOSITOR · SHELL · TERMINAL · HARDWARE"></p>
 
 | Component | Implementation | Config / Repo |
 |---|---|---|
 | **Compositor** | Hyprland configured in Lua (`hyprland.lua` + `config/*.lua`) | [`config/hypr/`](config/hypr/) |
-| **Desktop shell** | Quickshell (primary) · Noctalia (fallback) | [`config/hypr/config/quickshell.lua`](config/hypr/config/quickshell.lua), [`config/noctalia/`](config/noctalia/) |
+| **Desktop shell** | Low-RAM [`Quickshell`](https://github.com/gudkovWay/quickshell) (`~185–300 MiB` vs 1 GiB+ stock) · Noctalia fallback | [`config/quickshell/`](config/quickshell/), [`config/hypr/config/quickshell.lua`](config/hypr/config/quickshell.lua), [`config/noctalia/`](config/noctalia/) |
 | **Wallpapers** | `awww-daemon` + [`skwd-wall`](https://github.com/gudkovWay/skwd-wall) / [`skwd-paper`](https://github.com/gudkovWay/skwd-paper) | [`config/hypr/config/autostart.lua`](config/hypr/config/autostart.lua) |
 | **Terminal & AI** | [`Tern`](https://github.com/gudkovWay/tern) (Rail layout, ACP) · [`tern-companion`](https://github.com/gudkovWay/tern-companion) · OMP | [`config/tern/`](config/tern/), [`omp/`](omp/), [`agents/skills/`](agents/skills/) |
 | **Editors & shell** | Neovim (Lua) · Zed · Fish · Starship · Kitty · Alacritty | [`config/nvim/`](config/nvim/), [`config/zed/`](config/zed/), [`config/fish/`](config/fish/) |
@@ -78,11 +79,10 @@ A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 | **Utilities** | `satty` · `cliphist` · `hyprsunset` · Lazygit · Yazi · btop · cava | [`config/satty/`](config/satty/), [`systemd/user/`](systemd/user/) |
 | **Agent execution** | Worktrunk hooks · `guarded-run` cgroup v2 profiler · `wt ship` | [`config/worktrunk/`](config/worktrunk/) |
 
----
+<br>
 
 <a id="keybindings"></a>
-
-## Keybindings
+<p align="center"><img src="./assets/headers/keybindings.svg" width="100%" alt="04 KEYBINDINGS — HYPRLAND LUA · QUICKSHELL IPC · MEDIA"></p>
 
 <details>
 <summary><b>Cheat sheet</b> — Hyprland &amp; Quickshell shortcuts (from <code>config/hypr/config/binds.lua</code> &amp; <code>quickshell.lua</code>)</summary>
@@ -95,7 +95,7 @@ A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 | `Super + H / J / K / L` | Focus window (Vim directions; arrows also bound) |
 | `Super + Shift + H / J / K / Right` | Move focused window |
 | `Super + Q` / `Super + F` / `Super + A` | Close · Fullscreen · Toggle centered `1280×720` float |
-| `Super + Tab` / `Super + Shift + Tab` | Quickshell workspace overview / reverse |
+| `Super + Tab` / `Super + Shift + Tab` | Quickshell 3D workspace overview / reverse |
 | `Super + [0–9]` | Switch workspace (`1–10` on `DP-3`, `11–20` on `DP-2`) |
 | `Super + Shift + [0–9]` / `Super + Ctrl + [0–9]` | Move window to workspace (follow / silent) |
 | `Super + S` / `Super + Shift + S` | Toggle scratchpad (`special:magic`) / send window |
@@ -106,7 +106,7 @@ A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 | `Super + Space` / `Super + R` | Quickshell launcher |
 | `Super + X` / `Super + I` | Quick settings panel |
 | `Super + Z` / `Super + ,` | Shell settings |
-| `Super + Shift + W` | Wallpaper picker (`skwd-wall`) |
+| `Super + Shift + W` | Wallpaper picker (`skwd-wall-v2`) |
 | `Super + Alt + [` / `]` | Previous / next wallpaper |
 | `Super + Shift + N` | Toggle night mode |
 | `Super + N` / `Super + Alt + D` | Notification center / Do Not Disturb |
@@ -127,11 +127,10 @@ A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 
 </details>
 
----
+<br>
 
 <a id="install"></a>
-
-## Install
+<p align="center"><img src="./assets/headers/install.svg" width="100%" alt="05 INSTALL — IDEMPOTENT SYMLINKS · PRIVATE OVERLAY"></p>
 
 Requires Arch Linux / CachyOS with `systemd --user` (cgroup v2), `hyprland`, `quickshell`, `awww`, `fish`, `python3`, `git`, and `uwsm`.
 
@@ -147,6 +146,4 @@ Existing differing regular files are never overwritten (`WARN` is printed; pass 
 
 ---
 
-## Credits
-
-Built with [CachyOS](https://cachyos.org/), [Hyprland](https://hyprland.org/), [Quickshell](https://quickshell.org/), [Noctalia](https://github.com/noctalia-dev/noctalia), [Tern](https://github.com/stencil-hq/tern), [OMP](https://github.com/can1357/oh-my-pi), [Worktrunk](https://github.com/max-sixty/worktrunk), [skwd-wall](https://github.com/liixini/skwd-wall), [awww](https://codeberg.org/LGFae/awww), and [flydigi-vader5](https://github.com/BANANASJIM/flydigi-vader5).
+<sub>Built with <a href="https://cachyos.org/">CachyOS</a>, <a href="https://hyprland.org/">Hyprland</a>, <a href="https://quickshell.org/">Quickshell</a>, <a href="https://github.com/noctalia-dev/noctalia">Noctalia</a>, <a href="https://github.com/stencil-hq/tern">Tern</a>, <a href="https://github.com/can1357/oh-my-pi">OMP</a>, <a href="https://github.com/max-sixty/worktrunk">Worktrunk</a>, <a href="https://github.com/liixini/skwd-wall">skwd-wall</a>, <a href="https://codeberg.org/LGFae/awww">awww</a>, and <a href="https://github.com/BANANASJIM/flydigi-vader5">flydigi-vader5</a>.</sub>

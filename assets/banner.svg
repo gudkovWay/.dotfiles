@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="184" viewBox="0 0 960 184" role="img" aria-label=".dotfiles — Wayland workstation built around Hyprland Lua, low-RAM Quickshell, Tern and Worktrunk">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131620"/>
+      <stop offset="60%" stop-color="#171a27"/>
+      <stop offset="100%" stop-color="#1c1929"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#faa178"/>
+      <stop offset="50%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="slash-peach" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#faa178" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#faa178" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="slash-lilac" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="slash-blue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#89b4fa" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0.03"/>
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="959" height="183" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect x="0" y="0" width="960" height="184" fill="url(#bg)"/>
+    <!-- Subtle geometric grid dots -->
+    <g fill="#3a4158" fill-opacity="0.35">
+      <circle cx="48" cy="36" r="1"/><circle cx="72" cy="36" r="1"/><circle cx="96" cy="36" r="1"/>
+      <circle cx="48" cy="60" r="1"/><circle cx="72" cy="60" r="1"/><circle cx="96" cy="60" r="1"/>
+    </g>
+    <!-- Diagonal parallax slashes echoing skwd-wall-v2 (framed cleanly between wordmark & right telemetry) -->
+    <polygon points="540,0 594,0 506,184 452,184" fill="url(#slash-blue)"/>
+    <polygon points="606,0 672,0 584,184 518,184" fill="url(#slash-lilac)"/>
+    <polygon points="684,0 756,0 668,184 596,184" fill="url(#slash-peach)"/>
+    <line x1="606" y1="0" x2="518" y2="184" stroke="#c4b5fd" stroke-opacity="0.30" stroke-width="1"/>
+    <line x1="684" y1="0" x2="596" y2="184" stroke="#faa178" stroke-opacity="0.48" stroke-width="1.2"/>
+    <!-- Left accent rail -->
+    <rect x="0" y="28" width="4" height="128" rx="2" fill="#faa178"/>
+    <!-- Top kicker -->
+    <text x="42" y="48" fill="#faa178" font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600" letter-spacing="2.4">WAYLAND WORKSTATION  ·  CACHYOS</text>
+    <!-- Main display wordmark (peach leading dot) -->
+    <text x="40" y="106" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="50" font-weight="800" letter-spacing="-1.0"><tspan fill="#faa178">.</tspan>dotfiles</text>
+    <!-- Subtitle -->
+    <text x="42" y="138" fill="#9ca3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15.5" font-weight="500">Hyprland Lua  ·  Low-RAM Quickshell  ·  Tern  ·  Worktrunk</text>
+    <!-- Accent hairline -->
+    <rect x="42" y="154" width="420" height="2" rx="1" fill="url(#accent-line)"/>
+    <!-- Right telemetry specs on clean dark surface -->
+    <g font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600" text-anchor="end">
+      <text x="920" y="54" fill="#f1f5f9">~185 MiB <tspan fill="#9ca3b8" font-weight="400">QUICKSHELL</tspan></text>
+      <text x="920" y="96" fill="#f1f5f9">4K@60fps <tspan fill="#9ca3b8" font-weight="400">~148 MiB WALL</tspan></text>
+      <text x="920" y="138" fill="#f1f5f9">cgroup v2 <tspan fill="#9ca3b8" font-weight="400">GUARDED-RUN</tspan></text>
+    </g>
+  </g>
+  <rect x="0.5" y="0.5" width="959" height="183" rx="14" fill="none" stroke="#2d3347"/>
+</svg>
