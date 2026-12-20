@@ -1,0 +1,13 @@
+[Unit]
+Description=Screen Off cooling (CPU, GPU and NVMe)
+PartOf=graphical-session.target
+ConditionPathExists=%t/screen-off-rgb.lock
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 %h/.config/hypr/scripts/pc-fans/pc-fans-guard.py
+# Also runs after crashes, SIGKILL and watchdog expiry, once all writers are gone.
+ExecStopPost=%h/.config/hypr/scripts/pc-fans/pc-fans.sh default
+WatchdogSec=12s
+WatchdogSignal=SIGKILL
+TimeoutStopSec=2s

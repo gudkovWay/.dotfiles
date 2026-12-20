@@ -59,13 +59,16 @@ list_repo_files() {
 # ── Public core ────────────────────────────────────────────────────────────
 while IFS= read -r -d '' f; do
   case "$f" in
-    config/worktrunk/config.toml.example|config/quickshell/*) continue ;;
+    config/worktrunk/config.toml.example|config/quickshell/*|config/hypr/scripts/pc-fans/*) continue ;;
   esac
   link "$REPO" "$f" "$CONFIG/${f#config/}"
 done < <(list_repo_files "$REPO" config)
 
 if [[ -d "$REPO/config/quickshell" ]]; then
   link "$REPO" "config/quickshell" "$CONFIG/quickshell"
+fi
+if [[ -d "$REPO/config/hypr/scripts/pc-fans" ]]; then
+  link "$REPO" "config/hypr/scripts/pc-fans" "$CONFIG/hypr/scripts/pc-fans"
 fi
 
 while IFS= read -r -d '' u; do

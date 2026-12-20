@@ -12,11 +12,31 @@
 # средствами Hyprland и говорит об этом уведомлением: остаться с тёмными
 # экранами, которые нечем зажечь, хуже, чем проснуться не от той клавиши.
 #
+# Вместе с экранами гасится RGB-подсветка: wake-on-space.py сразу ПЕРЕД dpms
+# off ставит маркер-файл (${XDG_RUNTIME_DIR:-/tmp}/screen-off-rgb.lock, путь
+# переопределяется SCREEN_OFF_RGB_LOCK) и зовёт обычный sync палитры —
+# quickshell-openrgb-sync.sh видит маркер и выдаёт 0%; любой фоновый sync во
+# тьме делает то же. При любом пробуждении маркер снимается и делает полный
+# ре-синк — цвет заново берётся из палитры, хранить «прежнее» состояние не
+# нужно. `on` ниже делает то же самое: ждун убит сигналом и маркер снять не
+# успел, поэтому on снимает его сам после `dpms on`. Запасной режим (демон
+# молчит, будит любая клавиша) подсветку не трогает: будильщика нет, и
+# возвращать яркость было бы некому.
+#
 # ПОЧЕМУ ДЕМОН, А НЕ БИНД. Пока DPMS выключен, Hyprland не обрабатывает бинды
 # вовсе — проверено на живой сессии: сабмап во тьме активен, бинд на пробел в
 # нём зарегистрирован, нажатие не делает ничего (ни Lua-колбэк, ни exec_cmd),
 # а при зажжённых экранах тот же бинд срабатывает мгновенно. Отсюда и evdev:
 # демон читает клавиатуру напрямую, мимо композитора.
+#
+# ПОЧЕМУ ЮНИТ, А НЕ `setsid &`. Панель запускает команды в transient-юните,
+# и по завершении юнита systemd вычищает его cgroup целиком — вместе с фоновым
+# ждуном: setsid рвёт сессию и группу процессов, но из cgroup не выносит.
+# Оставленный так ждун умирал сразу после гашения (экраны тёмные, пробел мёртв),
+# а его предсмертный `dpms off` мог прилететь даже после чужого `on`. Поэтому
+# ждун поднимается собственным юнитом через systemd-run — он сиблинг
+# вызывающему, а не потомок, и cgroup вызывающего его не заберёт. Фолбэк на
+# старый путь — для запуска там, где user-менеджер недоступен.
 #
 # ЧТОБЫ РАБОТАЛ ПРОБЕЛ, нужен доступ к /dev/input/event*, а узлы клавиатур
 # лежат root:input. Выдавать этот доступ себе (правилом с uaccess) нельзя:
@@ -35,32 +55,35 @@
 # `dispatch dpms` гасит только сигнал: композитор продолжает считать монитор
 # подключённым, окна остаются где были.
 #
-# Лок-скрин отсюда не запускается: гашение и блокировка — разные вещи, а
-# hyprlock/hypridle в системе и не стоят. Свой таймаут простоя (в Noctalia)
-# скрипт не трогает — он отсчитывает бездействие и сработает по-своему.
+# Гашение не блокирует сеанс. Явный лок (lock/lock_and_suspend, хоткей)
+# сам зажигает экраны.
 #
 # Конфиг здесь на Lua, и старый `hyprctl keyword` на нём не работает вовсе:
 # отвечает «keyword can't work with non-legacy parsers. Use eval.» и молча
 # ничего не меняет. Всё на лету ставится через `hyprctl eval` тем же
 # `hl.config`/`hl.dispatch`, каким написан сам конфиг.
-#
-# Форма вызова dpms подобрана перебором, и ни одна очевидная не работает.
-# `hyprctl dispatch dpms off` на Lua-конфиге падает разбором («')' expected
-# near 'off'») — и через сокет напрямую тоже, старый путь тут мёртв целиком.
-# `hl.dsp.dpms("off")` отвечает «ok» и НЕ ДЕЛАЕТ НИЧЕГО: это не вызов, а
-# конструктор диспетчера, его ещё надо передать в `hl.dispatch`. Ошибка на
-# другой команде это и подсказывала — «expected a dispatcher (e.g.
-# hl.dsp.window.close())», — но при верном синтаксисе молчаливое «ok» ничем не
-# отличается от сделанного, и проверять приходится по `dpmsStatus`.
 set -euo pipefail
 
-WAKER="$(dirname "$(readlink -f "$0")")/wake-on-space.py"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+CONFIG_SCRIPTS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/scripts"
+WAKER="$SCRIPT_DIR/wake-on-space.py"
+RGB_SYNC="$SCRIPT_DIR/quickshell-openrgb-sync.sh"
+[ -x "$RGB_SYNC" ] || RGB_SYNC="$CONFIG_SCRIPTS_DIR/quickshell-openrgb-sync.sh"
+# Экстра-переход тьмы (кулеры, сторож, профиль питания, обои) — тот же скрипт,
+# что зовёт клиент wake-on-space.py. Здесь он нужен для пути «on без клиента»:
+# ждуна убивают сигналом, и его finally не выполняется, поэтому возврат делает
+# кто-то ещё.
+EXTRAS="$SCRIPT_DIR/screen-off-extras.sh"
+# Маркер тьмы: тот же путь, что в wake-on-space.py и quickshell-openrgb-sync.sh.
+# Существует, пока экраны погашены, и держит подсветку на 0%.
+SCREEN_OFF_RGB_LOCK="${SCREEN_OFF_RGB_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/screen-off-rgb.lock}"
 PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/monitors-waker.pid"
 
 # Убиваем именно своего ждуна: pid из файла и только если по этому pid
 # действительно он — за время сна номер могли переиспользовать.
 stop_waker() {
     local pid
+    systemctl --user stop monitors-waker >/dev/null 2>&1 || true
     [ -r "$PIDFILE" ] || return 0
     pid=$(cat "$PIDFILE" 2>/dev/null) || true
     if [ -n "${pid:-}" ] && grep -qa "wake-on-space.py" "/proc/$pid/cmdline" 2>/dev/null; then
@@ -82,17 +105,35 @@ off() {
     stop_waker
     if "$WAKER" --probe 2>/dev/null; then
         wake_by_any_key false
-        # Гасит сам клиент — уже после того, как демон подтвердил, что открыл
-        # клавиатуры. Гасить раньше нельзя: в промежутке пробел потерялся бы.
-        # Он же и зажигает по пробелу, поэтому `on` ему не нужен.
-        setsid "$WAKER" >/dev/null 2>&1 &
-        echo $! > "$PIDFILE"
+        local -a run_env=(-E "PATH=$PATH")
+        if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+            run_env+=(-E "HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE")
+        fi
+        if systemd-run --user --unit=monitors-waker --collect \
+                "${run_env[@]}" \
+                "$WAKER" >/dev/null 2>&1; then
+            local pid="" i
+            for i in 1 2 3 4 5; do
+                pid="$(systemctl --user show monitors-waker -p MainPID --value 2>/dev/null)" || true
+                if [ "$pid" -gt 0 ] 2>/dev/null; then
+                    echo "$pid" > "$PIDFILE"
+                    break
+                fi
+                pid=""
+                sleep 0.1
+            done
+        else
+            setsid "$WAKER" >/dev/null 2>&1 &
+            echo $! > "$PIDFILE"
+        fi
     else
         wake_by_any_key true
         hyprctl eval 'hl.dispatch(hl.dsp.dpms("off"))' >/dev/null
-        noctalia msg notification-show "Мониторы" \
-            "Демон пробуждения не отвечает — экраны разбудит любая клавиша, не только пробел" \
-            >/dev/null 2>&1 || true
+        if command -v noctalia >/dev/null 2>&1; then
+            noctalia msg notification-show "Мониторы" \
+                "Демон пробуждения не отвечает — экраны разбудит любая клавиша, не только пробел" \
+                >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -100,13 +141,22 @@ off() {
 # на этих двух — пара секунд. Так что сразу после `on` проверка `state` ещё
 # может честно ответить off; это не ошибка.
 on() {
-    hyprctl eval 'hl.dispatch(hl.dsp.dpms("on"))' >/dev/null
+    systemctl --user kill --kill-who=all --signal=SIGKILL monitors-waker \
+        >/dev/null 2>&1 || true
     stop_waker
+    hyprctl eval 'hl.dispatch(hl.dsp.dpms("on"))' >/dev/null
+    rm -f "$SCREEN_OFF_RGB_LOCK"
+    # A separate oneshot survives this caller and does not delay display wake.
+    if ! timeout 2 systemctl --user start --no-block night-mode-restore.service; then
+        printf 'monitors: could not enqueue night-mode restore\n' >&2
+    fi
+    timeout 5 "$EXTRAS" wake >/dev/null 2>&1 || true
+    if [ -x "$RGB_SYNC" ]; then
+        "$RGB_SYNC" >/dev/null 2>&1 </dev/null || true
+    fi
 }
 
 state() {
-    # dpmsStatus: true — горит, false — погашен. Хватит первого монитора:
-    # гасим всегда все разом.
     hyprctl -j monitors | grep -o '"dpmsStatus": *[a-z]*' | head -1 |
         grep -q true && echo on || echo off
 }
