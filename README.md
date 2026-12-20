@@ -1,191 +1,152 @@
+<div align="center">
+
 # .dotfiles
 
-A Wayland workstation built for software engineering and parallel AI agents.
+A personal Wayland desktop built around **Hyprland (Lua)** and **Quickshell**.
 
-`CachyOS` · `Hyprland (Lua)` · `Quickshell` · `Tern` · `OMP` · `Worktrunk`
+<p>
+  <img src="./assets/badges/cachyos.svg" height="28" alt="CachyOS">
+  <img src="./assets/badges/hyprland.svg" height="28" alt="Hyprland Lua">
+  <img src="./assets/badges/quickshell.svg" height="28" alt="Quickshell">
+  <img src="./assets/badges/tern.svg" height="28" alt="Tern">
+  <img src="./assets/badges/worktrunk.svg" height="28" alt="Worktrunk">
+</p>
+
+<a href="./assets/desktop.webp"><img src="./assets/showcase.gif" width="100%" alt="Hyprland + Quickshell live desktop showcase"></a>
+
+<br><br>
+
+<a href="#gallery"><kbd>&ensp;Gallery&ensp;</kbd></a>&ensp;
+<a href="#fetch"><kbd>&ensp;Fetch&ensp;</kbd></a>&ensp;
+<a href="#stack"><kbd>&ensp;Stack&ensp;</kbd></a>&ensp;
+<a href="#keybindings"><kbd>&ensp;Keybindings&ensp;</kbd></a>&ensp;
+<a href="#install"><kbd>&ensp;Install&ensp;</kbd></a>&ensp;
+<a href="./docs/worktrunk.md"><kbd>&ensp;Worktrunk&ensp;</kbd></a>
+
+</div>
 
 ---
 
-## Overview
+<a id="gallery"></a>
 
-Personal Linux desktop and engineering environment designed around two constraints: a responsive, keyboard-first Wayland desktop configured as real code, and predictable local execution when running multiple AI coding agents, compilers, and test suites in parallel.
+## Gallery
 
-- [The desktop](#the-desktop) — Lua-driven Hyprland, Quickshell shell, wallpaper & hardware sync
-- [The development environment](#the-development-environment) — Tern, OMP, shared agent skills, editors
-- [Resource-aware execution](#resource-aware-execution) — Worktrunk hooks and `guarded-run` persistent cgroup v2 profiler
-- [Public core, private overlay](#public-core-private-overlay) — Clean separation of public configs, private repos, and local keys
-- [Installation](#installation) — Dry-run, adoption, private overlay, and verification gates
-- [Repository layout](#repository-layout) — Directory map and submodules
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="./assets/desktop.webp"><img src="./assets/desktop.webp" alt="Tiled Hyprland desktop with Quickshell bar, live wallpaper, pixfetch, btop and hyprland.lua"></a>
+      <br><sub><b>Desktop</b> — Hyprland Lua · Quickshell bar · live wallpaper</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="./assets/quicksettings.webp"><img src="./assets/quicksettings.webp" alt="Quickshell QuickSettings card styled with live wallpaper accent"></a>
+      <br><sub><b>Quick settings</b> — Wallpaper-matched accent controls</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="./assets/wallpaper-picker.webp"><img src="./assets/wallpaper-picker.webp" alt="Quickshell WallpaperPicker carousel over live wallpaper"></a>
+      <br><sub><b>Wallpaper picker</b> — Carousel preview over live engine</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="./assets/overview.webp"><img src="./assets/overview.webp" alt="Quickshell 3D CoverFlow workspace overview"></a>
+      <br><sub><b>Overview</b> — 3D CoverFlow workspace switcher</sub>
+    </td>
+  </tr>
+</table>
+
+<a id="fetch"></a>
+
+<div align="center">
+  <br>
+  <img src="./assets/fetch.png" width="72%" alt="pixfetch system summary inside Tern on CachyOS + Hyprland">
+</div>
 
 ---
 
-## The desktop
+<a id="stack"></a>
 
-Hyprland is configured in **Lua** ([`config/hypr/hyprland.lua`](config/hypr/hyprland.lua)) split into focused modules (`monitors`, `workspaces`, `windowrules`, `binds`, `quickshell`, `autostart`, `gaming`, `agent_workspace_gallery`, `system_design_frame`). **Quickshell** serves as the primary desktop shell (bar, launcher, notifications, OSD, lockscreen, media shade, overview), with **Noctalia** configurations kept intact as a documented fallback.
+## What's inside
 
-Desktop visuals extend into physical hardware: wallpaper palettes drive GTK/Qt/terminal/editor themes, [`noctalia-openrgb-sync`](https://github.com/gudkovWay/noctalia-openrgb-sync) pushes Material You accents to OpenRGB devices, and `vader5d` handles custom Flydigi Vader 5 Pro gamepad layers and udev integration.
-
-| Component | Implementation | Path |
+| Component | Implementation | Config / Repo |
 |---|---|---|
-| Compositor | Hyprland (Lua config + `hyprpm` plugins) | [`config/hypr/`](config/hypr/) |
-| Desktop shell | Quickshell (primary) · Noctalia (fallback) | [`config/hypr/config/quickshell.lua`](config/hypr/config/quickshell.lua), [`config/noctalia/`](config/noctalia/) |
-| Wallpapers | `awww-daemon` + [`skwd-wall`](https://github.com/gudkovWay/skwd-wall) | [`config/hypr/config/autostart.lua`](config/hypr/config/autostart.lua) |
-| Screenshots & clipboard | `satty` + `wl-paste` / `cliphist` | [`config/satty/`](config/satty/) |
-| Night light & RGB | `hyprsunset` + `night-mode.timer` + OpenRGB sync | [`systemd/user/`](systemd/user/), [`config/OpenRGB/`](config/OpenRGB/) |
-| Gamepad & hardware | `vader5d` + udev rules + gamepad cover launcher | [`config/vader5/`](config/vader5/), [`system/`](system/) |
-| Theming | Material You / Nibelung Dark across GTK 3/4, Qt 5/6, Rofi | [`config/gtk-3.0/`](config/gtk-3.0/), [`config/gtk-4.0/`](config/gtk-4.0/), [`config/qt6ct/`](config/qt6ct/) |
+| **Compositor** | Hyprland configured in Lua (`hyprland.lua` + `config/*.lua`) | [`config/hypr/`](config/hypr/) |
+| **Desktop shell** | Quickshell (primary) · Noctalia (fallback) | [`config/hypr/config/quickshell.lua`](config/hypr/config/quickshell.lua), [`config/noctalia/`](config/noctalia/) |
+| **Wallpapers** | `awww-daemon` + [`skwd-wall`](https://github.com/gudkovWay/skwd-wall) / [`skwd-paper`](https://github.com/gudkovWay/skwd-paper) | [`config/hypr/config/autostart.lua`](config/hypr/config/autostart.lua) |
+| **Terminal & AI** | [`Tern`](https://github.com/gudkovWay/tern) (Rail layout, ACP) · [`tern-companion`](https://github.com/gudkovWay/tern-companion) · OMP | [`config/tern/`](config/tern/), [`omp/`](omp/), [`agents/skills/`](agents/skills/) |
+| **Editors & shell** | Neovim (Lua) · Zed · Fish · Starship · Kitty · Alacritty | [`config/nvim/`](config/nvim/), [`config/zed/`](config/zed/), [`config/fish/`](config/fish/) |
+| **Hardware & RGB** | [`shell-openrgb-sync`](https://github.com/gudkovWay/shell-openrgb-sync) · [`shell-gamepad-launcher`](https://github.com/gudkovWay/shell-gamepad-launcher) · `vader5d` | [`config/OpenRGB/`](config/OpenRGB/), [`config/vader5/`](config/vader5/), [`system/`](system/) |
+| **Utilities** | `satty` · `cliphist` · `hyprsunset` · Lazygit · Yazi · btop · cava | [`config/satty/`](config/satty/), [`systemd/user/`](systemd/user/) |
+| **Agent execution** | Worktrunk hooks · `guarded-run` cgroup v2 profiler · `wt ship` | [`config/worktrunk/`](config/worktrunk/) |
 
 ---
 
-## The development environment
+<a id="keybindings"></a>
 
-The daily workspace centers on **Tern** — a native Rust GPU terminal running in `Rail` layout (`dark-celestial`, `MonaspiceKr Nerd Font Mono`, `tmux`-style `Ctrl-a` prefix) with automatic ACP agent blocks, canvas views, and memory-board search wired directly into keybindings ([`config/tern/settings.json`](config/tern/settings.json)).
-
-Agent behavior is shared cleanly across tools:
-- **OMP** (`omp/`): hooks (`context-reanchor`), engineering rules (`heavy-jobs-resource-guard`, `git-history`, `verdict-first`, `artifact-hygiene`), custom skills, and Herdr local-file helpers.
-- **Cross-harness skills** (`agents/skills/`): reusable skills symlinked into `~/.agents/skills/`.
-- **Agent window isolation**: `hypr-agent-guard` + `windowrules.lua` keep spawned agent/headless windows off the active workspace.
-
-| Role | Choice | Path |
-|---|---|---|
-| Primary terminal | Tern (Rust native, Rail layout, ACP) | [`config/tern/`](config/tern/) |
-| Secondary terminals | Kitty · Alacritty | [`config/kitty/`](config/kitty/), [`config/alacritty/`](config/alacritty/) |
-| Editors | Neovim (Lua + smoke suite) · Zed · Micro | [`config/nvim/`](config/nvim/), [`config/zed/`](config/zed/), [`config/micro/`](config/micro/) |
-| Shell & prompt | Fish (CachyOS base) · Starship | [`config/fish/`](config/fish/), [`config/starship.toml`](config/starship.toml) |
-| TUI utilities | Lazygit · Yazi · btop · cava · fastfetch | [`config/lazygit/`](config/lazygit/), [`config/yazi/`](config/yazi/), [`config/btop/`](config/btop/) |
-
----
-
-## Resource-aware execution
-
-> **Disposable worktrees. Persistent resource knowledge.**
->
-> Each heavy job learns from previous executions, even after its Git worktree is removed or the machine reboots.
-
-Running parallel AI agents across linked Git worktrees makes local builds, typechecks, and test suites collide easily — either freezing the desktop or starving concurrent runs with stale static guesses. [`config/worktrunk/projects/`](config/worktrunk/projects/) solves this with **`guarded-run`**: a deterministic `systemd` / cgroup v2 admission controller and persistent per-job RAM profiler.
-
-```mermaid
-flowchart TD
-    A["Worktrunk / AI agents"] --> B["guarded-run"]
-    P[("Persistent job profiles")] --> B
-    B --> C{"Resource admission"}
-    C -->|"Insufficient budget"| D["Queue / defer (exit 75)"]
-    D --> C
-    C -->|"Admitted"| E["systemd / cgroup v2 scope"]
-    E --> F["Build · Test · Typecheck"]
-    F --> G["Record memory.peak & OOM events"]
-    G --> P
-```
-
-### How it works
-
-1. **Repo-shared persistent profiles**: Profiles live outside any repository or worktree under `$XDG_STATE_HOME/omp-heavy-jobs/profiles.json`, keyed by `(git-common-dir, --job)` (falling back to a command digest when `--job` is omitted). All linked worktrees of a repository share learned memory profiles across `wt cleanup` and reboots.
-2. **Real cgroup v2 feedback**: Every run executes inside a dedicated transient scope under `omp-heavy.slice` with verified `MemoryHigh` (soft reclaim/throttling pressure), `MemoryMax` (hard cap), `MemorySwapMax=0`, `TasksMax`, `CPUQuota`, and `IOWeight`. After exit, `guarded-run` records actual `memory.peak`, `pids.peak`, and `memory.events` (`oom_kill`).
-3. **Adaptive sizing & OOM recovery**: Learned profiles adapt both upward and downward as workloads evolve across a decaying recent window. An observed OOM raises an `oom_floor` so retries are not under-provisioned, and clears that floor after consecutive clean runs.
-4. **Shared admission & Node heap alignment**: Before launching or expanding an elastic job, admission checks live `MemAvailable` minus a reserved host floor and all currently unused memory promises across active scopes. For Node workloads, `NODE_OPTIONS` (`--max-old-space-size`) is automatically bounded inside the admitted cgroup limit.
+## Keybindings
 
 <details>
-<summary>Usage example & Worktrunk hook suite</summary>
+<summary><b>Cheat sheet</b> — Hyprland &amp; Quickshell shortcuts (from <code>config/hypr/config/binds.lua</code> &amp; <code>quickshell.lua</code>)</summary>
 
-```bash
-# Run a profiled elastic job (learns real memory.peak under --job label)
-~/.config/worktrunk/projects/guarded-run \
-  --job typecheck:web \
-  --need 3G --elastic --ceiling 6G --wait 60 \
-  -- npm run typecheck
-```
+<br>
 
-Reusable hooks in [`config/worktrunk/projects/`](config/worktrunk/projects/):
-- `guarded-run`, `resource_guard.py`, `resource_policy.py`, `resource_executor.py` — cgroup v2 admission controller, elastic scaler, and persistent `ProfileStore`
-- `deps-bootstrap` — isolated dependency bootstrap for fresh worktrees
-- `project-environment`, `dev-session`, `ui-session`, `dev_support.py` — profile-driven dev/UI lifecycle reading optional local project definitions (`~/.config/worktrunk/projects.local.json`)
-- `post-merge-cleanup` — fail-closed worktree cleanup with pluggable repository registry hooks
-- `branch-name-limit` — configurable branch-length guard (`WORKTREE_BRANCH_LIMIT`, `WORKTREE_BRANCH_PREFIX`)
+#### Windows &amp; Workspaces
+| Keys | Action |
+|---|---|
+| `Super + H / J / K / L` | Focus window (Vim directions; arrows also bound) |
+| `Super + Shift + H / J / K / Right` | Move focused window |
+| `Super + Q` / `Super + F` / `Super + A` | Close · Fullscreen · Toggle centered `1280×720` float |
+| `Super + Tab` / `Super + Shift + Tab` | Quickshell workspace overview / reverse |
+| `Super + [0–9]` | Switch workspace (`1–10` on `DP-3`, `11–20` on `DP-2`) |
+| `Super + Shift + [0–9]` / `Super + Ctrl + [0–9]` | Move window to workspace (follow / silent) |
+| `Super + S` / `Super + Shift + S` | Toggle scratchpad (`special:magic`) / send window |
 
-Policy constants and tests live in [`config/worktrunk/projects/resource_policy.py`](config/worktrunk/projects/resource_policy.py) and [`config/worktrunk/projects/tests/`](config/worktrunk/projects/tests/).
+#### Shell, Panels &amp; Visuals
+| Keys | Action |
+|---|---|
+| `Super + Space` / `Super + R` | Quickshell launcher |
+| `Super + X` / `Super + I` | Quick settings panel |
+| `Super + Z` / `Super + ,` | Shell settings |
+| `Super + Shift + W` | Wallpaper picker (`skwd-wall`) |
+| `Super + Alt + [` / `]` | Previous / next wallpaper |
+| `Super + Shift + N` | Toggle night mode |
+| `Super + N` / `Super + Alt + D` | Notification center / Do Not Disturb |
+| `Super + V` | Clipboard history (`cliphist`) |
+| `Super + Shift + L` / `Super + Shift + P` | Lockscreen / Power menu |
+
+#### Apps, Capture &amp; Media
+| Keys | Action |
+|---|---|
+| `Super + Return` | Tern terminal |
+| `Super + B` / `Super + E` / `Super + T` | Browser · File manager · AyuGram |
+| `Super + G` | Game launcher (`filmstrip-picker --mode all`) |
+| `Super + M` / `Super + Alt + M` / `Super + Shift + M` | Media shade · Music queue (`tmus`) · Wallpaper audio FX |
+| `Super + Alt + A` | AI model limits panel |
+| `Print` / `Super + Print` | Screenshot region / screen → `satty` |
+| `Shift + Print` / `Super + Shift + Print` | Screen record region / monitor |
+| `Super + P` | Color picker (`hyprpicker`) |
 
 </details>
 
 ---
 
-## Public core, private overlay
+<a id="install"></a>
 
-This repository contains only portable, public configuration. Private repository registries, work-specific Worktrunk `[projects.*]` mappings, host-specific overrides, and shell abbreviations live in a separate private repository overlaid at install time.
+## Install
 
-```mermaid
-flowchart LR
-    PUB["Public .dotfiles: desktop · shell · Worktrunk core"] --> INST["install.sh"]
-    PRIV["Optional dotfiles-private/: overlays & local config"] --> INST
-    KEYS["Local-only keys/ (never committed)"] -.->|"runtime env"| FISH["Fish / CLI tools"]
-    INST --> HOME["~/.config · ~/.local/bin · ~/.omp/agent · ~/.agents"]
-    INST --> WT["Merged ~/.config/worktrunk/config.toml"]
-```
-
-- **Config merging**: [`install.sh`](install.sh) concatenates `config/worktrunk/config.toml.example` with an optional private `config/worktrunk/config.local.toml` into `~/.config/worktrunk/config.toml`.
-- **Secrets boundary**: `.gitignore` is a convenience, never a security guarantee. Raw API keys stay strictly outside Git (referenced via `DOTFILES_PRIVATE_KEYS_DIR` or `${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles-private/keys`), and [`scripts/audit-public.py`](scripts/audit-public.py) runs as a fail-closed gate scanning tracked files and symlink targets for hardcoded `/home/<user>` paths, private IPs, token literals, personal emails, plus optional external regex rules via `--denylist` / `DOTFILES_AUDIT_DENYLIST`.
-- **Reference template**: See [`dotfiles-private.example/`](dotfiles-private.example/) for the expected private overlay structure.
-
----
-
-## Installation
-
-### Requirements
-
-- Arch Linux / CachyOS with `systemd --user` (cgroup v2 enabled)
-- Core tools for the full stack: `hyprland`, `quickshell`, `awww`, `fish`, `python3`, `git`, `uwsm` (optional: `tern`, `omp`, `worktrunk`, `neovim`, `satty`, `cliphist`)
-
-### Quickstart
+Requires Arch Linux / CachyOS with `systemd --user` (cgroup v2), `hyprland`, `quickshell`, `awww`, `fish`, `python3`, `git`, and `uwsm`.
 
 ```bash
 git clone --recurse-submodules https://github.com/gudkovWay/.dotfiles.git ~/.dotfiles
-
-# Preview every symlink and config merge without mutating $HOME
-~/.dotfiles/install.sh --dry-run
-
-# Apply public core (+ auto-overlay ~/.config/dotfiles-private or ../dotfiles-private if present)
-~/.dotfiles/install.sh
+~/.dotfiles/install.sh --dry-run   # preview symlinks & merges without changing $HOME
+~/.dotfiles/install.sh             # apply public core (+ optional dotfiles-private overlay)
 ```
 
-Useful installer flags:
-- `--dry-run` — print planned `link`, `adopt`, and `merge` actions without modifying files
-- `--adopt` — replace an existing regular file with a symlink only when byte-for-byte identical
-- `--no-private` — skip automatic `dotfiles-private` overlay discovery
+Existing differing regular files are never overwritten (`WARN` is printed; pass `--adopt` to link byte-identical files or `--no-private` to skip overlay auto-discovery).
 
-Existing regular files that differ are never overwritten (`WARN` is printed instead).
-
-### Verification
-
-```bash
-# Fail-closed public leak & portability audit
-python3 ~/.dotfiles/scripts/audit-public.py
-
-# Installer, private-keys boundary, and Neovim smoke tests
-~/.dotfiles/tests/install-smoke.sh
-~/.dotfiles/tests/private-keys-smoke.sh
-
-# Worktrunk resource guard & persistent profile unit tests
-python3 -m unittest discover -s ~/.dotfiles/config/worktrunk/projects/tests
-```
-
----
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| [`config/`](config/) | Desktop, terminal, editor, shell, hardware, and Worktrunk core configurations |
-| [`local/bin/`](local/bin/) | User helper scripts (`qs`, `noctalia-session`, `noctalia-lyrics`, local model wrappers) |
-| [`omp/`](omp/) | Public OMP hooks, engineering rules, custom skills, and Herdr helpers |
-| [`agents/skills/`](agents/skills/) | Cross-harness agent skills linked into `~/.agents/skills/` |
-| [`systemd/user/`](systemd/user/) | Portable `%h`-based user units (`night-mode`, `hyprsunset`, local AI helpers) |
-| [`system/`](system/) | System-level udev rules and service templates (`vader5d@.service`, `wake-on-space.service`) |
-| [`dotfiles-private.example/`](dotfiles-private.example/) | Blueprint for private Worktrunk/agent overlays and local key layout |
-| [`scripts/audit-public.py`](scripts/audit-public.py) | Fail-closed leak, symlink, and portability scanner |
-| [`tests/`](tests/) | Installer, Neovim, skill asset, and resource-guard test suites |
-| [`vendor/`](.gitmodules) | Submodules ([`noctalia-gamepad-launcher`](https://github.com/gudkovWay/noctalia-gamepad-launcher), [`noctalia-openrgb-sync`](https://github.com/gudkovWay/noctalia-openrgb-sync)) |
+> **Under the hood →** [Resource-aware development workflows, `guarded-run`, `wt ship`, and the public/private overlay model (`docs/worktrunk.md`)](docs/worktrunk.md)
 
 ---
 
 ## Credits
 
-Built on top of [CachyOS](https://cachyos.org/), [Hyprland](https://hyprland.org/), [Quickshell](https://quickshell.org/), [Noctalia](https://github.com/noctalia-dev/noctalia), [Tern](https://github.com/stencil-hq/tern), [OMP](https://github.com/can1357/oh-my-pi), [Worktrunk](https://github.com/max-sixty/worktrunk), [skwd-wall](https://github.com/liixini/skwd-wall), [awww](https://codeberg.org/LGFae/awww), and [flydigi-vader5](https://github.com/BANANASJIM/flydigi-vader5).
+Built with [CachyOS](https://cachyos.org/), [Hyprland](https://hyprland.org/), [Quickshell](https://quickshell.org/), [Noctalia](https://github.com/noctalia-dev/noctalia), [Tern](https://github.com/stencil-hq/tern), [OMP](https://github.com/can1357/oh-my-pi), [Worktrunk](https://github.com/max-sixty/worktrunk), [skwd-wall](https://github.com/liixini/skwd-wall), [awww](https://codeberg.org/LGFae/awww), and [flydigi-vader5](https://github.com/BANANASJIM/flydigi-vader5).
