@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Prepare the selected reviewed app, then serve until stopped or an explicit expiry."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from dev_support import (
+    detect_repo_entry,
+    dev_command,
+    dev_environment,
+    ensure_environment,
+    entry_url,
+    localhost_port,
+    profile_for,
+    resource_snapshot,
+    wait_finite,
+    wait_ready,
+    warm_guard_memory,
+)
+from resource_guard import assert_guarded
+
+GUARD = Path(__file__).resolve().parent / "guarded-run"
+
+
+def stop(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--seconds", type=int, default=0, help="0 keeps preview alive until stopped")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535 or not (args.seconds == 0 or 30 <= args.seconds <= 540):
+        parser.error("port must be 1..65535; seconds must be 0 (until stop) or 30..540")
+    repo_id, repo_entry = detect_repo_entry()
+    profile = profile_for(args.app, repo_entry)
+    root = Path(
+        subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    ).resolve()
+    os.chdir(root)
+    app_rel = repo_entry["apps"][args.app].get("directory", f"apps/{args.app}")
+    app_root = root / app_rel
+    if (root / ".git").is_dir() or not app_root.is_dir():
+        raise RuntimeError("use an owned linked worktree containing the selected app")
+    native = dev_command(args.app, args.port, repo_entry)
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--inside",
+        "--app",
+        args.app,
+        "--port",
+        str(args.port),
+        "--seconds",
+        str(args.seconds),
+    ]
+    guarded = [
+        str(GUARD),
+        *warm_guard_memory(repo_entry),
+        "--tasks",
+        "512",
+        "--wait",
+        "60",
+        "--runtime",
+        "0" if args.seconds == 0 else str(args.seconds + 30),
+        "--exclusive-key",
+        str(app_root),
+    ]
+    if args.dry_run:
+        current = ensure_environment(profile, prepare=False)
+        print(
+            json.dumps(
+                {
+                    "repo": repo_id,
+                    "app": args.app,
+                    "profile": profile,
+                    "readiness": current,
+                    "command": native,
+                    "seconds": args.seconds,
+                }
+            ),
+            flush=True,
+        )
+        return subprocess.call([*guarded, "--dry-run", "--", *command])
+    if not args.inside:
+        ensure_environment(profile)
+        os.execv(str(GUARD), [*guarded, "--", *command])
+    assert_guarded()
+    with localhost_port(repo_id, args.port, repo_entry) as port:
+        print(json.dumps({"url": entry_url(args.app, port, repo_entry)}), flush=True)
+        current = ensure_environment(profile, prepare=False)
+        if current["dependencies"] != "ready" or current["generated"] != "ready":
+            raise RuntimeError("environment not ready after warm admission; cold preparation required")
+        deadline = time.monotonic() + args.seconds if args.seconds else None
+        process = subprocess.Popen(
+            dev_command(args.app, port, repo_entry),
+            env=dev_environment(os.environ, repo_entry),
+            start_new_session=True,
+        )
+
+        def interrupted(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGINT, interrupted)
+        try:
+            wait_ready(process, port, deadline, root, args.app, "preview", repo_entry=repo_entry)
+            return wait_finite(process, deadline)
+        finally:
+            try:
+                print(
+                    json.dumps(
+                        {
+                            "event": "profile_resources",
+                            "phase": "warm",
+                            "profile": "dev",
+                            "resources": resource_snapshot(),
+                        }
+                    ),
+                    flush=True,
+                )
+            finally:
+                stop(process)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        reason_code = getattr(error, "reason_code", None)
+        payload = {
+            "event": "refused",
+            "reason_code": reason_code or "server_not_ready",
+            "error": str(error),
+        }
+        print(json.dumps(payload), file=sys.stderr)
+        raise SystemExit(getattr(error, "returncode", getattr(error, "code", 1)))

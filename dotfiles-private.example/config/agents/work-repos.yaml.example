@@ -1,0 +1,9 @@
+repos:
+  - id: example-web
+    path: ~/dev/example-web
+    remote: https://github.com/example-org/example-web
+    forge: github
+    default_branch: main
+    linear: false
+    protect_root_checkout: true
+    cleanup: wt-remove

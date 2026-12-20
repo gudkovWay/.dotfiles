@@ -1,0 +1,17 @@
+{
+    "profiles": [
+        {
+            "name": "SkwdWallLowMem",
+            "settings": [
+                { "key": "4718a5", "value": 0 },
+                { "key": "GLVidHeapReuseRatio", "value": 0 }
+            ]
+        }
+    ],
+    "rules": [
+        {
+            "pattern": { "feature": "procname", "matches": "skwd-wall-vk" },
+            "profile": "SkwdWallLowMem"
+        }
+    ]
+}

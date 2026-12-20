@@ -1,0 +1,24 @@
+#!/bin/sh
+# pre-switch gate: enforce a max branch name length (e.g. for CI slug limits).
+# Configurable via:
+#   WORKTREE_BRANCH_LIMIT  (default: 63)
+#   WORKTREE_BRANCH_PREFIX (default: DEV-; set empty to check all branches)
+set -u
+limit=${WORKTREE_BRANCH_LIMIT:-63}
+prefix=${WORKTREE_BRANCH_PREFIX-DEV-}
+branch=${1-}
+[ -n "$branch" ] || exit 0
+case $branch in refs/heads/*) branch=${branch#refs/heads/} ;; esac
+if [ -n "$prefix" ]; then
+    case $branch in "$prefix"*) ;; *) exit 0 ;; esac
+fi
+LC_ALL=C
+export LC_ALL
+length=${#branch}
+[ "$length" -le "$limit" ] && exit 0
+if git show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null ||
+   git show-ref --verify --quiet "refs/remotes/origin/$branch" 2>/dev/null; then
+    exit 0
+fi
+printf 'refused: %s is %s characters; branch name limit is %s.\n'     "$branch" "$length" "$limit" >&2
+exit 1

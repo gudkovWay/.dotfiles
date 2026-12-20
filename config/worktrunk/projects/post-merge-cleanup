@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Safe post-merge worktree cleanup (`wt cleanup`) after owner confirms merge.
+
+Fail-closed guarantees:
+- Refuses protected branches (dev, main, master, release*) and primary checkout.
+- Refuses dirty or untracked working trees.
+- Refuses worktrees in use by any non-ancestor process (dev servers, other agents, shells).
+- Requires confirmed remote merge (via GitLab MR / GitHub PR exact-SHA check and/or
+  git ancestry / cherry-equivalence against origin/<target>).
+- Optionally delegates forge ref-consumer checks and post-merge hooks to a per-repo
+  private hook directory configured via `hook_dir` in `~/.config/agents/work-repos.yaml`
+  (or `WORKTRUNK_POST_MERGE_HOOK_DIR`).
+- Always deletes local worktree/branch via Worktrunk (`wt remove --foreground`),
+  never raw `rm -rf`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+AGENTS_CFG_DIR = Path.home() / ".config/agents"
+if str(AGENTS_CFG_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENTS_CFG_DIR))
+
+HOOKS_BASE = Path(__file__).resolve().parent
+
+
+def resolve_hook_dir(meta: dict[str, Any] | None = None) -> Path | None:
+    env_dir = os.environ.get("WORKTRUNK_POST_MERGE_HOOK_DIR")
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        return p if p.is_dir() else None
+    if meta and meta.get("hook_dir"):
+        p = Path(str(meta["hook_dir"])).expanduser()
+        return p if p.is_dir() else None
+    if meta and meta.get("id"):
+        p = HOOKS_BASE / str(meta["id"])
+        return p if p.is_dir() else None
+    return None
+SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+class Deferred(Exception):
+    """Cleanup safely declined; local/remote state preserved."""
+
+
+def run(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def git(cwd: Path, *args: str) -> str:
+    res = run(["git", "-C", str(cwd), *args], check=False)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(args)} failed ({res.returncode}): {res.stderr.strip()}"
+        )
+    return res.stdout.strip()
+
+
+def worktrees(cwd: Path) -> list[dict[str, str]]:
+    res = run(["git", "-C", str(cwd), "worktree", "list", "--porcelain", "-z"])
+    records: list[dict[str, str]] = []
+    for block in res.stdout.split("\0\0"):
+        rec: dict[str, str] = {}
+        for line in block.split("\0"):
+            if not line:
+                continue
+            k, _, v = line.partition(" ")
+            rec[k] = v
+        if "worktree" in rec:
+            records.append(rec)
+    return records
+
+
+def protected_branch(branch: str) -> bool:
+    return branch in {"dev", "main", "master"} or branch.startswith("release")
+
+
+def local_tip(primary: Path, branch: str) -> str | None:
+    res = run(
+        ["git", "-C", str(primary), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def has_origin(primary: Path) -> bool:
+    res = run(["git", "-C", str(primary), "remote", "get-url", "origin"], check=False)
+    return res.returncode == 0
+
+
+def detect_repo_meta(primary: Path) -> dict[str, Any]:
+    try:
+        from work_repos import find_repo_for_path
+
+        meta = find_repo_for_path(str(primary))
+        if meta:
+            return meta
+    except Exception:
+        pass
+    remote_url = ""
+    if has_origin(primary):
+        remote_url = git(primary, "remote", "get-url", "origin")
+    forge = "unknown"
+    if "gitlab" in remote_url:
+        forge = "gitlab"
+    elif "github.com" in remote_url:
+        forge = "github"
+    return {
+        "id": primary.name,
+        "path": str(primary),
+        "forge": forge,
+        "cleanup": "wt-remove",
+    }
+
+
+def resolve_target_branch(primary: Path, meta: dict[str, Any], explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if meta.get("default_branch"):
+        return str(meta["default_branch"])
+    res = run(
+        ["git", "-C", str(primary), "config", "--local", "worktrunk.default-branch"],
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    res = run(
+        ["git", "-C", str(primary), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip().startswith("origin/"):
+        return res.stdout.strip()[len("origin/") :]
+    for cand in ("dev", "main", "master"):
+        if (
+            run(
+                ["git", "-C", str(primary), "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{cand}"],
+                check=False,
+            ).returncode
+            == 0
+            or local_tip(primary, cand) is not None
+        ):
+            return cand
+    raise RuntimeError("cannot determine target integration branch; pass --target <branch>")
+
+
+def own_ancestors() -> set[int]:
+    own: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in own:
+        own.add(pid)
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            pid = int(fields[1])
+        except OSError:
+            break
+    return own
+
+
+def is_session_manager(process: Path) -> bool:
+    try:
+        args = process.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        parent = process.joinpath("stat").read_text().rsplit(")", 1)[1].split()[1]
+    except OSError:
+        return False
+    manager_args = args[:2] == [b"/usr/lib/systemd/systemd", b"--user"] and (
+        len(args) == 2
+        or (len(args) == 3 and re.fullmatch(rb"--deserialize=\d+", args[2]) is not None)
+    )
+    if manager_args and parent == "1":
+        return True
+    if args == [b"(sd-pam)"]:
+        return is_session_manager(Path("/proc") / parent)
+    return False
+
+
+def ensure_idle(tree: Path) -> None:
+    """Block if any non-ancestor user process has cwd inside the target worktree."""
+    anc = own_ancestors()
+    root = tree.resolve()
+    my_uid = os.getuid()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
+        pid = int(process.name)
+        if pid in anc:
+            continue
+        try:
+            if process.stat().st_uid != my_uid:
+                continue
+            if is_session_manager(process):
+                continue
+            cwd = process.joinpath("cwd").resolve(strict=True)
+            if cwd != root and root not in cwd.parents:
+                continue
+            comm = process.joinpath("comm").read_text().strip()
+            raise Deferred(f"worktree is in use by PID {pid} ({comm})")
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            raise Deferred(f"cannot establish process ownership for PID {pid}") from exc
+
+
+def is_ancestor(primary: Path, commit: str, target_ref: str) -> bool:
+    res = run(
+        ["git", "-C", str(primary), "merge-base", "--is-ancestor", commit, target_ref],
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def verify_merge_gitlab(
+    primary: Path, branch: str, local_sha: str, target_branch: str, target_ref: str, mr_id: str | None
+) -> dict[str, Any] | None:
+    glab = os.environ.get("GLAB_BIN", "glab")
+    if not shutil.which(glab):
+        return None
+    selector = mr_id or branch
+    res = run([glab, "mr", "view", selector, "--output", "json"], cwd=primary, check=False)
+    if res.returncode != 0:
+        return None
+    try:
+        mr = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(mr, dict) or mr.get("source_branch") != branch:
+        return None
+    state = str(mr.get("state") or "").lower()
+    if state == "opened":
+        raise Deferred(f"GitLab MR !{mr.get('iid')} is still opened (not merged)")
+    if state != "merged":
+        return None
+    if mr.get("target_branch") != target_branch:
+        raise Deferred(
+            f"GitLab MR !{mr.get('iid')} merged into {mr.get('target_branch')!r}, not {target_branch!r}"
+        )
+    mr_sha = str(mr.get("sha") or "")
+    if SHA_RE.match(mr_sha) and mr_sha != local_sha:
+        raise Deferred(
+            f"local branch tip ({local_sha[:10]}) differs from merged MR !{mr.get('iid')} SHA ({mr_sha[:10]}); preserving local work"
+        )
+    proof = mr.get("squash_commit_sha") or mr.get("merge_commit_sha") or local_sha
+    if not isinstance(proof, str) or not SHA_RE.match(proof):
+        raise Deferred(f"GitLab MR !{mr.get('iid')} missing valid merge/squash SHA")
+    if not is_ancestor(primary, proof, target_ref):
+        raise Deferred(f"MR !{mr.get('iid')} result {proof[:10]} is not yet in {target_ref}")
+    return {
+        "method": "gitlab-mr",
+        "mr": mr.get("iid"),
+        "proof_sha": proof,
+        "squash": bool(mr.get("squash_commit_sha")),
+    }
+
+
+def verify_merge_github(
+    primary: Path, branch: str, local_sha: str, target_branch: str, target_ref: str, pr_id: str | None
+) -> dict[str, Any] | None:
+    gh = os.environ.get("GH_BIN", "gh")
+    if not shutil.which(gh):
+        return None
+    selector = pr_id or branch
+    res = run(
+        [gh, "pr", "view", selector, "--json", "number,state,baseRefName,headRefName,headRefOid,mergeCommit"],
+        cwd=primary,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        pr = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(pr, dict) or pr.get("headRefName") != branch:
+        return None
+    state = str(pr.get("state") or "").upper()
+    if state == "OPEN":
+        raise Deferred(f"GitHub PR #{pr.get('number')} is still OPEN (not merged)")
+    if state != "MERGED":
+        return None
+    if pr.get("baseRefName") != target_branch:
+        raise Deferred(
+            f"GitHub PR #{pr.get('number')} merged into {pr.get('baseRefName')!r}, not {target_branch!r}"
+        )
+    head_oid = str(pr.get("headRefOid") or "")
+    if SHA_RE.match(head_oid) and head_oid != local_sha:
+        raise Deferred(
+            f"local branch tip ({local_sha[:10]}) differs from merged PR #{pr.get('number')} head ({head_oid[:10]}); preserving local work"
+        )
+    merge_commit = pr.get("mergeCommit") or {}
+    proof = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
+    if not isinstance(proof, str) or not SHA_RE.match(proof):
+        proof = local_sha
+    if not is_ancestor(primary, proof, target_ref):
+        raise Deferred(f"PR #{pr.get('number')} result {proof[:10]} is not yet in {target_ref}")
+    return {
+        "method": "github-pr",
+        "pr": pr.get("number"),
+        "proof_sha": proof,
+        "squash": not is_ancestor(primary, local_sha, target_ref),
+    }
+
+
+def verify_merge_git(primary: Path, local_sha: str, target_ref: str) -> dict[str, Any] | None:
+    if is_ancestor(primary, local_sha, target_ref):
+        return {"method": "git-ancestor", "proof_sha": local_sha, "squash": False}
+    ch = run(["git", "-C", str(primary), "cherry", target_ref, local_sha], check=False)
+    if ch.returncode == 0:
+        lines = [l for l in ch.stdout.splitlines() if l.strip()]
+        if lines and all(l.startswith("-") for l in lines):
+            return {"method": "git-cherry-eq", "proof_sha": local_sha, "squash": False}
+    diff_res = run(["git", "-C", str(primary), "diff", "--quiet", f"{target_ref}...{local_sha}"], check=False)
+    if diff_res.returncode == 0:
+        return {"method": "git-empty-diff", "proof_sha": local_sha, "squash": True}
+    return None
+
+
+def assert_github_ref_idle(primary: Path, branch: str) -> None:
+    """Block remote branch deletion if GitHub Actions runs are still active on it."""
+    gh = os.environ.get("GH_BIN", "gh")
+    if not shutil.which(gh):
+        return
+    res = run(
+        [gh, "run", "list", "--branch", branch, "--limit", "10", "--json", "status,databaseId"],
+        cwd=primary,
+        check=False,
+    )
+    if res.returncode != 0:
+        return
+    try:
+        runs = json.loads(res.stdout)
+    except ValueError:
+        return
+    if not isinstance(runs, list):
+        return
+    active_states = {"queued", "in_progress", "waiting", "pending", "requested"}
+    active = [r for r in runs if str(r.get("status") or "").lower() in active_states]
+    if active:
+        ids = ", ".join(str(r.get("databaseId")) for r in active[:3])
+        raise Deferred(f"origin/{branch} still has active GitHub Actions runs ({ids})")
+
+
+def cleanup_remote(
+    primary: Path, branch: str, local_sha: str, forge: str, *, dry_run: bool, check_forge: bool, meta: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    ref = f"refs/heads/{branch}"
+    remote = git(primary, "ls-remote", "--heads", "origin", ref)
+    if not remote:
+        return {"state": "already-absent", "branch": branch}
+    remote_sha = remote.split()[0]
+    if remote_sha != local_sha:
+        raise Deferred(
+            f"origin/{branch} ({remote_sha[:10]}) moved past local merged tip ({local_sha[:10]}); preserving remote work"
+        )
+    if check_forge:
+        hook_dir = resolve_hook_dir(meta)
+        if forge == "gitlab" and hook_dir and (hook_dir / "merge_readiness.py").is_file():
+            if str(hook_dir) not in sys.path:
+                sys.path.insert(0, str(hook_dir))
+            import merge_readiness  # type: ignore
+
+            try:
+                merge_readiness.assert_ref_idle(primary, branch)
+            except Exception as exc:
+                raise Deferred(f"GitLab ref-consumer check failed: {exc}") from exc
+        elif forge == "github":
+            assert_github_ref_idle(primary, branch)
+    if dry_run:
+        return {"state": "would-delete", "branch": branch, "sha": remote_sha}
+    run(
+        ["git", "-C", str(primary), "push", f"--force-with-lease={ref}:{local_sha}", "origin", f":{ref}"],
+        check=True,
+    )
+    if git(primary, "ls-remote", "--heads", "origin", ref):
+        raise Deferred(f"origin/{branch} was recreated during cleanup")
+    return {"state": "deleted", "branch": branch, "sha": remote_sha}
+
+
+def run_post_hooks(primary: Path, branch: str, meta: dict[str, Any]) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    hook_dir = resolve_hook_dir(meta)
+    if hook_dir and meta.get("retire_batch", False):
+        batch_bin = hook_dir / "batch"
+        if batch_bin.is_file():
+            r = run([sys.executable, str(batch_bin), "retire", "--branch", branch], cwd=primary, check=False)
+            extra["batch_retire"] = "ok" if r.returncode == 0 else f"skipped({r.returncode})"
+    if hook_dir and meta.get("linear") is True:
+        linear_bin = hook_dir / "linear_workflow.py"
+        if linear_bin.is_file():
+            r = run(
+                [sys.executable, str(linear_bin), "observe", "--root", str(primary), "--branch", branch],
+                cwd=primary,
+                check=False,
+            )
+            out = r.stdout.strip()
+            try:
+                extra["linear_observe"] = json.loads(out) if out else {"rc": r.returncode, "stderr": r.stderr.strip()[:200]}
+            except ValueError:
+                extra["linear_observe"] = {"rc": r.returncode, "output": out[:400]}
+    return extra
+
+
+def cleanup_flow(args: argparse.Namespace) -> dict[str, Any]:
+    start_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
+    trees = worktrees(start_cwd)
+    if not trees:
+        raise RuntimeError("not inside a git repository")
+    primary = Path(trees[0]["worktree"]).resolve()
+    current_root = Path(git(start_cwd, "rev-parse", "--show-toplevel")).resolve()
+
+    if args.branch:
+        branch = args.branch
+        matches = [row for row in trees if row.get("branch") == f"refs/heads/{branch}"]
+    else:
+        if current_root == primary:
+            raise Deferred(
+                "cwd is the primary checkout; run from a linked worktree or pass --branch <branch>"
+            )
+        branch = git(current_root, "branch", "--show-current")
+        if not branch:
+            raise Deferred("detached HEAD; pass --branch <branch>")
+        matches = [row for row in trees if Path(row["worktree"]).resolve() == current_root]
+
+    if protected_branch(branch):
+        raise Deferred(f"refusing to clean up protected branch {branch!r}")
+    if len(matches) > 1:
+        raise Deferred(f"branch {branch!r} is checked out in multiple worktrees")
+    target_tree: Path | None = None
+    if matches:
+        target_tree = Path(matches[0]["worktree"]).resolve()
+        if target_tree == primary:
+            raise Deferred(f"branch {branch!r} is checked out in the primary checkout")
+        if "locked" in matches[0] or "prunable" in matches[0]:
+            raise Deferred(f"worktree for {branch!r} is locked or prunable")
+        dirty = git(target_tree, "status", "--porcelain", "--untracked-files=all").splitlines()
+        if dirty:
+            sample = ", ".join(dirty[:8])
+            more = f" (+{len(dirty) - 8} more)" if len(dirty) > 8 else ""
+            raise Deferred(f"worktree has uncommitted/untracked changes: {sample}{more}")
+        ensure_idle(target_tree)
+
+    local_sha = local_tip(primary, branch)
+    if local_sha is None:
+        raise Deferred(f"local branch {branch!r} does not exist")
+
+    meta = detect_repo_meta(primary)
+    target_branch = resolve_target_branch(primary, meta, args.target)
+    origin_exists = has_origin(primary)
+
+    if origin_exists and not args.no_fetch:
+        run(["git", "-C", str(primary), "fetch", "--prune", "origin"], check=True)
+
+    target_ref = f"refs/remotes/origin/{target_branch}" if origin_exists else f"refs/heads/{target_branch}"
+    if run(["git", "-C", str(primary), "rev-parse", "--verify", "--quiet", target_ref], check=False).returncode != 0:
+        raise RuntimeError(f"target ref {target_ref!r} not found")
+
+    proof: dict[str, Any] | None = None
+    forge = str(meta.get("forge") or "unknown")
+    if not args.no_forge:
+        if forge == "gitlab":
+            proof = verify_merge_gitlab(primary, branch, local_sha, target_branch, target_ref, args.mr)
+        elif forge == "github":
+            proof = verify_merge_github(primary, branch, local_sha, target_branch, target_ref, args.mr)
+    if proof is None:
+        proof = verify_merge_git(primary, local_sha, target_ref)
+    if proof is None:
+        raise Deferred(
+            f"merge of {branch!r} ({local_sha[:10]}) into {target_ref} is NOT confirmed; preserving worktree and branch"
+        )
+
+    cleanup_mode = str(meta.get("cleanup") or "wt-remove")
+    remote_result: dict[str, Any] = {"state": "skipped"}
+    if origin_exists and not args.keep_remote:
+        remote_result = cleanup_remote(
+            primary, branch, local_sha, forge, dry_run=args.dry_run, check_forge=not args.no_forge, meta=meta
+        )
+
+    if args.dry_run:
+        return {
+            "state": "dry-run-ready",
+            "repo": meta.get("id", primary.name),
+            "primary": str(primary),
+            "branch": branch,
+            "sha": local_sha,
+            "target": target_branch,
+            "worktree": str(target_tree) if target_tree else None,
+            "merge_proof": proof,
+            "remote": remote_result,
+            "cleanup_mode": cleanup_mode,
+        }
+
+    # Move out of the target worktree before removing it.
+    os.chdir(primary)
+    wt_cmd = ["wt", "-C", str(primary), "remove", branch, "--foreground", "--format", "json"]
+    wt_res = run(wt_cmd, cwd=primary, check=False)
+    if wt_res.returncode != 0:
+        raise Deferred(f"wt remove failed ({wt_res.returncode}): {wt_res.stderr.strip() or wt_res.stdout.strip()}")
+    try:
+        payload = json.loads(wt_res.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected wt remove JSON: {wt_res.stdout!r}") from exc
+    rec = payload[0] if isinstance(payload, list) and payload else payload
+    branch_outcome = rec.get("branch_outcome") if isinstance(rec, dict) else None
+
+    if target_tree and target_tree.exists():
+        raise Deferred(f"worktree directory still exists after wt remove: {target_tree}")
+
+    # Handle forge-confirmed squash merge when Worktrunk retained the unmerged local ref.
+    if (
+        branch_outcome == "retained_unmerged"
+        and proof.get("method") in {"gitlab-mr", "github-pr"}
+        and proof.get("squash") is True
+        and local_tip(primary, branch) == local_sha
+    ):
+        run(["git", "-C", str(primary), "branch", "-D", branch], check=True)
+        branch_outcome = "deleted_after_forge_squash_proof"
+
+    if local_tip(primary, branch) is not None:
+        raise Deferred(f"local branch ref {branch!r} retained ({branch_outcome})")
+
+    primary_ff = "skipped"
+    if origin_exists and not args.no_ff_primary:
+        cur_primary_br = git(primary, "branch", "--show-current")
+        if cur_primary_br == target_branch and not git(primary, "status", "--porcelain"):
+            ff = run(["git", "-C", str(primary), "merge", "--ff-only", target_ref], check=False)
+            primary_ff = "updated" if ff.returncode == 0 else f"skipped({ff.returncode})"
+
+    result: dict[str, Any] = {
+        "state": "cleaned",
+        "repo": meta.get("id", primary.name),
+        "primary": str(primary),
+        "branch": branch,
+        "sha": local_sha,
+        "target": target_branch,
+        "worktree_removed": str(target_tree) if target_tree else None,
+        "branch_outcome": branch_outcome,
+        "merge_proof": proof,
+        "remote": remote_result,
+        "primary_ff": primary_ff,
+    }
+    post_hooks = run_post_hooks(primary, branch, meta)
+    if post_hooks:
+        result["post_hooks"] = post_hooks
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--branch", help="branch name to clean up (defaults to current linked worktree branch)")
+    parser.add_argument("--target", help="target integration branch (defaults to repo default)")
+    parser.add_argument("--mr", help="explicit GitLab MR iid or GitHub PR number")
+    parser.add_argument("--cwd", help="working directory (defaults to current directory)")
+    parser.add_argument("--dry-run", action="store_true", help="verify merge and print plan without deleting")
+    parser.add_argument("--keep-remote", action="store_true", help="keep remote origin/<branch>")
+    parser.add_argument("--no-ff-primary", action="store_true", help="do not fast-forward primary checkout")
+    parser.add_argument("--no-fetch", action="store_true", help="skip git fetch --prune origin")
+    parser.add_argument("--no-forge", action="store_true", help="skip glab/gh API lookup, use git ancestry only")
+    args = parser.parse_args(argv)
+
+    try:
+        res = cleanup_flow(args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Deferred as exc:
+        print(json.dumps({"state": "deferred", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(json.dumps({"state": "error", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

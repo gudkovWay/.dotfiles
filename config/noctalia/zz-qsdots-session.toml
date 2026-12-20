@@ -1,0 +1,55 @@
+# Session menu: quickshell-dots' round-button grid.
+#
+# Row 1: Lock, Log out, Reboot
+# Row 2: Shut down, Screen off
+#
+# Screen off runs the session's own power-down path (monitors.sh).
+
+[shell.session]
+grid = true
+grid_columns = 3
+show_shortcuts = false
+
+    [[shell.session.actions]]
+    action = "lock"
+    countdown_seconds = 0.0
+    enabled = true
+    label = "Lock"
+    shortcut = "1"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "command"
+    command = "uwsm stop"
+    countdown_seconds = 0.0
+    enabled = true
+    glyph = "logout"
+    label = "Log out"
+    shortcut = "2"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "reboot"
+    countdown_seconds = 0.0
+    enabled = true
+    label = "Reboot"
+    shortcut = "3"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "shutdown"
+    countdown_seconds = 0.0
+    enabled = true
+    label = "Shut down"
+    shortcut = "4"
+    variant = "destructive"
+
+    [[shell.session.actions]]
+    action = "command"
+    command = "$HOME/.config/hypr/scripts/monitors.sh off"
+    countdown_seconds = 0.0
+    enabled = true
+    glyph = "device-desktop-off"
+    label = "Screen off"
+    shortcut = "5"
+    variant = "default"

@@ -1,0 +1,8 @@
+# Private Worktrunk project overrides merged into ~/.config/worktrunk/config.toml
+# by `.dotfiles/install.sh` when present.
+
+[projects."github.com/example-org/example-web"]
+worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
+
+[projects."github.com/example-org/example-web".pre-switch]
+branch-limit = "$HOME/.config/worktrunk/projects/branch-name-limit \"{{ branch }}\""

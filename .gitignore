@@ -1,0 +1,50 @@
+# Editor / build artifacts
+*.bak
+*.bak-*
+*.bak2-*
+*.bak3-*
+*.bloated-*
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local dotenv files
+**/.env
+**/.env.*
+!**/.env.example
+
+# Sensitive local state
+**/.claude/
+**/.ssh/
+**/.gnupg/
+**/token
+**/hook-secret
+**/credentials.json
+**/hosts.yml
+**/sc-auth.json
+**/Cookies*
+**/cookies.sqlite*
+**/logins.json
+**/key4.db
+**/fish_history
+**/history.jsonl
+keys/
+*.key
+*.pem
+*.jks
+*.p12
+
+# Private overlay (never commit into public dotfiles)
+dotfiles-private/
+config/agents/work-repos.yaml
+config/worktrunk/config.local.toml
+config/worktrunk/projects.local.json
+config/fish/conf.d/work-abbrs.fish
+config/fish/fish_variables
+config/fish/conf.d/deepseek.fish
+config/fish/conf.d/zai.fish
+
+# Runtime / machine state
+config/OpenRGB/logs/
+config/OpenRGB/Configuration.json
+config/gtk-3.0/bookmarks

@@ -1,0 +1,60 @@
+{
+  "locale": "ru",
+  "look": "clean",
+  "paper": "none",
+  "palette": {
+    "ink": "#e3e2e3",
+    "muted": "#8c9196",
+    "accent": "#aacbe0",
+    "new": "#caffbf",
+    "changed": "#fdffb6",
+    "removed": "#ffb4ab",
+    "config": "#d7bee2",
+    "card_fill": "none",
+    "code_fill": "#1a1c1d",
+    "code_stroke": "#42484c"
+  },
+  "typography": {
+    "title": {"font_size": 34, "bold": true, "italic": false},
+    "subtitle": {"font_size": 18, "bold": false, "italic": false},
+    "section": {"font_size": 22, "bold": true, "italic": false},
+    "node": {"font_size": 18, "bold": false, "italic": false},
+    "note": {"font_size": 15, "bold": false, "italic": false},
+    "code": {
+      "font_family": "MonaspiceKr Nerd Font Mono",
+      "font_size": 18,
+      "bold": false,
+      "italic": false,
+      "line_numbers": true,
+      "padding": 28
+    },
+    "markdown": {
+      "font_family": "DejaVu Sans",
+      "font_size": 17,
+      "line_height": 1.45,
+      "h1_size": 32,
+      "h2_size": 24,
+      "h3_size": 20,
+      "meta_size": 13,
+      "padding": 36,
+      "heading_gap": 18,
+      "block_gap": 14
+    }
+  },
+  "layout": {
+    "padding": 80,
+    "header_height": 260,
+    "subtitle_offset": 56,
+    "section_gap": 24,
+    "section_label_gap": 42,
+    "node_width": 420,
+    "node_height": 190,
+    "column_gap": 140,
+    "row_gap": 90,
+    "max_columns": 4,
+    "code_width": 1120,
+    "code_gap": 35,
+    "code_height": 1150,
+    "edge_route": "elbow"
+  }
+}

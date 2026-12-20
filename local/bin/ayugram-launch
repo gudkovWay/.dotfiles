@@ -1,0 +1,38 @@
+#!/bin/sh
+# Portable low-RAM / low-zram launcher wrapper for AyuGram / Telegram Desktop
+# on Linux + Wayland (+ NVIDIA GLVND).
+#
+# Override binary via AYUGRAM_BIN or allocator tuning via MALLOC_CONF.
+set -eu
+
+if [ -z "${MALLOC_CONF:-}" ]; then
+    export MALLOC_CONF="narenas:1,retain:false,tcache_max:1024,dirty_decay_ms:500,muzzy_decay_ms:0,thp:never,background_thread:true"
+fi
+
+if [ -z "${QT_QPA_PLATFORMTHEME:-}" ] || [ "${QT_QPA_PLATFORMTHEME}" = "gtk3" ]; then
+    export QT_QPA_PLATFORMTHEME="xdgdesktopportal"
+fi
+
+unset VK_INSTANCE_LAYERS
+
+if [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -e /dev/nvidiactl ] && [ -r /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+    export __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+    export AYU_NVIDIA_EGL="${AYU_NVIDIA_EGL:-1}"
+fi
+
+bin="${AYUGRAM_BIN:-}"
+if [ -z "$bin" ]; then
+    for candidate in /usr/bin/AyuGram /usr/bin/ayugram-desktop /usr/bin/telegram-desktop; do
+        if [ -x "$candidate" ]; then
+            bin="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+    printf '%s\n' 'ayugram-launch: AyuGram binary not found (set AYUGRAM_BIN).' >&2
+    exit 1
+fi
+
+exec "$bin" "$@"

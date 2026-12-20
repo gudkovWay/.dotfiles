@@ -1,0 +1,5 @@
+#!/bin/sh
+# Explicit lockfile materialization. Never a worktree creation hook.
+# All native install scripts are audited by project-environment.
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$HERE/project-environment" --install "$@"

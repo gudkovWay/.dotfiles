@@ -1,0 +1,99 @@
+# qsdots bar — 1:1 visual match with quickshell-dots Bar.qml (qs-01-desktop.png).
+#
+# Left: unified pill [launcher + workspace dots + compact visualizer] + tray pill.
+# Right: status pill [keyboard_layout + network + bluetooth + volume] + clock pill (%H:%M) + power icon.
+
+[bar]
+order = ["qsdots", "mina-top", "mina-left", "default"]
+
+[bar.qsdots]
+enabled = true
+position = "top"
+thickness = 42
+layer = "top"
+background_opacity = 0.94
+compositor_blur = false
+border_width = 0.0
+shadow = false
+radius = 0
+radius_top_left = 0
+radius_top_right = 0
+radius_bottom_left = 0
+radius_bottom_right = 0
+concave_edge_corners = false
+margin_ends = 0
+margin_edge = 0
+margin_opposite_edge = 0
+padding = 10
+widget_spacing = 8
+reserve_space = true
+auto_hide = false
+scale = 1.0
+font_scale = 1.0
+font_family = "Maple Mono"
+font_weight = 600
+hover_highlight = true
+color = "#e6edf3"
+start = ["group:left_pill", "tray"]
+center = []
+end = ["group:status", "group:clock", "session"]
+
+    [[bar.qsdots.capsule_group]]
+    border = ""
+    fill = "surface_container"
+    id = "left_pill"
+    members = ["launcher", "workspaces", "audio_visualizer"]
+    opacity = 0.90
+    padding = 10.0
+
+    [[bar.qsdots.capsule_group]]
+    border = ""
+    fill = "surface_container"
+    id = "status"
+    members = ["keyboard_layout", "network", "bluetooth", "volume"]
+    opacity = 0.90
+    padding = 10.0
+
+    [[bar.qsdots.capsule_group]]
+    border = ""
+    fill = "surface_container"
+    id = "clock"
+    members = ["clock"]
+    opacity = 0.90
+    padding = 10.0
+
+[bar.mina-top]
+enabled = false
+
+[bar.mina-left]
+enabled = false
+
+[widget.launcher]
+enabled = true
+color = "primary"
+
+[widget.workspaces]
+capsule = false
+show_labels = false
+active_pill_size = 1.25
+inactive_pill_size = 0.65
+pill_scale = 0.85
+
+[widget.audio_visualizer]
+bands = 10
+width = 64
+show_when_idle = true
+
+[widget.network]
+show_label = false
+
+[widget.clock]
+format = "{:%H:%M}"
+color = "primary"
+
+[widget.tray]
+capsule = true
+capsule_fill = "surface_container"
+
+[widget.session]
+color = "primary"

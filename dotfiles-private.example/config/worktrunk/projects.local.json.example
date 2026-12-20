@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "repos": {
+    "example-web": {
+      "remote_suffix": "example-org/example-web",
+      "ports": [
+        3000,
+        3001,
+        3002
+      ],
+      "warm_guard_memory": [
+        "--need",
+        "3G",
+        "--elastic",
+        "--ceiling",
+        "8G"
+      ],
+      "env_defaults": {
+        "RAYON_NUM_THREADS": "4",
+        "UV_THREADPOOL_SIZE": "4",
+        "GOMAXPROCS": "4",
+        "TOKIO_WORKER_THREADS": "4"
+      },
+      "apps": {
+        "web": {
+          "profile": "web-ui",
+          "entry_path": "/",
+          "directory": "apps/web"
+        }
+      },
+      "profiles": {
+        "web-ui": {
+          "native_profiles": [
+            "nuxt-admin"
+          ],
+          "steps": [
+            {
+              "dir": "apps/web",
+              "command": [
+                "npm",
+                "exec",
+                "--offline",
+                "--",
+                "nuxt",
+                "prepare",
+                "--cwd",
+                "apps/web"
+              ],
+              "outputs": [
+                "tsconfig.json"
+              ]
+            }
+          ]
+        }
+      },
+      "allowed_install_scripts": [
+        "esbuild",
+        "@swc/core",
+        "unrs-resolver",
+        "fsevents"
+      ],
+      "lifecycles": {},
+      "auth": {
+        "enabled": false,
+        "secrets_dir": "~/.secrets",
+        "username_selector": "#username",
+        "password_selector": "#password",
+        "submit_name": "Sign in"
+      }
+    }
+  }
+}

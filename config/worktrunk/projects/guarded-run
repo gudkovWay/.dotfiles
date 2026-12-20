@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Run an authorized command in the shared adaptive resource budget."""
+from resource_guard import cli
+
+if __name__ == '__main__':
+    cli()

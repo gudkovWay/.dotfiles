@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# CLI Quickshell под именем `qs` (его ждут байнды и конфиг оболочки).
+#
+# Две ловушки окружения Hyprland, из-за которых `qs ipc call` из байндов молча
+# падал с «No running instances»:
+#   1) в environ самого композитора нет WAYLAND_DISPLAY (его выставляет сессия
+#      uwsm/systemd, а не Hyprland) — выводим из сокета $XDG_RUNTIME_DIR;
+#   2) QT_QPA_PLATFORM=wayland;xcb ломает поиск инстанса в CLI — для `ipc`
+#      снимаем его (самой оболочке он нужен, поэтому только для ipc).
+for bin in "$HOME/.local/opt/quickshell/bin/quickshell" /usr/local/bin/quickshell /usr/bin/quickshell; do
+    [[ -x "$bin" && -f "$bin" ]] && break
+    bin=""
+done
+if [[ -z "$bin" ]]; then
+    echo "qs: quickshell не установлен" >&2
+    exit 127
+fi
+if [[ ${1:-} == --resolve-binary ]]; then
+    printf '%s\n' "$bin"
+    exit 0
+fi
+if [[ ${1:-} == ipc ]]; then
+    unset QT_QPA_PLATFORM
+    shift
+    # noctalia-qs 0.0.12 не находит живой инстанс по пути/идентификатору: в
+    # by-path лежит верная ссылка, но перечисление молча пустое и остаётся
+    # только явный --pid. Подставляем pid оболочки, если caller не выбрал
+    # инстанс сам, иначе все байнды падают с «No running instances».
+    case " $* " in
+        *" -i "*|*" --id "*|*" --pid "*|*" -p "*|*" --path "*) ;;
+        *)
+            pid=$(pgrep -x -n quickshell 2>/dev/null)
+            [[ -n $pid ]] && set -- --pid "$pid" "$@"
+            ;;
+    esac
+    set -- ipc "$@"
+fi
+if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+    for sock in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/wayland-[0-9]*; do
+        [[ -S $sock ]] || continue
+        export WAYLAND_DISPLAY="$(basename "$sock")"
+        break
+    done
+fi
+exec "$bin" "$@"

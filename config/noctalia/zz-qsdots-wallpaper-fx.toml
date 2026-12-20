@@ -1,0 +1,15 @@
+# Audio-reactive static wallpaper FX (auto-pauses when skwd-wall plays video/scene).
+[wallpaper.audio_fx]
+enabled = true
+zoom = true
+blur = true
+shake = true
+glow = true
+pulse = false
+ripple = false
+vhs = false
+rgb = false
+hue = false
+gain = 1.0
+glow_size = 0.25
+sync_skwd_wall = true

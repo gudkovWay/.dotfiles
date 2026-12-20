@@ -1,0 +1,113 @@
+{
+  "theme": "Dark",
+  "theme_dark": "dark-celestial",
+  "cursor": {
+    "smooth_blink": true,
+    "glide": 40,
+    "trail": "comet",
+    "pulse": "sonic_boom",
+    "blink": true
+  },
+  "layout": "Rail",
+  "font_size": 22,
+  "ui_font_size": 17,
+  "font_family": "MonaspiceKr Nerd Font Mono ",
+  "font_family_italic": "MonaspiceKr Nerd Font Mono ",
+  "adjust_cell_height": "8%",
+  "padding_x": 14,
+  "padding_y": 12,
+  "ui_font": "MonaspiceKr Nerd Font Mono",
+  "code_font": "MonaspiceKr Nerd Font Mono ",
+  "agent_command": "omp",
+  "omp_dir": "~/.omp/agent",
+  "pane_headers": "Always",
+  "widgets": [
+    {
+      "id": "cwd"
+    },
+    {
+      "id": "git"
+    },
+    {
+      "id": "run"
+    },
+    {
+      "id": "spacer"
+    },
+    {
+      "id": "lines"
+    },
+    {
+      "id": "size"
+    },
+    {
+      "id": "status"
+    }
+  ],
+  "material": "Solid",
+  "opacity": 100,
+  "density": "Islands",
+  "surface_headings": "Sized",
+  "surface_tab_width": 4,
+  "surface_fold": true,
+  "composer_text": "Markdown",
+  "prompt_style": "tern",
+  "share_sessions": false,
+  "reconnect_hosts": false,
+  "desktop_integration": false,
+  "prefs_width": 1410,
+  "park_pile": 0.8981819152832031,
+  "msaa": "8x",
+  "sync_to_display": false,
+  "renderer": "gpu",
+  "git": {
+    "pull_mode": "Rebase",
+    "show_commit_author": true,
+    "inspector_width": 633.0
+  },
+  "sqlite": {
+    "browse_font": "Maple Mono",
+    "editor_font": "Maple Mono"
+  },
+  "notebook": {
+    "figure_format": "svg"
+  },
+  "agents": {
+    "auto_acp": true
+  },
+  "keybinds": {
+    "alt+h": "previous_tab",
+    "alt+l": "next_tab",
+    "ctrl+a>-": "split_down",
+    "ctrl+a>\\": "split_right",
+    "ctrl+a>b": "toggle_tab_orientation",
+    "ctrl+a>c": "new_tab",
+    "ctrl+a>h": "focus_pane:left",
+    "ctrl+a>j": "focus_pane:down",
+    "ctrl+a>k": "focus_pane:up",
+    "ctrl+a>l": "focus_pane:right",
+    "ctrl+a>n": "next_tab",
+    "ctrl+a>o": "new_agent_block",
+    "ctrl+a>p": "palette",
+    "ctrl+a>s": "switch_session",
+    "ctrl+a>shift+n": "previous_tab",
+    "ctrl+a>t": "plugin.tern-omp-tools.open-canvas-picker",
+    "ctrl+a>x": "close_pane",
+    "ctrl+a>z": "zoom",
+    "ctrl+f": [
+      "plugin.tern-omp-tools.search-memory-board",
+      "editor.find"
+    ]
+  },
+  "keymap": "tmux",
+  "keymap_prefix": "ctrl+a",
+  "reduce_motion": "off",
+  "contrast": "Always",
+  "tabs_autohide": false,
+  "smooth_scroll": true,
+  "confirm_close": "running_programs",
+  "native_surfaces": true,
+  "native_editing": true,
+  "context_bar": true,
+  "clawdi": false
+}

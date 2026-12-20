@@ -1,0 +1,10 @@
+# Base Worktrunk configuration (public core).
+# Private project mappings live in ~/.config/dotfiles-private/config/worktrunk/config.local.toml
+# and are merged into ~/.config/worktrunk/config.toml by install.sh.
+worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
+skip-shell-integration-prompt = true
+
+[aliases]
+cleanup = "python3 ~/.config/worktrunk/projects/post-merge-cleanup {{ args }}"
+deps = "sh ~/.config/worktrunk/projects/deps-bootstrap {{ args }}"
+env = "python3 ~/.config/worktrunk/projects/project-environment {{ args }}"

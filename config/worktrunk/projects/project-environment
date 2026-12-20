@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Readiness, pinned dependencies and targeted prepare driven by projects.local.json."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from dev_support import detect_repo_entry, resource_snapshot
+from resource_guard import reserve_environment
+
+HERE = Path(__file__).resolve().parent
+GUARD = HERE / "guarded-run"
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def dependencies_key(root):
+    paths = [root / "package-lock.json", root / "package.json"]
+    paths += sorted(root.glob("apps/*/package.json")) + sorted(root.glob("lib/*/package.json"))
+    node = subprocess.check_output(
+        [
+            "node",
+            "--print",
+            "JSON.stringify({node:process.version,abi:process.versions.modules,platform:process.platform,arch:process.arch})",
+        ],
+        text=True,
+    )
+    npm = subprocess.check_output(["npm", "--version"], text=True).strip()
+    h = hashlib.sha256((node + "\0" + npm).encode())
+    for path in paths:
+        if path.is_file():
+            h.update(str(path.relative_to(root)).encode())
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def profile_spec(repo_entry, profile):
+    profiles = repo_entry.get("profiles") or {}
+    if profile not in profiles:
+        fail(f"unknown environment profile: {profile}")
+    return profiles[profile]
+
+
+def generated_key(root, dirs, depkey):
+    h = hashlib.sha256(depkey.encode())
+    for rel in dirs:
+        base = root / rel
+        if not base.is_dir():
+            continue
+        for current, directories, files in os.walk(base):
+            directories[:] = sorted(
+                d for d in directories if d not in {".nuxt", ".output", ".playground", "node_modules", ".git"}
+            )
+            for name in sorted(files):
+                path = Path(current) / name
+                if path.suffix not in {".ts", ".mts", ".vue"} or name.endswith((".test.ts", ".spec.ts")):
+                    continue
+                h.update(str(path.relative_to(root)).encode())
+                if path.suffix != ".vue":
+                    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def workspace_links_ready(root):
+    lock = root / "package-lock.json"
+    if not lock.is_file():
+        return True
+    for path, entry in read_json(lock).get("packages", {}).items():
+        if entry.get("link"):
+            link = root / path
+            if not link.is_symlink() or link.resolve() != (root / entry["resolved"]).resolve():
+                return False
+    return True
+
+
+def step_status(root, spec, key):
+    results = []
+    for step in spec.get("steps") or []:
+        directory = step["dir"]
+        command = list(step["command"])
+        outputs = [f"{directory}/{name}" for name in step.get("outputs") or []]
+        hash_dirs = step.get("hash_dirs") or [directory]
+        stamp = root / ".superpowers/environment" / (Path(directory).name + ".json")
+        current_key = generated_key(root, hash_dirs, key)
+        metadata = read_json(stamp) if stamp.exists() else {}
+        current = (
+            metadata.get("schema") == 3
+            and metadata.get("key") == current_key
+            and all((root / target).is_file() for target in outputs)
+        )
+        results.append(
+            {
+                "root": directory,
+                "command": command,
+                "outputs": outputs,
+                "key": current_key,
+                "ready": current,
+                "stamp": stamp,
+            }
+        )
+    return results
+
+
+def ready(root, repo_entry, profile, key):
+    dep_stamp = root / "node_modules/.omp-environment.json"
+    metadata = read_json(dep_stamp) if dep_stamp.exists() else {}
+    spec = profile_spec(repo_entry, profile)
+    allowed_native = set(spec.get("native_profiles") or ["nuxt-admin", "nuxt-form"])
+    deps = (
+        metadata.get("schema") == 2
+        and metadata.get("key") == key
+        and metadata.get("native_profile") in allowed_native
+        and workspace_links_ready(root)
+    )
+    steps = step_status(root, spec, key)
+    generated = deps and all(step["ready"] for step in steps)
+    return {
+        "dependencies": "ready" if deps else ("unverified" if (root / "node_modules").exists() else "missing"),
+        "generated": "ready" if generated else "missing-or-stale",
+        "required_generated": [target for step in steps for target in step["outputs"]],
+        "prepare_commands": [step["command"] for step in steps],
+        "pending_prepare": [step["command"] for step in steps if not deps or not step["ready"]],
+        "dependency_scope": metadata.get("native_profile"),
+    }
+
+
+def native(root, command):
+    result = subprocess.run(command, cwd=root, env={**os.environ, "NODE_ENV": "test"})
+    if result.returncode:
+        fail(f"native command failed ({result.returncode}); no automatic retry: {command}")
+
+
+def install(root, repo_entry, key, *, native_profile="nuxt-admin", sqlite=False):
+    lock = read_json(root / "package-lock.json")
+    packages = lock.get("packages", {})
+    lifecycles = repo_entry.get("lifecycles") or {}
+    allowed = set(repo_entry.get("allowed_install_scripts") or lifecycles.keys())
+    for path, entry in packages.items():
+        if not entry.get("hasInstallScript") or "/node_modules/" not in "/" + path:
+            continue
+        name = path.rsplit("node_modules/", 1)[-1]
+        if allowed and name not in allowed:
+            fail("unreviewed install-script package: " + name)
+    stamp = root / "node_modules/.omp-environment.json"
+    materialized = read_json(stamp) if stamp.exists() else {}
+    if materialized.get("key") != key or not workspace_links_ready(root):
+        native(root, ["npm", "ci", "--prefer-offline", "--include=dev", "--ignore-scripts"])
+        stamp.write_text(json.dumps({"schema": 2, "key": key, "native_profile": None}) + "\n")
+    selected = set()
+    approvals = set()
+    for path, entry in packages.items():
+        if not entry.get("hasInstallScript") or "node_modules/" not in path:
+            continue
+        name = path.rsplit("node_modules/", 1)[-1]
+        if not (root / path / "package.json").exists():
+            continue
+        if name == "fsevents" and sys.platform != "darwin":
+            continue
+        approvals.add(name + "@" + entry["version"] if entry.get("resolved") else name)
+        if name == "better-sqlite3" and not sqlite:
+            continue
+        selected.add(name)
+    if selected and approvals:
+        userconfig = Path(subprocess.check_output(["npm", "config", "get", "userconfig"], text=True).strip())
+        original = userconfig.read_text() if userconfig.exists() else ""
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="native-", suffix=".npmrc", dir=root / ".superpowers/environment"
+        ) as config:
+            config.write(original + "\n" + "".join("allow-scripts[]=" + name + "\n" for name in sorted(approvals)))
+            config.flush()
+            native(
+                root,
+                [
+                    "npm",
+                    "rebuild",
+                    *sorted(selected),
+                    "--foreground-scripts",
+                    "--ignore-scripts=false",
+                    "--strict-allow-scripts",
+                    "--userconfig=" + config.name,
+                ],
+            )
+    if read_json(root / "package.json").get("scripts", {}).get("prepare"):
+        native(root, ["npm", "run", "prepare", "--ignore-scripts"])
+    stamp.write_text(json.dumps({"schema": 2, "key": key, "native_profile": native_profile}) + "\n")
+
+
+def prepare(root, repo_entry, profile, key):
+    spec = profile_spec(repo_entry, profile)
+    steps = step_status(root, spec, key)
+    state_dir = root / ".superpowers/environment"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    for step in steps:
+        if step["ready"]:
+            continue
+        step["stamp"].unlink(missing_ok=True)
+        native(root, step["command"])
+        missing = [target for target in step["outputs"] if not (root / target).is_file()]
+        if missing:
+            fail("prepare exited successfully but required output is missing: " + ", ".join(missing))
+        step["stamp"].write_text(json.dumps({"schema": 3, "key": step["key"]}) + "\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--profile", required=True)
+    p.add_argument("--install", action="store_true")
+    p.add_argument("--prepare", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    root = Path(git("rev-parse", "--show-toplevel"))
+    os.chdir(root)
+    repo_id, repo_entry = detect_repo_entry()
+    if any((root / name).exists() for name in ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]):
+        fail("non-npm lockfile present; refusing manager substitution")
+    if not args.dry_run and (args.install or args.prepare):
+        if not args.inside:
+            forwarded = [a for a in sys.argv[1:] if a != "--dry-run"]
+            os.execv(
+                str(GUARD),
+                [
+                    str(GUARD),
+                    "--job",
+                    f"env:{args.profile}",
+                    "--need",
+                    "2G",
+                    "--elastic",
+                    "--ceiling",
+                    "5G",
+                    "--wait",
+                    "60",
+                    "--exclusive-key",
+                    str(root),
+                    "--",
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--inside",
+                    *forwarded,
+                ],
+            )
+        reserve_environment(root)
+    key = dependencies_key(root)
+    status = ready(root, repo_entry, args.profile, key)
+    print(
+        json.dumps(
+            {
+                "repository": repo_id,
+                "root": str(root),
+                "profile": args.profile,
+                **status,
+                "install_needed": status["dependencies"] != "ready",
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    if args.dry_run or not (args.install or args.prepare):
+        return
+    if subprocess.run(["git", "check-ignore", "-q", ".superpowers/environment/probe"]).returncode:
+        fail(".superpowers must be locally ignored before storing environment state")
+    (root / ".superpowers/environment").mkdir(parents=True, exist_ok=True)
+    spec = profile_spec(repo_entry, args.profile)
+    if args.install and status["dependencies"] != "ready":
+        install(
+            root,
+            repo_entry,
+            key,
+            native_profile=str(spec.get("install_profile") or "nuxt-admin"),
+            sqlite=bool(spec.get("sqlite")),
+        )
+    if args.prepare:
+        status = ready(root, repo_entry, args.profile, key)
+        if status["dependencies"] != "ready":
+            fail("dependencies are missing/unverified; use --install explicitly if needed")
+        prepare(root, repo_entry, args.profile, key)
+    status = ready(root, repo_entry, args.profile, key)
+    if args.prepare and status["generated"] != "ready":
+        fail("generated prerequisites changed during preparation; no automatic retry")
+    print(
+        json.dumps({"repository": repo_id, "root": str(root), "profile": args.profile, **status}, ensure_ascii=False),
+        flush=True,
+    )
+    print("project-environment: requested prerequisites ready")
+    print(
+        json.dumps(
+            {
+                "event": "profile_resources",
+                "phase": "cold",
+                "profile": args.profile,
+                "resources": resource_snapshot(),
+            }
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print("project-environment: refusing: " + str(error), file=sys.stderr)
+        raise SystemExit(getattr(error, "code", 1))
