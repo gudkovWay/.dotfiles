@@ -113,7 +113,7 @@ Before claiming a preview is open with the changes, confirm its owned readiness,
 actual URL, worktree/source identity and expiry. Opening a URL alone does not
 start a server or prove that an expired preview still serves the requested code.
 
-Verification follows `skill://repository-testing`, `rule://no-autotests`, `rule://heavy-jobs-resource-guard` and the owned-surface rules. Use native regressions/typecheck and the reviewed isolated headless runtime; Taste diagnostics do not replace those entrypoints or authorize an extra dev server/browser. Do not run an unsafe helper merely to satisfy an upstream gate. If a required check cannot run, report that check as blocked/unverified, never PASS.
+Verification follows `skill://repository-testing`, `rule://testing-policy`, `rule://heavy-jobs-resource-guard` and the owned-surface rules. Use native regressions/typecheck and the reviewed isolated headless runtime; Taste diagnostics do not replace those entrypoints or authorize an extra dev server/browser. Do not run an unsafe helper merely to satisfy an upstream gate. If a required check cannot run, report that check as blocked/unverified, never PASS.
 
 Finish by checking the real authorized UI at relevant widths and exercising the changed actions/states. Record the applicable Anti Slop Delivery Gate with actual evidence, explicit design exceptions and unavailable checks. Do not suppress a failing check or claim a click-through from source inspection. A Taste measurement is diagnostic, not a veto over the approved aesthetic and not proof of behavior.
 

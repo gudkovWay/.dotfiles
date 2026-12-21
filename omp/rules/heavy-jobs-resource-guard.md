@@ -5,7 +5,7 @@ description: "Caller contract for guarded-run: flags, RAM/PID/runtime profiles, 
 
 # Heavy Jobs Resource Guard (`guarded-run`)
 
-Все тяжёлые локальные команды (тесты, typecheck, сборки, браузер, `ai build`, rsync, медиа) запускаются через `~/.config/worktrunk/projects/guarded-run`. Авторизацию задают `rule://no-autotests` и `skill://repository-testing`; сам guard полномочий не выдаёт. Внутренняя спека планировщика — в `~/.dotfiles/config/worktrunk/docs/resource-guard-spec.md`.
+Все тяжёлые локальные команды (тесты, typecheck, сборки, браузер, `ai build`, rsync, медиа) запускаются через `~/.config/worktrunk/projects/guarded-run`. Авторизацию задают `rule://testing-policy` и `skill://repository-testing`; сам guard полномочий не выдаёт. Внутренняя спека планировщика — в `~/.dotfiles/config/worktrunk/docs/resource-guard-spec.md`.
 
 ## Вызов и профили
 - **Стандартный конечный запуск:** `guarded-run --need <MEM> --wait 60 -- <native command>` (`--need` — ожидаемый пик до динамического запаса; legacy `--memory 6G` — точный fixed hard max; для известных задач использовать измеренные пики, не занижать ради допуска).
