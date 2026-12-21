@@ -10,6 +10,8 @@ HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --no-private >/de
 test -f "$TMP/config/worktrunk/config.toml"
 test -L "$TMP/config/worktrunk/projects/guarded-run"
 test -L "$TMP/config/worktrunk/projects/resource_guard.py"
+test -L "$TMP/config/tern/plugins/tg-post"
+test -f "$TMP/config/tern/plugins/tg-post/plugin.toml"
 test -L "$TMP/config/systemd/user/night-mode.service"
 test -L "$TMP/config/systemd/user/skwd-walld.service.d/10-memory.conf"
 test -L "$TMP/config/ayugram-stealth/design.json"

@@ -112,7 +112,7 @@ if $PEER_ONLY; then exit 0; fi
 # ── Public core ────────────────────────────────────────────────────────────
 while IFS= read -r -d '' f; do
   case "$f" in
-    config/worktrunk/config.toml.example|config/quickshell/*|config/hypr/scripts/pc-fans/*|config/tern/plugins/swarm-board/*) continue ;;
+    config/worktrunk/config.toml.example|config/quickshell/*|config/hypr/scripts/pc-fans/*|config/tern/plugins/swarm-board/*|config/tern/plugins/tg-post/*) continue ;;
   esac
   link "$REPO" "$f" "$CONFIG/${f#config/}"
 done < <(list_repo_files "$REPO" config)
@@ -125,6 +125,9 @@ if [[ -d "$REPO/config/hypr/scripts/pc-fans" ]]; then
 fi
 if [[ -d "$REPO/config/tern/plugins/swarm-board" ]]; then
   link "$REPO" "config/tern/plugins/swarm-board" "$CONFIG/tern/plugins/swarm-board"
+fi
+if [[ -d "$REPO/config/tern/plugins/tg-post" ]]; then
+  link "$REPO" "config/tern/plugins/tg-post" "$CONFIG/tern/plugins/tg-post"
 fi
 
 while IFS= read -r -d '' u; do

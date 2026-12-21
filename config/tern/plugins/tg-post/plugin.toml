@@ -1,0 +1,15 @@
+schema = 1
+id = "tg-post"
+name = "Telegram Post Preview"
+version = "0.1.0"
+description = "Live Telegram Rich Message (RPC) preview, linter, quick editor, and remote-ai-manage dry-run/publish."
+icon = "newspaper"
+host = "host.luau"
+window = "window.luau"
+styles = ["tg-post.css"]
+
+[[blocks]]
+id = "preview"
+title = "Telegram Post"
+icon = "newspaper"
+files = ["*.tg.md", "*.tg.html"]
