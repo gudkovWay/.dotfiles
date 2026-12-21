@@ -1,0 +1,14 @@
+schema = 1
+id = "swarm-board"
+name = "Swarm Board"
+version = "0.1.0"
+description = "Live Antigravity /swarm board viewer for Tern (Alt+S): roster, plan groups, and real-time message feed on desktop and mobile."
+icon = "layers"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "board"
+title = "Swarm Board"
+icon = "layers"
+palette = true

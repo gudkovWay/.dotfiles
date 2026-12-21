@@ -42,6 +42,9 @@
     },
     {
       "id": "status"
+    },
+    {
+      "id": "swarm-board/swarm"
     }
   ],
   "material": "Solid",
@@ -78,6 +81,7 @@
   "keybinds": {
     "alt+h": "previous_tab",
     "alt+l": "next_tab",
+    "alt+s": "plugin.swarm-board.open",
     "ctrl+a>-": "split_down",
     "ctrl+a>\\": "split_right",
     "ctrl+a>b": "toggle_tab_orientation",
