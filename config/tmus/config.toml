@@ -1,0 +1,24 @@
+# tmus — sanitized default configuration.
+# Top-level keys MUST appear before the first [section] header (TOML scoping).
+# Keep personal browser profile paths and Discord Application ID local
+# (or pass TMUS_DISCORD_APP_ID via environment). Never track queue.json / state.json.
+
+volume = 45.0
+discord_rpc = true
+# discord_app_id = "0000000000000000000"
+
+[cache]
+# 8 GiB LRU offline cache; pinned tracks (`tmus cache pin`) are never evicted.
+limit_bytes = 8589934592
+prefetch_next = true
+
+[browser]
+# Auto-detection finds browser sessions automatically; set explicitly if multiple profiles exist:
+# profile = "chromium:/path/to/profile"
+
+[providers.ytmusic]
+fast_resolve = true
+# browser_profile = "firefox:/path/to/profile"
+
+[providers.soundcloud]
+# browser_profile = "firefox:/path/to/profile"
