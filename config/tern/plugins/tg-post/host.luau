@@ -1219,8 +1219,9 @@ tern.block.define("preview", {
 	end,
 
 	key = function(state, key, cx)
+		local name = type(key) == "table" and type(key.name) == "string" and key.name:lower() or ""
 		if state.confirm_send then
-			if key.key == "Escape" then
+			if name == "escape" then
 				if state.confirm_stage ~= "sending" then
 					state.confirm_send = false
 					state.confirm_stage = "idle"
@@ -1228,7 +1229,7 @@ tern.block.define("preview", {
 				end
 				return true
 			end
-			if key.key == "Enter" and state.confirm_stage == "success" then
+			if (name == "enter" or name == "return") and state.confirm_stage == "success" then
 				state.confirm_send = false
 				state.confirm_stage = "idle"
 				return true
@@ -1238,11 +1239,11 @@ tern.block.define("preview", {
 		end
 
 		if state.mode == "edit" then
-			if key.ctrl and (key.key == "s" or key.key == "S") then
+			if key.ctrl and name == "s" then
 				save_raw_to_disk(state, cx)
 				return true
 			end
-			if key.key == "Escape" then
+			if name == "escape" then
 				if state.dirty then
 					save_raw_to_disk(state, cx)
 				end
@@ -1250,7 +1251,7 @@ tern.block.define("preview", {
 				cx:frame({ { "focus", tern.json.null } })
 				return true
 			end
-			if key.key == "Backspace" then
+			if name == "backspace" then
 				local c = state.caret or 0
 				if c > 0 then
 					table.insert(state.undo_stack, state.raw)
@@ -1262,7 +1263,7 @@ tern.block.define("preview", {
 				end
 				return false
 			end
-			if key.key == "Enter" then
+			if name == "enter" or name == "return" then
 				local c = state.caret or 0
 				table.insert(state.undo_stack, state.raw)
 				state.raw = utf16.splice(state.raw, c, c, "\n")
@@ -1284,33 +1285,33 @@ tern.block.define("preview", {
 		end
 
 		-- Preview mode shortcuts (source-backed, all existing chords preserved)
-		if key.key == "Escape" and state.view_open then
+		if name == "escape" and state.view_open then
 			state.view_open = false
 			return true
 		end
 		if not key.ctrl and not key.meta and not key.alt then
-			if key.key == "e" then
+			if name == "e" then
 				state.view_open = false
 				state.mode = "edit"
 				cx:frame({ { "focus", "main.root.editor_wrap.raw_editor" } })
 				return true
-			elseif key.key == "m" then
+			elseif name == "m" then
 				state.viewport = state.viewport == "mobile" and "desktop" or "mobile"
 				return true
-			elseif key.key == "t" then
+			elseif name == "t" then
 				set_theme(state, cx, state.theme == "dark" and "light" or "dark")
 				return true
-			elseif key.key == "f" then
+			elseif name == "f" then
 				state.show_fold = not state.show_fold
 				return true
-			elseif key.key == "l" then
+			elseif name == "l" then
 				state.show_lint = not state.show_lint
 				return true
-			elseif key.key == "r" then
+			elseif name == "r" then
 				load_from_disk(state, true, cx, true)
 				state.status = "Перечитано " .. os.date("%H:%M:%S")
 				return true
-			elseif key.key == "d" then
+			elseif name == "d" then
 				run_publish(state, cx, false)
 				return true
 			end

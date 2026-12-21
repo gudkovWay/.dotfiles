@@ -931,7 +931,29 @@
 	.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring {
 		display: none;
 	}
-	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-flux-bar {
-		animation: none;
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-capsule,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-tray,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-lint-panel,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-theme-transition,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card::after,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card:has(.tg-gate.armed)::after,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card:has(.tg-gate.sending)::after,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card:has(.tg-gate.settled-ok)::after,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .sf-ov-card:has(.tg-gate.settled-err),
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-rail,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-flux-bar,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-check,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-ok-title {
+		animation: none !important;
+		transition: none !important;
+	}
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated .md,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated .tg-caption,
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-ok-title {
+		-stencil-text-effect: none !important;
 	}
 }
