@@ -16,12 +16,12 @@
 
 <br><br>
 
-<a href="#showcase"><kbd>&ensp;Showcase&ensp;</kbd></a>&ensp;
-<a href="#highlights"><kbd>&ensp;Highlights&ensp;</kbd></a>&ensp;
-<a href="#stack"><kbd>&ensp;Stack&ensp;</kbd></a>&ensp;
-<a href="#keybindings"><kbd>&ensp;Keybindings&ensp;</kbd></a>&ensp;
-<a href="#install"><kbd>&ensp;Install&ensp;</kbd></a>&ensp;
-<a href="./docs/worktrunk.md"><kbd>&ensp;Worktrunk&ensp;</kbd></a>
+<a href="#showcase"><kbd>&nbsp;Showcase&nbsp;</kbd></a>
+<a href="#highlights"><kbd>&nbsp;Highlights&nbsp;</kbd></a>
+<a href="#stack"><kbd>&nbsp;Stack&nbsp;</kbd></a>
+<a href="#keybindings"><kbd>&nbsp;Keybindings&nbsp;</kbd></a>
+<a href="#install"><kbd>&nbsp;Install&nbsp;</kbd></a>
+<a href="./docs/worktrunk.md"><kbd>&nbsp;Worktrunk&nbsp;</kbd></a>
 
 </div>
 
