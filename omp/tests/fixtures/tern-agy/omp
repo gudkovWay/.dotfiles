@@ -1,0 +1,53 @@
+#!/usr/bin/node
+if (process.env.OMP_TEST_PEER !== 'offline') process.exit(71);
+const marker = process.argv[2];
+process.title = 'omp';
+if (marker === 'tsp-peer') {
+  // Minimal native composer and transcript, using the Tern TSP wire contract.
+  process.stdin.setRawMode(true);
+  const { appendFileSync, writeFileSync } = require('node:fs');
+  const journal = `${process.env.HOME}/.omp/agent/sessions/test_12345678-1111-2222-3333-444444444444.jsonl`;
+  writeFileSync(journal, JSON.stringify({ type: 'session', id: '12345678-1111-2222-3333-444444444444' }) + '\n');
+  process.stdout.write(`\x1b]1337;SetUserVar=omp_session_file=${Buffer.from(journal).toString('base64')}\x07`);
+  const send = (verb, data) => process.stdout.write(`\x1b_tsp;${verb};${JSON.stringify(data)}\x1b\\`);
+  const sf = 's:1';
+  let s = 0;
+  const frame = ops => send('f', { sf, s: ++s, ops });
+  send('q', { q: 'hello', v: [1], app: 'omp', features: ['send', 'edit'] });
+  send('o', { id: sf, mode: 'inline', role: 'omp.session' });
+  frame([
+    ['add', 'main', sf, null, { id: 'main', k: 'col', c: [
+      { id: 'question', k: 'text', p: { role: 'omp.user', text: 'Example?' } },
+      { id: 'example', k: 'col', p: { role: 'omp.assistant' }, c: [
+        { id: 'hidden', k: 'text', p: { role: 'omp.thinking', text: 'not-for-peer' } },
+        { id: 'tool', k: 'tool', p: { name: 'read', status: 'done', target: 'private-path' } },
+        { id: 'public', k: 'text', p: { text: 'Public answer' } },
+      ] },
+    ] }],
+    ['add', 'dock', sf, null, { id: 'dock', k: 'col', p: { role: 'omp.editor' }, c: [
+      { id: 'input', k: 'editor', p: { text: '', sendable: true } },
+      { id: 'model', k: 'text', p: { role: 'omp.composer.model', text: 'Astra' } },
+    ] }],
+  ]);
+  process.stdout.write('\x1b]7501;state=idle:app=omp\x07');
+  let buffer = '';
+  process.stdin.on('data', chunk => {
+    buffer += chunk;
+    for (let end; (end = buffer.indexOf('\x1b\\')) >= 0;) {
+      const match = buffer.slice(0, end).match(/\x1b_tsp;e;(.+)$/);
+      buffer = buffer.slice(end + 2);
+      if (!match) continue;
+      const event = JSON.parse(match[1]);
+      if (event.ev !== 'send' || event.id !== 'input' || event.sf !== sf) continue;
+      const record = (id, message) => appendFileSync(journal, JSON.stringify({ type: 'message', id, message }) + '\n');
+      record('u', { role: 'user', content: [{ type: 'text', text: event.text }] });
+      record('a', { role: 'assistant', model: 'gpt-6.3-astra', stopReason: 'stop', content: [
+        { type: 'thinking', thinking: 'not-for-peer' }, { type: 'text', text: 'OMP response' }] });
+      frame([['add', 'q', 'main', null, { id: 'q', k: 'text', p: { role: 'omp.user', text: event.text } }],
+        ['add', 'a', 'main', null, { id: 'a', k: 'text', p: { role: 'omp.assistant', text: 'OMP response' } }]]);
+    }
+  });
+} else {
+  process.stdout.write(`\x1b]7501;state=working:app=omp\x07${marker}\r\n`);
+}
+process.stdin.resume();

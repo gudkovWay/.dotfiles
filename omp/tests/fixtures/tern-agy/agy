@@ -1,0 +1,57 @@
+#!/usr/bin/node
+// Offline ACP counterpart for tern-agy.native.test.mjs. Never use as a provider.
+const { createInterface } = require('node:readline');
+const { mkdirSync, appendFileSync } = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const { randomUUID } = require('node:crypto');
+const { join } = require('node:path');
+const home = process.env.HOME;
+if (process.env.OMP_TEST_PEER !== 'offline' || !home?.startsWith('/case/native-')) process.exit(71);
+if (process.argv[2] === '--version') { console.log('fixture 1.0'); process.exit(0); }
+if (process.argv[2] !== 'acp') process.exit(72);
+const root = join(home, '.gemini/antigravity-cli');
+const sessionId = randomUUID();
+const dir = join(root, 'brain', sessionId, '.system_generated/logs');
+mkdirSync(dir, { recursive: true });
+const send = body => console.log(JSON.stringify({ jsonrpc: '2.0', ...body }));
+const select = (id, currentValue, name) => ({ id, category: id, type: 'select', name: id, currentValue, options: [{ value: currentValue, name }] });
+const configOptions = [select('model', 'gemini-4-neon', 'Gemini Neon'), select('thought_level', 'high', 'High')];
+const input = createInterface({ input: process.stdin });
+input.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  appendFileSync(join(home, 'methods.jsonl'), JSON.stringify({ method, sessionId }) + '\n');
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Offline', version: '1' } } });
+  if (method === 'session/new') return send({ id, result: { sessionId, configOptions } });
+  if (method === 'session/set_config_option') return send({ id, result: { configOptions } });
+  if (method !== 'session/prompt' || params.sessionId !== sessionId) return send({ id, error: { code: -32601, message: 'Unexpected test method' } });
+  const brief = params.prompt[0].text;
+  let text = 'Offline review: ' + brief;
+  if (/^\[peer:test-1234:[0-9a-f]{24}\] Reverse direction\?$/.test(brief)) {
+    const { execFileSync } = require('node:child_process');
+    const peer = (args, input = '') => JSON.parse(execFileSync('/usr/bin/node',
+      ['/opt/agent/skills/tern-agy/scripts/api.mjs', ...args], { input, encoding: 'utf8', timeout: 10000 }));
+    try {
+      const { peers } = peer(['list']);
+      const target = peers.find(p => p.model === 'Astra');
+      const origin = peers.find(p => p.block === Number(process.env.ORIGIN_BLOCK));
+      if (!target?.bound || !origin?.bound) throw new Error('Unbound sibling: ' + JSON.stringify(peers));
+      const data = peer(['context', origin.ref]);
+      const history = peer(['read', target.ref]);
+      peer(['ask', target.ref, 'reverse-1'], 'Example followup?');
+      const reply = peer(['wait', target.ref, 'reverse-1']);
+      text = JSON.stringify({ history, reply, decisions: data.decisions });
+    } catch (e) { text = 'Fixture error: ' + e.message; }
+  }
+  const transcript = [
+    { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `<USER_REQUEST>\n${brief}\n</USER_REQUEST>` },
+    { type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-4-neon-high', step_index: 2, status: 'DONE', content: text },
+  ];
+  appendFileSync(join(dir, 'transcript_full.jsonl'), transcript.map(row => JSON.stringify(row) + '\n').join(''));
+  const db = new DatabaseSync(join(root, 'conversation_summaries.db'));
+  db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER)');
+  db.prepare('INSERT INTO conversation_summaries VALUES (?,?,0,0)').run(sessionId, 'CASCADE_RUN_STATUS_IDLE');
+  db.close();
+  send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+  send({ id, result: { stopReason: 'end_turn' } });
+});

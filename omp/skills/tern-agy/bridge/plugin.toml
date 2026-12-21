@@ -1,0 +1,6 @@
+schema = 1
+id = "omp-agy-peer"
+name = "OMP AGY Peer"
+version = "1.0.0"
+description = "Submit a verified sibling question to a ready native AGY composer."
+window = "window.luau"
