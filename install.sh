@@ -7,7 +7,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 PRIVATE_DIR="${DOTFILES_PRIVATE:-$CONFIG/dotfiles-private}"
-if [[ ! -d $PRIVATE_DIR && -d "$(dirname "$REPO")/dotfiles-private" ]]; then
+if [[ -z "${DOTFILES_PRIVATE:-}" && ! -d "$PRIVATE_DIR/config" && ! -d "$PRIVATE_DIR/.git" && -d "$(dirname "$REPO")/dotfiles-private" ]]; then
   PRIVATE_DIR="$(dirname "$REPO")/dotfiles-private"
 fi
 
