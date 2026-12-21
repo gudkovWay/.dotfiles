@@ -32,6 +32,48 @@ Item {
     readonly property int rowHeight: 48
     readonly property int numberWidth: Math.max(20, String(Math.max(1, rows.length)).length * 9 + 2)
     property int cursor: 0
+    // Наведение мыши перехватывает курсор только после реального движения указателя,
+    // а не когда список открывается, меняется или скроллится под неподвижной мышью;
+    // клавиатурная навигация (j/k, стрелки) всегда имеет приоритет.
+    property bool mouseActive: false
+    property point lastCursor: Qt.point(-1, -1)
+
+    function resetMouseTracking() {
+        mouseActive = false;
+        lastCursor = Qt.point(-1, -1);
+        keyboardLock.stop();
+    }
+
+    function noteKeyboardNav() {
+        mouseActive = false;
+        keyboardLock.restart();
+    }
+
+    function cursorMoved(item, x, y) {
+        const p = item.mapToGlobal(x, y);
+        if (lastCursor.x < 0) {
+            lastCursor = p;
+            return false;
+        }
+        const dx = p.x - lastCursor.x;
+        const dy = p.y - lastCursor.y;
+        if (dx * dx + dy * dy < 16)
+            return false;
+        lastCursor = p;
+        if (keyboardLock.running)
+            return false;
+        mouseActive = true;
+        return true;
+    }
+
+    function hoverRow(item, x, y, index) {
+        if (!cursorMoved(item, x, y))
+            return;
+        if (index !== cursor && index >= 0 && index < rows.length) {
+            cursor = index;
+            Sfx.play("hoverPop");
+        }
+    }
 
     function clampCursor() {
         if (!rows || !rows.length) {
@@ -45,6 +87,7 @@ Item {
     }
 
     function moveCursor(delta) {
+        noteKeyboardNav();
         if (!rows || !rows.length)
             return;
         const next = Math.max(0, Math.min(rows.length - 1, cursor + delta));
@@ -58,6 +101,7 @@ Item {
     }
 
     function switchTab() {
+        noteKeyboardNav();
         if (search.text.length > 0)
             search.text = "";
         Tmus.tab = Tmus.tab === "library" ? "queue" : "library";
@@ -174,6 +218,7 @@ Item {
     function jumpToPlaying() {
         if (Tmus.queueIndex < 0)
             return;
+        noteKeyboardNav();
         queueScrollManual = false;
         queueManualTrackKey = playingTrackKey;
         if (search.text.length > 0)
@@ -191,6 +236,7 @@ Item {
     }
 
     onActiveChanged: {
+        resetMouseTracking();
         if (!active) {
             search.text = "";
             list.pendingIndex = -1;
@@ -209,6 +255,7 @@ Item {
     }
     onSearchingChanged: {
         cursor = 0;
+        noteKeyboardNav();
         if (active)
             list.scheduleRestore();
     }
@@ -218,6 +265,7 @@ Item {
         target: Tmus
         function onTabChanged() {
             root.cursor = 0;
+            root.noteKeyboardNav();
             search.text = "";
             if (root.active) {
                 root.refresh();
@@ -228,6 +276,7 @@ Item {
             if (!root.active)
                 return;
             root.cursor = 0;
+            root.noteKeyboardNav();
             if (root.searching || Tmus.tab === "library")
                 root.refresh();
         }
@@ -870,6 +919,7 @@ Item {
                     readonly property var track: root.trackOf(entry)
                     readonly property string artUrl: track.art_url ?? track.art ?? ""
                     readonly property bool playing: !root.searching && Tmus.tab === "queue" && index === Tmus.queueIndex
+                    readonly property bool selected: index === root.cursor
 
                     width: list.width
                     height: root.rowHeight
@@ -880,8 +930,10 @@ Item {
                     Rectangle {
                         anchors.fill: parent
                         radius: 10
-                        color: row.playing ? Qt.alpha(Theme.accent, 0.14) : Qt.alpha(Theme.text, rowMouse.pressed ? 0.12 : 0.07)
-                        opacity: row.playing || rowMouse.containsMouse || index === root.cursor ? 1 : 0
+                        color: row.playing
+                            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.24 : (row.selected ? 0.20 : 0.14))
+                            : Qt.alpha(Theme.text, rowMouse.pressed ? 0.12 : 0.07)
+                        opacity: row.playing || row.selected || rowMouse.pressed ? 1 : 0
                         Behavior on opacity { NumberAnimation { duration: Theme.anim } }
                     }
 
@@ -890,7 +942,7 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onContainsMouseChanged: if (containsMouse) Sfx.play("hoverPop")
+                        onPositionChanged: mouse => root.hoverRow(rowMouse, mouse.x, mouse.y, index)
                         onClicked: {
                             root.cursor = index;
                             root.play(index);
@@ -903,7 +955,7 @@ Item {
                         width: root.numberWidth
                         anchors.verticalCenter: parent.verticalCenter
                         horizontalAlignment: Text.AlignRight
-                        visible: !row.playing && !rowMouse.containsMouse
+                        visible: !row.playing && !row.selected
                         text: index + 1
                         font.pixelSize: 12
                         color: Theme.subtext
@@ -911,7 +963,7 @@ Item {
 
                     Icon {
                         anchors.centerIn: number
-                        visible: row.playing || rowMouse.containsMouse
+                        visible: row.playing || row.selected
                         text: row.playing ? "graphic_eq" : "play_arrow"
                         font.pixelSize: 18
                         color: Theme.accent
@@ -1004,7 +1056,7 @@ Item {
                         visible: root.rateable
 
                         readonly property string rating: Tmus.ratingOf(row.track.id)
-                        readonly property bool shown: root.rateable && (rating !== "none" || heartMouse.containsMouse || rowMouse.containsMouse)
+                        readonly property bool shown: root.rateable && (rating !== "none" || row.selected)
 
                         Icon {
                             anchors.centerIn: parent
@@ -1021,7 +1073,11 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: Tmus.cycleRate(row.track.id)
+                            onPositionChanged: mouse => root.hoverRow(heartMouse, mouse.x, mouse.y, index)
+                            onClicked: {
+                                root.cursor = index;
+                                Tmus.cycleRate(row.track.id);
+                            }
                         }
                     }
                 }
@@ -1038,6 +1094,12 @@ Item {
             font.pixelSize: 11
             color: Qt.alpha(Theme.subtext, 0.75)
         }
+    }
+
+    // Короткий приоритет клавиатуры после j/k/стрелок, чтобы лёгкий сдвиг мыши при скролле не уводил курсор
+    Timer {
+        id: keyboardLock
+        interval: 200
     }
 
     // Поиск: пауза после ввода, затем один запрос в tmus
