@@ -1,0 +1,24 @@
+# Personal deploy manifest for AyuGramDesktop Obsidian Stealth fork (`wt ship`).
+# Upstream: https://github.com/AyuGram/AyuGramDesktop
+# Fork:     https://github.com/gudkovWay/AyuGramDesktop (branch: obsidian-stealth)
+[ship]
+personal = true
+default_branch = "obsidian-stealth"
+verify = [
+  "\"$HOME/.config/worktrunk/projects/guarded-run\" --need 2G --wait 60 -- sh -c 'cmake -G Ninja -DTDESKTOP_FRAME02_TEST_ONLY=ON -S . -B .superpowers/build/frame02-current && ninja -C .superpowers/build/frame02-current && ctest --test-dir .superpowers/build/frame02-current --output-on-failure'",
+]
+
+[deploy]
+build = [
+  "\"$HOME/.config/worktrunk/projects/guarded-run\" --need 6G --elastic --ceiling 10G --tasks 256 --wait 60 -- ninja -C .superpowers/build/client -j4 Telegram",
+]
+install = [
+  "mkdir -p \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/rollback\"",
+  "cp -a \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram\" \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/rollback/AyuGram.prev\" 2>/dev/null || true",
+  "strip --strip-unneeded -o \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram.new\" .superpowers/build/client/bin/AyuGram && chmod 755 \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram.new\" && mv -f \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram.new\" \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram\"",
+]
+health = [
+  "test -x \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram\"",
+]
+symlinks = ["~/.config/ayugram-stealth/design.json"]
+rollback_hint = "cp -a \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/rollback/AyuGram.prev\" \"$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram\""

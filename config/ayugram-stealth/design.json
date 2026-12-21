@@ -1,0 +1,52 @@
+{
+  "schema": "obsidian-stealth/v1",
+  "surfaces": {
+    "bg0": "#0A0B0D",
+    "bg1": "#0E1014",
+    "bg2": "#14171D",
+    "bg3": "#1B1F27"
+  },
+  "borders": {
+    "subtle": "#1C1F26",
+    "default": "#262A34",
+    "widthPx": 1
+  },
+  "text": {
+    "primary": "#F0F2F5",
+    "secondary": "#8B93A1",
+    "muted": "#565E6B"
+  },
+  "accent": {
+    "mode": "quickshell-oklch",
+    "sourcePath": "~/.local/state/quickshell/rgb-accent",
+    "fallback": "#E99DDB",
+    "washAlpha": 0.12
+  },
+  "semantics": {
+    "ask": "#E5B567",
+    "ok": "#3FB97C",
+    "err": "#E05D64",
+    "neutral": "#7C8594"
+  },
+  "radii": {
+    "chip": 6,
+    "control": 8,
+    "card": 12,
+    "sheetTop": 20
+  },
+  "typography": {
+    "uiFamily": "Inter",
+    "monoFamily": "Maple Mono",
+    "assistantFamily": "Maple Mono",
+    "uiSizePx": 14,
+    "monoSizePx": 12,
+    "assistantSizePx": 17
+  },
+  "chrome": {
+    "railWidthPx": 52,
+    "sidebarWidthPx": 280,
+    "assistantDockWidthPx": 360,
+    "vimIndicatorPlacement": "rail-bottom",
+    "headerIconStyle": "bare-stroke-1.5"
+  }
+}
