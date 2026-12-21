@@ -3,6 +3,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Never reload the owner's services during a disposable install.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMP/no-user-bus"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --dry-run --no-private >/dev/null
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --no-private >/dev/null
 test -f "$TMP/config/worktrunk/config.toml"
@@ -12,6 +14,32 @@ test -L "$TMP/config/systemd/user/night-mode.service"
 test -L "$TMP/config/systemd/user/skwd-walld.service.d/10-memory.conf"
 test -L "$TMP/h/.nv/nvidia-application-profiles-rc.d/20-skwd-wall-no-load-monitor"
 test ! -e "$TMP/config/user/night-mode.service"
+agent="$TMP/h/.omp/agent"
+test "$agent/extensions/agy/index.js" -ef "$REPO/omp/extensions/agy/index.js"
+test "$agent/extensions/agy/runner.py" -ef "$REPO/omp/extensions/agy/runner.py"
+test "$TMP/h/.agents/skills/tern-peer/SKILL.md" -ef "$TMP/h/.gemini/config/skills/tern-peer/SKILL.md"
+test "$agent/tests/tern-agy.native.test.mjs" -ef "$REPO/omp/tests/tern-agy.native.test.mjs"
+test "$(cat "$TMP/config/tern/plugins/omp-agy-peer.path")/window.luau" -ef "$REPO/omp/skills/tern-agy/bridge/window.luau"
+for cmd in peer peer.list peer.read peer.ask peer.wait peer.context; do
+  test -x "$TMP/h/.local/bin/$cmd"
+  test "$TMP/h/.local/bin/$cmd" -ef "$agent/skills/tern-agy/scripts/api.mjs"
+done
+test ! -L "$agent/config.yml" && test ! -L "$agent/.env"
+cmp "$agent/config.yml" "$REPO/omp/config.defaults.yml"
+cmp "$agent/.env" "$REPO/omp/.env.example"
+test "$(stat -c %a "$agent/.env")" = 600
+printf 'tier:\n  openai: flex\n' > "$agent/config.yml"
+printf 'PI_AGY_PATH=/custom/agy\n' > "$agent/.env"
+HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --peer-only --no-private >/dev/null
+grep -qx '  openai: flex' "$agent/config.yml"
+grep -qx 'PI_AGY_PATH=/custom/agy' "$agent/.env"
+mkdir -p "$TMP/priv/omp"
+printf 'skills:\n  manualSkills: [sample]\n' > "$TMP/priv/omp/config.yml"
+HOME="$TMP/peer" XDG_CONFIG_HOME="$TMP/peer-config" DOTFILES_PRIVATE="$TMP/priv" "$REPO/install.sh" --peer-only >/dev/null
+grep -qx '  openai: default' "$TMP/peer/.omp/agent/config.yml"
+grep -Fqx '  manualSkills: [sample]' "$TMP/peer/.omp/agent/config.yml"
+test ! -e "$TMP/peer-config/worktrunk/config.toml"
+test ! -e "$TMP/peer-config/hypr"
 # Test overlay systemd/user destination and TOML [aliases] dedup merge
 mkdir -p "$TMP/priv/systemd/user/sample.service.d" "$TMP/priv/config/worktrunk"
 printf '[Service]\n' > "$TMP/priv/systemd/user/sample.service.d/10-test.conf"

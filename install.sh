@@ -14,12 +14,14 @@ fi
 DRY=false
 ADOPT=false
 USE_PRIVATE=true
+PEER_ONLY=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=true ;;
     --adopt) ADOPT=true ;;
     --no-private) USE_PRIVATE=false ;;
-    *) echo "usage: install.sh [--dry-run] [--adopt] [--no-private]" >&2; exit 2 ;;
+    --peer-only) PEER_ONLY=true ;;
+    *) echo "usage: install.sh [--dry-run] [--adopt] [--no-private] [--peer-only]" >&2; exit 2 ;;
   esac
 done
 
@@ -55,6 +57,57 @@ list_repo_files() {
     find "$base/$prefix" -type f -print0 | sed -z "s|^$base/||"
   fi
 }
+
+# Keep the CLI, both harnesses and the Tern window plugin on one implementation.
+# The scoped install never reloads the desktop or rewrites unrelated configs.
+install_peer() {
+  local agent="$HOME/.omp/agent" dir f cmd dst overlay="$PRIVATE_DIR/omp/config.yml"
+  local bridge="$agent/skills/tern-agy/bridge"
+  local plugin="$CONFIG/tern/plugins/omp-agy-peer.path"
+  for dir in omp/extensions/agy omp/skills/tern-agy omp/tests; do
+    while IFS= read -r -d '' f; do
+      link "$REPO" "$f" "$agent/${f#omp/}"
+    done < <(list_repo_files "$REPO" "$dir")
+  done
+  link "$REPO" agents/skills/tern-peer/SKILL.md "$HOME/.agents/skills/tern-peer/SKILL.md"
+  link "$REPO" agents/skills/tern-peer "$HOME/.gemini/config/skills/tern-peer"
+  for cmd in peer peer.list peer.read peer.ask peer.wait peer.context; do
+    link "$REPO" omp/skills/tern-agy/scripts/api.mjs "$HOME/.local/bin/$cmd"
+  done
+  if [[ ! -e $plugin && ! -L $plugin ]]; then
+    echo "register $plugin -> $bridge"
+    if ! $DRY; then
+      mkdir -p "$(dirname "$plugin")"
+      (set -C; printf '%s\n' "$bridge" > "$plugin")
+    fi
+  elif [[ ! -f $plugin || $(<"$plugin") != "$bridge" ]]; then
+    echo "WARN  $plugin — existing plugin registration preserved"
+  fi
+
+  # Never symlink writable profiles or credential files into the public repo.
+  for dst in "$agent/.env" "$agent/config.yml"; do
+    [[ ! -e $dst && ! -L $dst ]] || continue
+    echo "seed  $dst"
+    $DRY && continue
+    mkdir -p "$agent"
+    if [[ $dst == "$agent/.env" ]]; then
+      (umask 077; set -C; cat "$REPO/omp/.env.example" > "$dst")
+    elif $USE_PRIVATE && [[ -f $overlay ]]; then
+      # The private overlay normally supplies only skill discovery. Keep any
+      # custom model/tier settings authoritative instead of duplicating YAML keys.
+      if grep -Eq '^(tier|modelRoles):' "$overlay"; then
+        (umask 077; set -C; cat "$overlay" > "$dst")
+      else
+        (umask 077; set -C; cat "$REPO/omp/config.defaults.yml" "$overlay" > "$dst")
+      fi
+    else
+      (umask 077; set -C; cat "$REPO/omp/config.defaults.yml" > "$dst")
+    fi
+  done
+}
+
+install_peer
+if $PEER_ONLY; then exit 0; fi
 
 # ── Public core ────────────────────────────────────────────────────────────
 while IFS= read -r -d '' f; do
@@ -102,12 +155,14 @@ while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/rules)
 while IFS= read -r -d '' f; do
+  [[ $f == omp/skills/tern-agy/* ]] && continue
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/skills)
 while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/skill-bundles)
 while IFS= read -r -d '' f; do
+  [[ $f == agents/skills/tern-peer/* ]] && continue
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
 
@@ -136,6 +191,7 @@ if $USE_PRIVATE && [[ -d "$PRIVATE_DIR" ]]; then
     link "$PRIVATE_DIR" "$f" "$HOME/.gemini/${f#gemini/}"
   done < <(list_repo_files "$PRIVATE_DIR" gemini/config)
   while IFS= read -r -d '' f; do
+    [[ $f == omp/config.yml ]] && continue
     link "$PRIVATE_DIR" "$f" "$HOME/.omp/agent/${f#omp/}"
   done < <(list_repo_files "$PRIVATE_DIR" omp)
 fi

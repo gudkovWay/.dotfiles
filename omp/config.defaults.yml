@@ -1,0 +1,6 @@
+# Seed for a new profile only. OMP owns its mutable config.yml afterwards.
+modelRoles:
+  default: openai-codex/gpt-6.3-astra:medium
+tier:
+  openai: default
+  subagent: inherit
