@@ -1,4 +1,10 @@
-/* Telegram Rich Message (RPC) Preview theme for Tern `tg-post.preview`. */
+/* Telegram Rich Message (RPC) Preview theme for Tern `tg-post.preview` (v0.2).
+ * Implements:
+ *   - InlineFoldDock floating glass capsule toolbar (zero right-edge clipping)
+ *   - Non-overlapping 1st-screen fold crop marker via container queries
+ *   - KineticSwipeConfirm-inspired 2-step ConfirmGate with native perimeter-gradient & flux
+ *   - Live diff highlight with TextDecodeWave (-stencil-text-effect) & RadialOriginWipe theme polish
+ */
 
 .sf-region[data-surface='plugin.tg-post.preview'] {
 	--tg-stage-bg: #0e1621;
@@ -13,11 +19,12 @@
 	--tg-details-bg: rgba(255, 255, 255, 0.03);
 	--tg-details-border: #2a3b4e;
 	--tg-fold: #f59e0b;
+	--tg-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] {
 	padding: 0;
-	background-color: var(--tv-bg);
+	background-color: var(--bg-3, var(--tv-bg, #282c34));
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-root {
@@ -27,23 +34,143 @@
 	gap: 0;
 }
 
+/* ============================================================================
+ * 1. InlineFoldDock Floating Capsule Toolbar
+ * ============================================================================ */
+
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-toolbar {
 	position: sticky;
 	top: 0;
-	z-index: 20;
-	padding: 8px 12px;
-	background-color: var(--tv-bg);
-	border-bottom: 1px solid var(--l2);
+	z-index: 24;
+	padding: 8px 10px 6px;
+	display: flex;
+	justify-content: center;
+	background: linear-gradient(
+		180deg,
+		rgb(from var(--bg-2) r g b / 92%) 0%,
+		rgb(from var(--bg-2) r g b / 62%) 72%,
+		transparent 100%
+	);
+	pointer-events: none;
 }
 
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-capsule {
+	pointer-events: auto;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 4px;
+	max-width: 100%;
+	padding: 4px 6px;
+	border-radius: 14px;
+	background-color: var(--pop-fill, rgb(24 26 32 / 90%));
+	backdrop-filter: var(--pop-filter, blur(14px));
+	border: 1px solid var(--l2, rgba(255, 255, 255, 0.10));
+	-stencil-rim: var(--rim);
+	box-shadow: var(--pop-shadow, 0 6px 20px rgba(0, 0, 0, 0.42));
+	transition:
+		border-color 220ms var(--tg-ease-spring),
+		box-shadow 220ms var(--tg-ease-spring);
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-capsule.expanded {
+	border-color: var(--l3, rgba(255, 255, 255, 0.16));
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-cap-group {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 3px;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-cap-sep {
+	width: 1px;
+	height: 16px;
+	margin: 0 2px;
+	background-color: var(--l2, rgba(255, 255, 255, 0.10));
+	flex-shrink: 0;
+}
+
+/* Whisper-quiet 4px diagonal bottom-right corner caret on grouped View trigger */
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-has-sub::after {
+	content: '';
+	position: absolute;
+	right: 3px;
+	bottom: 3px;
+	width: 4px;
+	height: 4px;
+	pointer-events: none;
+	background: linear-gradient(135deg, transparent 50%, var(--t3, #8a92a0) 50%);
+	border-radius: 0 0 1px 0;
+	opacity: 0.78;
+}
+
+/* Concentric inline recessed sub-capsule (outer 14px - 4px = 10px) */
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-tray {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 2px;
+	padding: 2px 4px;
+	border-radius: 10px;
+	background-color: var(--fill-2, rgba(255, 255, 255, 0.06));
+	border: 1px solid var(--l1, rgba(255, 255, 255, 0.07));
+	opacity: 1;
+	transform: translateX(0) scale(1);
+	transition:
+		opacity 210ms var(--tg-ease-spring),
+		transform 250ms var(--tg-ease-spring);
+	@starting-style {
+		opacity: 0;
+		transform: translateX(-6px) scale(0.96);
+	}
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-tray-sep {
+	width: 1px;
+	height: 12px;
+	margin: 0 2px;
+	background-color: var(--l2, rgba(255, 255, 255, 0.10));
+	flex-shrink: 0;
+}
+
+/* Concentric active pill chip inside inline sub-tray (10px - 3px = 7px) */
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-tray .sf-button {
+	border-radius: 7px;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-tray .sf-button.on {
+	background-color: var(--accent-tint-strong, rgba(255, 143, 113, 0.22));
+	color: var(--accent-ink, #ff8f71);
+	box-shadow: inset 0 0 0 1px var(--accent-border, rgba(255, 143, 113, 0.35));
+}
+
+/* ============================================================================
+ * 2. Lint Panel (fixed dead --code-bg -> Tern native --bg-4 / --bg-3)
+ * ============================================================================ */
+
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-lint-panel {
-	padding: 8px 14px;
-	background-color: var(--code-bg);
-	border-bottom: 1px solid var(--l2);
+	margin: 4px 12px 8px;
+	padding: 8px 12px;
+	border-radius: 10px;
+	background-color: var(--bg-4, var(--bg-3, #21252b));
+	border: 1px solid var(--l2, rgba(255, 255, 255, 0.09));
+	box-shadow: var(--card-shadow, 0 1px 2px rgba(0, 0, 0, 0.12));
 	display: flex;
 	flex-direction: column;
 	gap: 4px;
 	font-size: 12px;
+	opacity: 1;
+	transform: translateY(0);
+	transition:
+		opacity 180ms var(--tg-ease-spring),
+		transform 200ms var(--tg-ease-spring);
+	@starting-style {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-lint-panel.ok {
@@ -65,16 +192,31 @@
 	padding-left: 8px;
 }
 
-/* Telegram Chat Stage */
+/* ============================================================================
+ * 3. Telegram Chat Stage & RadialOriginWipe Theme Transition
+ * ============================================================================ */
+
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-stage {
+	position: relative;
+	container-name: tg-stage;
+	container-type: inline-size;
+	overflow-x: hidden;
 	flex: 1 1 auto;
-	padding: 18px 16px 32px;
+	padding: 16px 16px 36px;
 	display: flex;
 	justify-content: center;
 	align-items: flex-start;
 	background-color: var(--tg-stage-bg);
 	background-image: radial-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px);
 	background-size: 18px 18px;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-theme-transition {
+	transition:
+		background-color 420ms var(--tg-ease-spring),
+		color 320ms var(--tg-ease-spring),
+		border-color 360ms var(--tg-ease-spring),
+		box-shadow 420ms var(--tg-ease-spring);
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-stage.light {
@@ -92,7 +234,80 @@
 	background-image: radial-gradient(rgba(0, 40, 80, 0.05) 1px, transparent 1px);
 }
 
-/* Telegram Message Bubble */
+/* Feathered radial wavefront expanding from top-center toolbar origin on theme toggle */
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring {
+	position: absolute;
+	top: -120px;
+	left: 50%;
+	width: 280px;
+	height: 280px;
+	margin-left: -140px;
+	border-radius: 999px;
+	pointer-events: none;
+	z-index: 18;
+	transform-origin: center center;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring.light {
+	background: radial-gradient(
+		circle,
+		rgba(255, 255, 255, 0.42) 0%,
+		rgba(217, 230, 240, 0.24) 52%,
+		rgba(106, 178, 242, 0.28) 72%,
+		transparent 86%
+	);
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring.dark {
+	background: radial-gradient(
+		circle,
+		rgba(14, 22, 33, 0.45) 0%,
+		rgba(24, 37, 51, 0.28) 52%,
+		rgba(255, 143, 113, 0.26) 72%,
+		transparent 86%
+	);
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring.tg-wipe-a {
+	animation: tgRadialWipeA 520ms var(--tg-ease-spring) both;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring.tg-wipe-b {
+	animation: tgRadialWipeB 520ms var(--tg-ease-spring) both;
+}
+
+@keyframes tgRadialWipeA {
+	0% {
+		opacity: 0.92;
+		transform: scale(0.15);
+	}
+	65% {
+		opacity: 0.48;
+	}
+	100% {
+		opacity: 0;
+		transform: scale(5.2);
+	}
+}
+
+@keyframes tgRadialWipeB {
+	0% {
+		opacity: 0.92;
+		transform: scale(0.15);
+	}
+	65% {
+		opacity: 0.48;
+	}
+	100% {
+		opacity: 0;
+		transform: scale(5.2);
+	}
+}
+
+/* ============================================================================
+ * 4. Telegram Message Bubble & Non-Overlapping 1st-Screen Fold Crop Mark
+ * ============================================================================ */
+
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-bubble {
 	position: relative;
 	width: 100%;
@@ -125,29 +340,66 @@
 	border-bottom: 1px solid var(--tg-bubble-border);
 }
 
-/* Approximate 1st Mobile Screen Fold Marker (~540px of visible bubble height below Telegram app bar) */
+/* Translucent hairline across bubble; compact tag anchored cleanly OUTSIDE the right edge */
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-marker {
 	position: absolute;
 	top: 540px;
-	left: -10px;
-	right: -10px;
-	border-top: 2px dashed var(--tg-fold);
+	left: -6px;
+	right: -6px;
+	height: 0;
+	border-top: 1px dashed rgba(245, 158, 11, 0.48);
 	pointer-events: none;
-	z-index: 15;
-	display: flex;
-	justify-content: flex-end;
+	z-index: 12;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-marker::before {
+	content: '';
+	position: absolute;
+	left: -2px;
+	top: -3px;
+	width: 5px;
+	height: 5px;
+	border-radius: 999px;
+	background-color: rgba(245, 158, 11, 0.65);
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-pill {
-	margin-top: -11px;
-	margin-right: 6px;
-	padding: 1px 8px;
+	position: absolute;
+	left: calc(100% + 8px);
+	top: -9px;
+	white-space: nowrap;
+	padding: 1px 7px;
 	border-radius: 999px;
-	background-color: var(--tg-fold);
-	color: #111827;
-	font-size: 10.5px;
-	font-weight: 700;
-	letter-spacing: 0.01em;
+	background-color: rgba(245, 158, 11, 0.14);
+	border: 1px solid rgba(245, 158, 11, 0.42);
+	color: var(--tg-fold);
+	font-size: 10px;
+	font-weight: 600;
+	line-height: 14px;
+	letter-spacing: 0.02em;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-stage.light .tg-fold-pill {
+	background-color: rgba(245, 158, 11, 0.16);
+	color: #92400e;
+	border-color: rgba(217, 119, 6, 0.45);
+}
+
+/* When narrow split leaves no right gutter outside the 390px bubble, tuck tiny translucent tab on outer rim */
+@container tg-stage (width < 530px) {
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-fold-pill {
+		left: auto;
+		right: -2px;
+		top: -17px;
+		padding: 0 5px;
+		font-size: 9.5px;
+		line-height: 13px;
+		background-color: rgba(14, 22, 33, 0.72);
+		opacity: 0.82;
+	}
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-stage.light .tg-fold-pill {
+		background-color: rgba(255, 255, 255, 0.80);
+	}
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-body {
@@ -156,10 +408,96 @@
 	gap: 8px;
 }
 
+/* ============================================================================
+ * 5. Live Edit Diff Highlight + TextDecodeWave (-stencil-text-effect)
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated {
+	border-radius: 8px;
+	padding-left: 6px;
+	margin-left: -6px;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a {
+	animation: tgDiffPulseA 1450ms var(--tg-ease-spring) both;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b {
+	animation: tgDiffPulseB 1450ms var(--tg-ease-spring) both;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a .md,
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a .tg-caption {
+	-stencil-text-effect: reveal;
+	-stencil-text-offset: 0 3px;
+	-stencil-text-blur: 2.5px;
+	-stencil-text-stagger: 0.015;
+	-stencil-text-duration: 260ms;
+	animation: tgDecodeA 340ms var(--tg-ease-spring) both;
+}
+
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b .md,
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b .tg-caption {
+	-stencil-text-effect: reveal;
+	-stencil-text-offset: 0 3px;
+	-stencil-text-blur: 2.5px;
+	-stencil-text-stagger: 0.015;
+	-stencil-text-duration: 260ms;
+	animation: tgDecodeB 340ms var(--tg-ease-spring) both;
+}
+
+@keyframes tgDiffPulseA {
+	0% {
+		background-color: rgba(255, 143, 113, 0.22);
+		box-shadow: inset 2px 0 0 var(--accent, #ff8f71);
+	}
+	45% {
+		background-color: rgba(255, 143, 113, 0.11);
+		box-shadow: inset 2px 0 0 rgba(255, 143, 113, 0.65);
+	}
+	100% {
+		background-color: transparent;
+		box-shadow: inset 2px 0 0 transparent;
+	}
+}
+
+@keyframes tgDiffPulseB {
+	0% {
+		background-color: rgba(255, 143, 113, 0.22);
+		box-shadow: inset 2px 0 0 var(--accent, #ff8f71);
+	}
+	45% {
+		background-color: rgba(255, 143, 113, 0.11);
+		box-shadow: inset 2px 0 0 rgba(255, 143, 113, 0.65);
+	}
+	100% {
+		background-color: transparent;
+		box-shadow: inset 2px 0 0 transparent;
+	}
+}
+
+@keyframes tgDecodeA {
+	from {
+		-stencil-progress: 0;
+	}
+	to {
+		-stencil-progress: 1;
+	}
+}
+
+@keyframes tgDecodeB {
+	from {
+		-stencil-progress: 0;
+	}
+	to {
+		-stencil-progress: 1;
+	}
+}
+
 /* Override Tern Markdown inside Telegram Bubble for authentic Telegram typography */
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-md-chunk .md {
 	color: var(--tg-fg);
-	font-family: var(--ui-font, system-ui, -apple-system, sans-serif);
+	font-family: var(--sans, system-ui, -apple-system, sans-serif);
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-md-chunk .md h1,
@@ -270,6 +608,7 @@
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-msg-time {
 	font-size: 11px;
 	color: var(--tg-muted);
+	font-variant-numeric: tabular-nums;
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-editor-wrap {
@@ -283,9 +622,295 @@
 	margin: 16px;
 	padding: 12px 14px;
 	border: 1px solid var(--bad);
-	border-radius: 8px;
-	background-color: rgba(239, 68, 68, 0.08);
+	border-radius: 10px;
+	background-color: var(--bad-tint, rgba(239, 68, 68, 0.08));
 }
+
+/* ============================================================================
+ * 6. KineticSwipeConfirm-inspired ConfirmGate Modal (.sf-layer)
+ * ============================================================================ */
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card {
+	border-radius: 14px;
+	transition:
+		box-shadow 320ms var(--tg-ease-spring),
+		transform 240ms var(--tg-ease-spring);
+}
+
+/* Armed perimeter glow (Ember -> Violet -> Ember) */
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card:has(.tg-gate.armed)::after {
+	padding: 1.5px;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--accent, #ff8f71) 0%,
+		var(--live, #a86af4) 50%,
+		var(--accent, #ff8f71) 100%
+	);
+	animation: tgGateOrbitArmed 4.2s linear infinite;
+}
+
+/* In-flight sending warp halo */
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card:has(.tg-gate.sending)::after {
+	padding: 2px;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--accent, #ff8f71) 0%,
+		var(--live, #a86af4) 40%,
+		var(--data-4, #4bc8d7) 75%,
+		var(--accent, #ff8f71) 100%
+	);
+	animation: tgGateOrbitSend 1.8s linear infinite;
+}
+
+/* Settled success full-perimeter emerald/cyan glow */
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card:has(.tg-gate.settled-ok)::after {
+	padding: 2px;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--ok, #3ecf8e) 0%,
+		var(--data-4, #4bc8d7) 50%,
+		var(--ok, #3ecf8e) 100%
+	);
+	animation: tgGateOrbitOk 6s linear infinite;
+}
+
+/* Honest error flash + micro-shake */
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card:has(.tg-gate.settled-err) {
+	animation: tgGateShake 260ms ease-out;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .sf-overlay[data-role='tg-confirm-gate'] .sf-ov-card:has(.tg-gate.settled-err)::after {
+	padding: 1.5px;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--bad, #ff6166) 0%,
+		var(--warn, #f5a524) 50%,
+		var(--bad, #ff6166) 100%
+	);
+}
+
+@keyframes tgGateOrbitArmed {
+	to {
+		background-image: perimeter-gradient(
+			14px,
+			1,
+			var(--accent, #ff8f71) 0%,
+			var(--live, #a86af4) 50%,
+			var(--accent, #ff8f71) 100%
+		);
+	}
+}
+
+@keyframes tgGateOrbitSend {
+	to {
+		background-image: perimeter-gradient(
+			14px,
+			1,
+			var(--accent, #ff8f71) 0%,
+			var(--live, #a86af4) 40%,
+			var(--data-4, #4bc8d7) 75%,
+			var(--accent, #ff8f71) 100%
+		);
+	}
+}
+
+@keyframes tgGateOrbitOk {
+	to {
+		background-image: perimeter-gradient(
+			14px,
+			1,
+			var(--ok, #3ecf8e) 0%,
+			var(--data-4, #4bc8d7) 50%,
+			var(--ok, #3ecf8e) 100%
+		);
+	}
+}
+
+@keyframes tgGateShake {
+	0%, 100% {
+		transform: translateX(0);
+	}
+	20% {
+		transform: translateX(-6px);
+	}
+	45% {
+		transform: translateX(6px);
+	}
+	70% {
+		transform: translateX(-3px);
+	}
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 8px 10px 6px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-hero {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-target {
+	font-size: 13.5px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-badges {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-summary {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background-color: var(--bg-4, var(--fill-2, rgba(255, 255, 255, 0.05)));
+	border: 1px solid var(--l2, rgba(255, 255, 255, 0.08));
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-budget {
+	padding-top: 6px;
+	border-top: 1px solid var(--l1, rgba(255, 255, 255, 0.06));
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-rail {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 9px 12px;
+	border-radius: 10px;
+	background-color: var(--fill-2, rgba(255, 255, 255, 0.05));
+	border: 1px solid var(--l2, rgba(255, 255, 255, 0.09));
+	transition:
+		background-color 240ms var(--tg-ease-spring),
+		border-color 240ms var(--tg-ease-spring);
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-rail.armed {
+	background-color: var(--accent-tint, rgba(255, 143, 113, 0.12));
+	border-color: var(--accent-border, rgba(255, 143, 113, 0.35));
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-step-info {
+	font-size: 12px;
+	flex: 1 1 180px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-rail-actions {
+	flex-shrink: 0;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-flight {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px;
+	border-radius: 10px;
+	background-color: var(--fill-2, rgba(255, 255, 255, 0.05));
+	border: 1px solid var(--accent-border, rgba(255, 143, 113, 0.30));
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-flux-bar {
+	height: 6px;
+	border-radius: 999px;
+	background-image: flux(0.82, var(--accent, #ff8f71), var(--live, #a86af4));
+	-stencil-time: 0s;
+	animation: tgGateFlux 12s linear infinite;
+}
+
+@keyframes tgGateFlux {
+	from {
+		-stencil-time: 0s;
+	}
+	to {
+		-stencil-time: 60s;
+	}
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-error-banner {
+	padding: 8px 10px;
+	border-radius: 8px;
+	background-color: var(--bad-tint, rgba(239, 68, 68, 0.12));
+	border: 1px solid var(--bad-border, rgba(239, 68, 68, 0.35));
+	font-size: 12px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-success-hero {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	text-align: center;
+	gap: 4px;
+	padding: 12px 8px 6px;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-check {
+	width: 38px;
+	height: 38px;
+	border-radius: 999px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 20px;
+	font-weight: 700;
+	color: var(--ok-ink, #3ecf8e);
+	background-color: var(--ok-tint-strong, rgba(62, 207, 142, 0.18));
+	border: 1px solid var(--ok-border, rgba(62, 207, 142, 0.45));
+	animation: tgGatePop 320ms var(--tg-ease-spring) both;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-ok-title {
+	font-size: 15px;
+	font-weight: 600;
+	color: var(--t1);
+	-stencil-text-effect: reveal;
+	-stencil-text-offset: 0 4px;
+	-stencil-text-blur: 3px;
+	-stencil-text-stagger: 0.02;
+	animation: tgDecodeA 360ms var(--tg-ease-spring) both;
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-ok-sub {
+	font-size: 12px;
+	color: var(--t3);
+	font-variant-numeric: tabular-nums;
+}
+
+@keyframes tgGatePop {
+	0% {
+		opacity: 0;
+		transform: scale(0.72);
+	}
+	100% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-footer {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 8px;
+	padding-top: 4px;
+}
+
+/* ============================================================================
+ * 7. Dock
+ * ============================================================================ */
 
 .sf-dock[data-surface='plugin.tg-post.preview'] .tg-dock {
 	display: flex;
@@ -295,4 +920,18 @@
 	gap: 10px;
 	padding: 4px 10px;
 	font-size: 11.5px;
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-dock[data-surface='plugin.tg-post.preview'] .tg-dock-stats {
+	cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-wipe-ring {
+		display: none;
+	}
+	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-flux-bar {
+		animation: none;
+	}
 }
