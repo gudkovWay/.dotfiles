@@ -4,7 +4,7 @@ local aug = vim.api.nvim_create_augroup("user", { clear = true })
 -- подсветка при yank
 vim.api.nvim_create_autocmd("TextYankPost", {
   group = aug,
-  callback = function() vim.hl.on_yank() end,
+  callback = function() (vim.hl.hl_op or vim.hl.on_yank)() end,
 })
 
 -- treesitter-подсветка нативно: main-ветка nvim-treesitter переписала
