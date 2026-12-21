@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
+import select
 import signal
 import stat
 import subprocess
@@ -167,6 +169,28 @@ def cleanup_launcher(backend, base, unit, launcher, launcher_start):
         time.sleep(.05)
 
 
+def _open_pidfd(pid):
+    if hasattr(os, 'pidfd_open') and isinstance(pid, int) and pid > 0:
+        try:
+            return os.pidfd_open(pid, 0)
+        except OSError:
+            return None
+    return None
+
+
+def _wait_launcher_step(pfd, timeout_s):
+    """Wait up to timeout_s for launcher exit via pidfd (instant wake-up on Linux)."""
+    if pfd is not None:
+        try:
+            poller = select.poll()
+            poller.register(pfd, select.POLLIN)
+            poller.poll(max(1, int(timeout_s * 1000)))
+            return
+        except OSError:
+            pass
+    time.sleep(timeout_s)
+
+
 def execute(args, command, options, base):
     registry, backend = base.Registry(), base.Systemd()
     cwd = str(Path.cwd().resolve())
@@ -188,13 +212,16 @@ def execute(args, command, options, base):
     launcher, launcher_start, reserved, exit_status = None, 0, False, None
     samples, last_print = [], None
     tasks = args.tasks or DEFAULT_TASKS
+    # Verify static systemd/cgroup prerequisites once outside the admission flock.
+    backend.infrastructure()
+    admitted_at = None
     try:
         while True:
             now = time.monotonic()
             accounting = {}
             try:
                 with registry.lock() as lock_fd:
-                    backend.infrastructure()
+                    launch_t0 = time.monotonic()
                     state = registry.load()
                     base.reconcile(state, backend)
                     reconcile_queue(state, backend, now)
@@ -280,7 +307,11 @@ def execute(args, command, options, base):
                         base.scope_command(unit, limit, command, admitted_options, args.runtime,
                                            memory_high=high, tasks=tasks))
                     launcher_start = state['jobs'][unit]['launcher_start']
-                print(json.dumps(dict(event='admitted', job_id=unit, memory=limit, ceiling=ceiling, tasks=tasks)), flush=True)
+                    admitted_at = time.monotonic()
+                queue_ms = max(0, int((launch_t0 - start) * 1000))
+                launch_ms = max(0, int((admitted_at - launch_t0) * 1000))
+                print(json.dumps(dict(event='admitted', job_id=unit, memory=limit, ceiling=ceiling,
+                                      tasks=tasks, queue_ms=queue_ms, launch_ms=launch_ms)), flush=True)
                 break
             except Busy as exc:
                 exc.details = {**accounting, **exc.details}
@@ -294,27 +325,43 @@ def execute(args, command, options, base):
                     admission_receipt('queued', unit, reason, exc.details)
                     last_print = signature
                 eta = exc.details.get('eta_seconds')
-                delay = .5 if eta is None else max(.5, min(5, eta / 8))
+                if exc.details.get('reason_code') == 'admission_lock':
+                    delay = random.uniform(0.03, 0.08)
+                else:
+                    delay = .5 if eta is None else max(.5, min(5, eta / 8))
                 time.sleep(min(delay, max(0, deadline-time.monotonic())))
         finish = time.monotonic()+args.runtime+10 if isinstance(args.runtime, int) else float('inf')
-        while True:
-            finished, status = os.waitpid(launcher, os.WNOHANG)
-            if finished:
-                exit_status = os.waitstatus_to_exitcode(status)
-                break
-            now = time.monotonic()
-            if now >= finish:
-                raise GuardError('owned runtime deadline expired')
-            try:
-                if backend.populated(unit):
-                    monitor(registry, backend, base, unit, samples)
-            except Busy:
-                pass  # Short admission-lock contention, not a workload retry.
-            time.sleep(.5)
+        next_monitor = time.monotonic() + 0.25
+        launcher_pfd = _open_pidfd(launcher)
+        try:
+            while True:
+                finished, status = os.waitpid(launcher, os.WNOHANG)
+                if finished:
+                    exit_status = os.waitstatus_to_exitcode(status)
+                    break
+                now = time.monotonic()
+                if now >= finish:
+                    raise GuardError('owned runtime deadline expired')
+                if now >= next_monitor:
+                    try:
+                        if backend.populated(unit):
+                            monitor(registry, backend, base, unit, samples)
+                    except Busy:
+                        pass  # Short admission-lock contention, not a workload retry.
+                    next_monitor = time.monotonic() + 0.5
+                wait_step = min(0.5, max(0.05, next_monitor - time.monotonic()))
+                _wait_launcher_step(launcher_pfd, wait_step)
+        finally:
+            if launcher_pfd is not None:
+                try:
+                    os.close(launcher_pfd)
+                except OSError:
+                    pass
         launcher = None
         code = exit_status if exit_status >= 0 else 128-exit_status
+        run_ms = max(0, int((time.monotonic() - (admitted_at or start)) * 1000))
         print(json.dumps(dict(event='completed', job_id=unit, exit=code,
-                              admitted=True, workload_started=None)), flush=True)
+                              admitted=True, workload_started=None, run_ms=run_ms)), flush=True)
         return code
     except Busy as exc:
         if not reserved and launcher is None:
