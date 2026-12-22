@@ -1,0 +1,49 @@
+#!/bin/sh
+# Tern/OMP AGY: open Tern's ACP chat for a Tern agent block (`fish -l -c agy`),
+# and run the pinned patched TeoGravity CLI (1.6.2) everywhere else.
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+REAL="$HOME/.local/state/teogravity/cli/agy"
+TERN_ACP_VALUE=${TERN_ACP:-}
+tern_bin=$TERN_ACP_VALUE
+repaired_deleted=0
+if [ -n "$tern_bin" ] && [ ! -x "$tern_bin" ]; then
+    case "$tern_bin" in
+        *" (deleted)")
+            fixed=${tern_bin%" (deleted)"}
+            if [ -x "$fixed" ]; then
+                tern_bin=$fixed
+                repaired_deleted=1
+            fi
+            ;;
+    esac
+fi
+if [ "$repaired_deleted" -eq 0 ] && [ ! -x "$tern_bin" ] && [ -n "${TERN_EXE:-}" ]; then
+    case "$TERN_EXE" in
+        *" (deleted)")
+            fixed=${TERN_EXE%" (deleted)"}
+            if [ -x "$fixed" ]; then
+                tern_bin=$fixed
+                repaired_deleted=1
+            fi
+            ;;
+        *)
+            if [ -x "$TERN_EXE" ]; then
+                tern_bin=$TERN_EXE
+            fi
+            ;;
+    esac
+fi
+if [ "$#" -eq 0 ] && [ -z "${TERN_AGY_ACP_GUARD:-}" ] && [ -n "${TERN_PANE:-}" ] && [ -n "$TERN_ACP_VALUE" ] && [ -x "$tern_bin" ]; then
+    parent=$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null || true)
+    case "$parent" in
+        *fish" -l -c agy "*)
+            TERN_AGY_ACP_GUARD=1 exec "$tern_bin" acp agy
+            ;;
+        *)
+            if [ "$repaired_deleted" -eq 1 ]; then
+                TERN_AGY_ACP_GUARD=1 exec "$tern_bin" acp --typed=agy
+            fi
+            ;;
+    esac
+fi
+exec "$REAL" "$@"
