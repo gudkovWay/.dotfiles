@@ -195,6 +195,23 @@ def is_session_manager(process: Path) -> bool:
     return False
 
 
+def is_uninspectable_helper(process: Path) -> bool:
+    """Allow known setgid/nondumpable desktop helpers whose /proc/<pid>/cwd is
+    unreadable by design and that never inhabit a git worktree."""
+    try:
+        args = process.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        status = process.joinpath("status").read_text()
+    except OSError:
+        return False
+    if not args or args[0] != b"/opt/1Password/1Password-BrowserSupport":
+        return False
+    for line in status.splitlines():
+        if line.startswith("Gid:"):
+            gids = line.split()[1:]
+            return len(gids) >= 2 and gids[0] != gids[1]
+    return False
+
+
 def ensure_idle(tree: Path) -> None:
     """Block if any non-ancestor user process has cwd inside the target worktree."""
     anc = own_ancestors()
@@ -219,6 +236,8 @@ def ensure_idle(tree: Path) -> None:
         except FileNotFoundError:
             continue
         except PermissionError as exc:
+            if is_uninspectable_helper(process):
+                continue
             raise Deferred(f"cannot establish process ownership for PID {pid}") from exc
 
 
