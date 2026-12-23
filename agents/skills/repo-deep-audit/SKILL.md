@@ -53,7 +53,7 @@ argument-hint: "[scope|path|branch|diff|cleanliness] [--mode workflow|swarm|suba
 - **`untangler`:** Фазы 2–3 `caldoai/untangle-codebase` строго read-only (Hidden Links, Needless Links, Surplus, Special Cases, граф импортов, объединяющий Decision Log `D1..Dn`, гигиена комментариев и тестов).
 
 ### Фаза 4 — Единый синтез и дорожная карта волн
-Сведи всё в один документ в `/home/q/storage/projects/<repo>/audit-YYYY-MM-DD.md` (или `.org` по запросу; **не авто-открывай через `tern open`**, дай кликабельную `file://`-ссылку):
+Сведи всё в один документ в `~/storage/projects/<repo>/audit-YYYY-MM-DD.md` (или `.org` по запросу; **не авто-открывай через `tern open`**, дай кликабельную `file://`-ссылку):
 1. Таблица `Confirmed P0 / P1 / P2 / Downgraded / False Positive`
 2. Day-One Breaker (сквозной тест + 2–3 runner-up сценария)
 3. Decision Log (`D1..Dn`): каждое структурное упрощение **над** списком проблем, которые оно закрывает

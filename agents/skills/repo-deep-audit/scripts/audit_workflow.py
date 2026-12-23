@@ -1,12 +1,12 @@
 """AGY run_workflow script for /repo-deep-audit (Phases 0-4, strictly read-only).
 
 Invoke via run_workflow(
-    ScriptPath="/home/q/.agents/skills/repo-deep-audit/scripts/audit_workflow.py",
+    ScriptPath="$HOME/.agents/skills/repo-deep-audit/scripts/audit_workflow.py",
     Description="Repo deep audit (4+1 lenses + untangle-codebase)",
     Args={
         "repo_path": "/abs/path/to/repo",
         "scope": "entire active repo (or narrow subdir/branch/diff)",
-        "output_path": "/home/q/storage/projects/<name>/audit-YYYY-MM-DD.md",
+        "output_path": "~/storage/projects/<name>/audit-YYYY-MM-DD.md",
         "model": "inherit",  # optional: inherit | pro | flash
     },
 )
