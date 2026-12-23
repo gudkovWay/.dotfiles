@@ -168,6 +168,7 @@ while IFS= read -r -d '' f; do
   [[ $f == agents/skills/tern-peer/* ]] && continue
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
+link "$REPO" agents/skills/tern-android-deploy "$HOME/.gemini/config/skills/tern-android-deploy"
 
 # ── Optional private overlay ───────────────────────────────────────────────
 WT_LOCAL=""
