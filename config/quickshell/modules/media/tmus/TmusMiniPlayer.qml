@@ -31,6 +31,10 @@ Item {
         void Tmus.ratingsVersion;
         return Tmus.trackId.length > 0 && Tmus.ratingOf(Tmus.trackId) === "liked";
     }
+    readonly property string loopMode: typeof Tmus.normalizeLoopMode === "function"
+        ? Tmus.normalizeLoopMode(Tmus.loopMode)
+        : (Tmus.loopMode || "none")
+    readonly property bool loopActive: loopMode !== "none"
 
     function fmtTime(s) {
         const total = Math.max(0, Math.floor(s || 0));
@@ -325,6 +329,98 @@ Item {
                     root.interacted();
                 }
             }
+
+            // Repeat mode pill: compact 26px icon when off; expands to [repeat Playlist] / [repeat_one Track] when active
+            Rectangle {
+                id: miniLoopBtn
+
+                anchors.verticalCenter: parent.verticalCenter
+                height: 26
+                width: root.loopActive ? (miniLoopRow.implicitWidth + 12) : 26
+                radius: 6
+                clip: true
+                color: root.loopActive
+                    ? Qt.alpha(Theme.accent, miniLoopMouse.pressed ? 0.28 : (miniLoopMouse.containsMouse ? 0.24 : 0.16))
+                    : Qt.alpha(Theme.text, miniLoopMouse.pressed ? 0.18 : (miniLoopMouse.containsMouse ? 0.12 : 0))
+                border.width: root.loopActive ? 1 : 0
+                border.color: root.loopMode === "track"
+                    ? Qt.alpha(Theme.accent, 0.52)
+                    : Qt.alpha(Theme.accent, 0.40)
+                scale: miniLoopMouse.pressed && !root.reducedMotion ? 0.94 : 1
+
+                Behavior on width {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                }
+                Behavior on color {
+                    enabled: !root.reducedMotion
+                    ColorAnimation { duration: 140 }
+                }
+                Behavior on scale {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 90 }
+                }
+
+                Row {
+                    id: miniLoopRow
+                    anchors.centerIn: parent
+                    spacing: 4
+
+                    Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.loopMode === "track" ? "repeat_one" : "repeat"
+                        font.pixelSize: 16
+                        color: root.loopActive
+                            ? Theme.accent
+                            : (miniLoopMouse.containsMouse ? Theme.text : Qt.alpha(Theme.subtext, 0.78))
+                    }
+
+                    Label {
+                        visible: root.loopActive
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.loopMode === "track" ? "Track" : "Playlist"
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        color: Theme.accent
+                    }
+                }
+
+                MouseArea {
+                    id: miniLoopMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: mouse => {
+                        Sfx.tap("click");
+                        if (mouse.button === Qt.RightButton) {
+                            if (typeof Tmus.setLoopMode === "function")
+                                Tmus.setLoopMode(root.loopActive ? "none" : "track");
+                            else if (typeof Tmus.cycleLoop === "function")
+                                Tmus.cycleLoop();
+                        } else if (typeof Tmus.cycleLoop === "function") {
+                            Tmus.cycleLoop();
+                        }
+                        root.interacted();
+                    }
+                }
+
+                QQC.ToolTip {
+                    id: miniLoopTip
+                    visible: miniLoopMouse.containsMouse && !miniLoopMouse.pressed
+                    delay: 450
+                    timeout: 3500
+                    text: root.loopMode === "track"
+                        ? "Repeat: Track (M) · click for off"
+                        : (root.loopMode === "queue"
+                            ? "Repeat: Playlist (M) · click for track, right-click for off"
+                            : "Repeat: Off (M) · click for playlist, right-click for track")
+                    leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                    contentItem: Label { text: miniLoopTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                    background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                }
+            }
+
             TmusIconButton {
                 anchors.verticalCenter: parent.verticalCenter
                 size: 26

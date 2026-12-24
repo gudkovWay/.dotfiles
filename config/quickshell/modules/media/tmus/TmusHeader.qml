@@ -440,8 +440,8 @@ Item {
                         active: root.loopMode !== "none" && root.loopMode !== ""
                         reducedMotion: root.reducedMotion
                         tooltip: (root.loopMode === "track" || root.loopMode === "one")
-                            ? "Loop track (M)"
-                            : (root.loopMode !== "none" && root.loopMode !== "" ? "Loop queue (M)" : "Loop off (M)")
+                            ? "Repeat: Track (M)"
+                            : (root.loopMode !== "none" && root.loopMode !== "" ? "Repeat: Playlist (M)" : "Repeat: Off (M)")
                         onClicked: root.loopClicked()
                     }
 

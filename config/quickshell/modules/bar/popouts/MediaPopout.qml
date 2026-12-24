@@ -29,6 +29,51 @@ Item {
     readonly property bool trackLiked: canLikeTmus
         ? Tmus.ratingOf(Tmus.trackId) === "liked"
         : (canLikeSpotify && SpotifyLike.liked)
+    readonly property string loopMode: {
+        if (isTmus)
+            return typeof Tmus.normalizeLoopMode === "function" ? Tmus.normalizeLoopMode(Tmus.loopMode) : (Tmus.loopMode || "none");
+        const ls = player?.loopState ?? MprisLoopState.None;
+        return ls === MprisLoopState.Track ? "track" : (ls === MprisLoopState.Playlist ? "queue" : "none");
+    }
+    readonly property bool canLoop: isTmus || (player?.loopSupported ?? false)
+    readonly property bool shuffleOn: isTmus ? !!Tmus.shuffle : !!(player?.shuffle ?? false)
+    readonly property bool canShuffle: isTmus || (player?.shuffleSupported ?? false)
+
+    function setLoopMode(mode) {
+        if (!canLoop)
+            return;
+        const norm = typeof Tmus.normalizeLoopMode === "function"
+            ? Tmus.normalizeLoopMode(mode)
+            : String(mode || "none").toLowerCase();
+        if (isTmus) {
+            if (typeof Tmus.setLoopMode === "function")
+                Tmus.setLoopMode(norm);
+            else if (typeof Tmus.cycleLoop === "function")
+                Tmus.cycleLoop();
+        } else if (player && player.loopSupported) {
+            player.loopState = norm === "track" ? MprisLoopState.Track
+                : (norm === "queue" ? MprisLoopState.Playlist : MprisLoopState.None);
+        }
+    }
+
+    function cycleLoop() {
+        if (!canLoop)
+            return;
+        const cur = root.loopMode;
+        const next = cur === "none" ? "queue" : (cur === "queue" ? "track" : "none");
+        root.setLoopMode(next);
+    }
+
+    function toggleShuffle() {
+        if (!canShuffle)
+            return;
+        if (isTmus) {
+            if (typeof Tmus.toggleShuffle === "function")
+                Tmus.toggleShuffle();
+        } else if (player && player.shuffleSupported) {
+            player.shuffle = !player.shuffle;
+        }
+    }
     readonly property bool hasTrack: !!player && !!player.trackTitle
     readonly property real length: player?.length ?? 0
     readonly property bool seekable: (player?.canSeek ?? false) && (player?.positionSupported ?? false) && length > 0
@@ -148,6 +193,8 @@ Item {
         const alt = !!(event.modifiers & Qt.AltModifier);
         const meta = !!(event.modifiers & Qt.MetaModifier);
         const bare = !ctrl && !shift && !alt && !meta;
+        const scan = event.nativeScanCode;
+        const ch = (event.text || "").toLowerCase();
         if (event.key === Qt.Key_Escape) {
             if (!event.isAutoRepeat) {
                 if (root.fx)
@@ -168,7 +215,13 @@ Item {
             player.previous();
         else if (event.key === Qt.Key_Right && ctrl && !shift && !alt && !meta && player?.canGoNext)
             player.next();
-        else
+        else if (bare && (event.key === Qt.Key_M || scan === 58 || ch === "ь") && root.canLoop) {
+            if (!event.isAutoRepeat)
+                root.cycleLoop();
+        } else if (bare && (event.key === Qt.Key_S || scan === 39 || ch === "ы") && root.canShuffle) {
+            if (!event.isAutoRepeat)
+                root.toggleShuffle();
+        } else
             return;
         event.accepted = true;
     }
@@ -496,9 +549,10 @@ Item {
                     CtrlButton {
                         anchors.verticalCenter: parent.verticalCenter
                         icon: "shuffle"
-                        active: root.player?.shuffle ?? false
-                        enabled: root.player?.shuffleSupported ?? false
-                        onClicked: root.player.shuffle = !root.player.shuffle
+                        active: root.shuffleOn
+                        enabled: root.canShuffle
+                        tooltip: root.shuffleOn ? "Shuffle: On (S)" : "Shuffle: Off (S)"
+                        onClicked: root.toggleShuffle()
                     }
 
                     CtrlButton {
@@ -554,15 +608,17 @@ Item {
                     }
 
                     CtrlButton {
-                        readonly property int loop: root.player?.loopState ?? MprisLoopState.None
-
                         anchors.verticalCenter: parent.verticalCenter
-                        icon: loop === MprisLoopState.Track ? "repeat_one" : "repeat"
-                        active: loop !== MprisLoopState.None
-                        enabled: root.player?.loopSupported ?? false
-                        onClicked: root.player.loopState = loop === MprisLoopState.None ? MprisLoopState.Playlist
-                            : loop === MprisLoopState.Playlist ? MprisLoopState.Track
-                            : MprisLoopState.None
+                        icon: root.loopMode === "track" ? "repeat_one" : "repeat"
+                        active: root.loopMode !== "none"
+                        enabled: root.canLoop
+                        tooltip: root.loopMode === "track"
+                            ? "Repeat: Track (M) · click for off"
+                            : (root.loopMode === "queue"
+                                ? "Repeat: Playlist (M) · click for track, right-click for off"
+                                : "Repeat: Off (M) · click for playlist, right-click for track")
+                        onClicked: root.cycleLoop()
+                        onRightClicked: root.setLoopMode(root.loopMode !== "none" ? "none" : "track")
                     }
                 }
 

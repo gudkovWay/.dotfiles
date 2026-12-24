@@ -22,6 +22,8 @@ Singleton {
     property int queueLen: 0
     property real volume: 0
     property string loopMode: "none"
+    property int _loopGen: 0
+    property int _loopSettledGen: 0
     property bool shuffle: false
     property string lastError: ""
     // Абсолютный путь: после перезагрузки оболочку стартует Hyprland, в его PATH
@@ -329,10 +331,10 @@ Singleton {
             args: args,
             opts: opts || ({})
         };
-        // Схлопываем подряд идущие seek в очереди (при быстром скраббинге)
-        if (args[0] === "seek" && root._cmdQueue.length > 0) {
+        // Схлопываем подряд идущие seek / loop в очереди (при быстром скраббинге или кликах)
+        if ((args[0] === "seek" || args[0] === "loop") && root._cmdQueue.length > 0) {
             const last = root._cmdQueue[root._cmdQueue.length - 1];
-            if (last && last.args && last.args[0] === "seek") {
+            if (last && last.args && last.args[0] === args[0]) {
                 root._cmdQueue[root._cmdQueue.length - 1] = entry;
                 return;
             }
@@ -1077,8 +1079,11 @@ Singleton {
             root.queueLen = s.queue_len;
         if (s.volume !== undefined && s.volume !== null)
             root.volume = s.volume;
-        if (s.loop_mode)
-            root.loopMode = s.loop_mode;
+        if (s.loop_mode !== undefined && s.loop_mode !== null) {
+            const normLoop = root.normalizeLoopMode(s.loop_mode);
+            if (root._loopSettledGen >= root._loopGen || normLoop === root.loopMode)
+                root.loopMode = normLoop;
+        }
         if (s.shuffle !== undefined && s.shuffle !== null)
             root.shuffle = !!s.shuffle;
         root.lastError = s.last_error || "";
@@ -1471,23 +1476,59 @@ Singleton {
         });
     }
 
-    function cycleLoop() {
-        const prev = root.loopMode || "none";
-        const cur = prev.toLowerCase();
-        const next = (cur === "none" || cur === "off") ? "queue"
-            : (cur === "queue" || cur === "all") ? "track"
-            : "none";
+    function normalizeLoopMode(mode) {
+        const s = String(mode || "none").trim().toLowerCase();
+        if (s === "track" || s === "one")
+            return "track";
+        if (s === "queue" || s === "playlist" || s === "all")
+            return "queue";
+        return "none";
+    }
+
+    function loopModeLabel(mode) {
+        const m = root.normalizeLoopMode(mode !== undefined ? mode : root.loopMode);
+        return m === "track" ? "Repeat track" : (m === "queue" ? "Repeat playlist" : "Repeat off");
+    }
+
+    function loopModeShort(mode) {
+        const m = root.normalizeLoopMode(mode !== undefined ? mode : root.loopMode);
+        return m === "track" ? "Track" : (m === "queue" ? "Playlist" : "Off");
+    }
+
+    function loopModeIcon(mode) {
+        return root.normalizeLoopMode(mode !== undefined ? mode : root.loopMode) === "track" ? "repeat_one" : "repeat";
+    }
+
+    function setLoopMode(mode) {
+        const prev = root.normalizeLoopMode(root.loopMode);
+        const next = root.normalizeLoopMode(mode);
+        const gen = ++root._loopGen;
         root.loopMode = next;
-        const label = next === "queue" ? "Loop queue" : next === "track" ? "Loop track" : "Loop off";
+        const label = root.loopModeLabel(next);
         root.enqueueCmd(["loop", next], {
             successToast: label,
-            successIcon: next === "track" ? "repeat_one" : "repeat",
-            errFallback: "Failed to change loop mode",
+            successIcon: root.loopModeIcon(next),
+            errFallback: "Failed to change repeat mode",
+            onSuccess: function() {
+                if (gen > root._loopSettledGen)
+                    root._loopSettledGen = gen;
+            },
             onError: function(msg) {
-                root.loopMode = prev;
+                if (gen > root._loopSettledGen)
+                    root._loopSettledGen = gen;
+                if (gen === root._loopGen)
+                    root.loopMode = prev;
                 root.toast(msg, "error_outline");
             }
         });
+    }
+
+    function cycleLoop() {
+        const cur = root.normalizeLoopMode(root.loopMode);
+        const next = cur === "none" ? "queue"
+            : cur === "queue" ? "track"
+            : "none";
+        root.setLoopMode(next);
     }
 
     // --- библиотека ---

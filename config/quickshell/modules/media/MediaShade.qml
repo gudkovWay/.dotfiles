@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
@@ -20,6 +21,51 @@ Scope {
     readonly property bool trackLiked: canLikeTmus
         ? Tmus.ratingOf(Tmus.trackId) === "liked"
         : (canLikeSpotify && SpotifyLike.liked)
+    readonly property string loopMode: {
+        if (isTmus)
+            return typeof Tmus.normalizeLoopMode === "function" ? Tmus.normalizeLoopMode(Tmus.loopMode) : (Tmus.loopMode || "none");
+        const ls = player?.loopState ?? MprisLoopState.None;
+        return ls === MprisLoopState.Track ? "track" : (ls === MprisLoopState.Playlist ? "queue" : "none");
+    }
+    readonly property bool canLoop: isTmus || (player?.loopSupported ?? false)
+    readonly property bool shuffleOn: isTmus ? !!Tmus.shuffle : !!(player?.shuffle ?? false)
+    readonly property bool canShuffle: isTmus || (player?.shuffleSupported ?? false)
+
+    function setLoopMode(mode) {
+        if (!canLoop)
+            return;
+        const norm = typeof Tmus.normalizeLoopMode === "function"
+            ? Tmus.normalizeLoopMode(mode)
+            : (String(mode || "none").toLowerCase());
+        if (isTmus) {
+            if (typeof Tmus.setLoopMode === "function")
+                Tmus.setLoopMode(norm);
+            else if (typeof Tmus.cycleLoop === "function")
+                Tmus.cycleLoop();
+        } else if (player && player.loopSupported) {
+            player.loopState = norm === "track" ? MprisLoopState.Track
+                : (norm === "queue" ? MprisLoopState.Playlist : MprisLoopState.None);
+        }
+    }
+
+    function cycleLoop() {
+        if (!canLoop)
+            return;
+        const cur = root.loopMode;
+        const next = cur === "none" ? "queue" : (cur === "queue" ? "track" : "none");
+        root.setLoopMode(next);
+    }
+
+    function toggleShuffle() {
+        if (!canShuffle)
+            return;
+        if (isTmus) {
+            if (typeof Tmus.toggleShuffle === "function")
+                Tmus.toggleShuffle();
+        } else if (player && player.shuffleSupported) {
+            player.shuffle = !player.shuffle;
+        }
+    }
     readonly property bool hasTrack: !!player && !!player.trackTitle
     readonly property real length: player?.length ?? 0
     readonly property bool seekable: (player?.canSeek ?? false) && (player?.positionSupported ?? false) && length > 0
@@ -253,6 +299,15 @@ Scope {
         }
         function library(): void {
             root.openListTab("library");
+        }
+        // Переключение или прямой выбор режима повтора: cycle | none | off | queue | playlist | track | one
+        function loop(mode: string): string {
+            const m = String(mode || "cycle").trim().toLowerCase();
+            if (!m || m === "cycle")
+                root.cycleLoop();
+            else
+                root.setLoopMode(m);
+            return root.loopMode;
         }
         // Диагностика без визуального осмотра
         function state(): string {
@@ -488,6 +543,12 @@ Scope {
                 } else if (bare && (event.key === Qt.Key_Y || scan === 29 || ch === "н") && root.isTmus && (Tmus.track || Tmus.trackId)) {
                     if (!event.isAutoRepeat)
                         Tmus.copyShareLink(Tmus.track || Tmus.trackId, "track");
+                } else if (bare && (event.key === Qt.Key_M || scan === 58 || ch === "ь") && root.canLoop) {
+                    if (!event.isAutoRepeat)
+                        root.cycleLoop();
+                } else if (bare && (event.key === Qt.Key_S || scan === 39 || ch === "ы") && root.canShuffle) {
+                    if (!event.isAutoRepeat)
+                        root.toggleShuffle();
                 } else {
                     return;
                 }
@@ -760,16 +821,17 @@ Scope {
                 id: transport
 
                 anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 28
+                spacing: 22
 
                 RoundButton {
-                    order: 3
+                    order: 2
                     anchors.verticalCenter: parent.verticalCenter
                     diameter: 56
                     nerd: root.trackLiked ? "\u{f02d1}" : "\u{f02d5}"
                     iconSize: 24
                     on: root.trackLiked
                     enabled: root.canLikeTmus || root.canLikeSpotify
+                    tooltip: root.trackLiked ? "Unlike (L)" : "Like (L)"
                     onClicked: {
                         if (root.canLikeTmus)
                             Tmus.toggleLike(Tmus.trackId);
@@ -779,11 +841,24 @@ Scope {
                 }
 
                 RoundButton {
+                    order: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 56
+                    icon: "shuffle"
+                    iconSize: 24
+                    on: root.shuffleOn
+                    enabled: root.canShuffle
+                    tooltip: root.shuffleOn ? "Shuffle: On (S)" : "Shuffle: Off (S)"
+                    onClicked: root.toggleShuffle()
+                }
+
+                RoundButton {
                     order: 4
                     anchors.verticalCenter: parent.verticalCenter
                     diameter: 76
                     icon: "skip_previous"
                     enabled: root.player?.canGoPrevious ?? false
+                    tooltip: "Previous (←)"
                     onClicked: root.player.previous()
                 }
 
@@ -795,6 +870,7 @@ Scope {
                     iconSize: 52
                     filled: true
                     enabled: root.player?.canTogglePlaying ?? false
+                    tooltip: (root.player?.isPlaying ?? false) ? "Pause (Space)" : "Play (Space)"
                     onClicked: root.player.togglePlaying()
                 }
 
@@ -804,6 +880,7 @@ Scope {
                     diameter: 76
                     icon: "skip_next"
                     enabled: root.player?.canGoNext ?? false
+                    tooltip: "Next (→)"
                     onClicked: root.player.next()
                 }
 
@@ -811,10 +888,29 @@ Scope {
                     order: 7
                     anchors.verticalCenter: parent.verticalCenter
                     diameter: 56
+                    icon: root.loopMode === "track" ? "repeat_one" : "repeat"
+                    iconSize: 24
+                    on: root.loopMode !== "none"
+                    badge: root.loopMode === "track" ? "Track" : (root.loopMode === "queue" ? "Playlist" : "")
+                    enabled: root.canLoop
+                    tooltip: root.loopMode === "track"
+                        ? "Repeat: Track (M) · click for off"
+                        : (root.loopMode === "queue"
+                            ? "Repeat: Playlist (M) · click for track, right-click for off"
+                            : "Repeat: Off (M) · click for playlist, right-click for track")
+                    onClicked: root.cycleLoop()
+                    onRightClicked: root.setLoopMode(root.loopMode !== "none" ? "none" : "track")
+                }
+
+                RoundButton {
+                    order: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    diameter: 56
                     icon: "queue_music"
                     iconSize: 24
                     on: root.queue
                     enabled: !!root.player
+                    tooltip: "Queue & Browse (Q)"
                     onClicked: root.queue = !root.queue
                 }
             }
@@ -1101,7 +1197,10 @@ Scope {
         property int iconSize: 36
         property bool filled: false
         property bool on: false
+        property string badge: ""
+        property string tooltip: ""
         signal clicked
+        signal rightClicked
 
         width: diameter
         height: diameter
@@ -1116,14 +1215,22 @@ Scope {
             blur: 32
             spread: 2
             color: Theme.accent
-            opacity: area.containsMouse && rb.enabled ? 0.45 : rb.filled ? 0.18 : 0
+            opacity: area.containsMouse && rb.enabled ? 0.45 : rb.filled ? 0.18 : (rb.on ? 0.16 : 0)
             Behavior on opacity { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
 
         Rectangle {
             anchors.fill: parent
             radius: width / 2
-            color: rb.filled ? Theme.accent : area.containsMouse ? Qt.tint(Theme.surface, Qt.alpha(Theme.accent, 0.16)) : Qt.alpha(Theme.surface, 0.8)
+            color: rb.filled
+                ? Theme.accent
+                : rb.on
+                    ? Qt.tint(Theme.surface, Qt.alpha(Theme.accent, area.containsMouse ? 0.24 : 0.14))
+                    : area.containsMouse
+                        ? Qt.tint(Theme.surface, Qt.alpha(Theme.accent, 0.16))
+                        : Qt.alpha(Theme.surface, 0.8)
+            border.width: !rb.filled && rb.on ? 1 : 0
+            border.color: Qt.alpha(Theme.accent, 0.42)
             Behavior on color { ColorAnimation { duration: Theme.anim } }
         }
 
@@ -1134,7 +1241,8 @@ Scope {
             font.pixelSize: rb.iconSize
             fill: 1
             weight: 500
-            color: rb.filled ? Theme.bg : Theme.text
+            color: rb.filled ? Theme.bg : (rb.on ? Theme.accent : Theme.text)
+            Behavior on color { ColorAnimation { duration: Theme.anim } }
         }
 
         NerdIcon {
@@ -1145,6 +1253,28 @@ Scope {
             color: rb.on ? Theme.accent : Theme.text
         }
 
+        Rectangle {
+            visible: rb.badge.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.bottom
+            anchors.topMargin: 6
+            height: 18
+            width: rbBadgeLbl.implicitWidth + 10
+            radius: 9
+            color: Qt.alpha(Theme.accent, 0.18)
+            border.width: 1
+            border.color: Qt.alpha(Theme.accent, 0.42)
+
+            Label {
+                id: rbBadgeLbl
+                anchors.centerIn: parent
+                text: rb.badge
+                font.pixelSize: 10
+                font.weight: Font.DemiBold
+                color: Theme.accent
+            }
+        }
+
         MouseArea {
             id: area
             onContainsMouseChanged: if (containsMouse) Sfx.play("hover")
@@ -1152,8 +1282,25 @@ Scope {
             anchors.fill: parent
             hoverEnabled: true
             enabled: rb.enabled
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: Qt.PointingHandCursor
-            onClicked: rb.clicked()
+            onClicked: mouse => {
+                if (mouse.button === Qt.RightButton)
+                    rb.rightClicked();
+                else
+                    rb.clicked();
+            }
+        }
+
+        QQC.ToolTip {
+            id: rbTip
+            visible: rb.tooltip.length > 0 && rb.enabled && area.containsMouse && !area.pressed
+            delay: 450
+            timeout: 3500
+            text: rb.tooltip
+            leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+            contentItem: Label { text: rbTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+            background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
         }
     }
 
