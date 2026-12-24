@@ -4,7 +4,7 @@ import qs.config
 import qs.components
 import qs.services
 
-// Sleek 40px Mini Now-Playing strip (!compact MediaShade only) with 2px scrubbable progress hairline
+// Sleek 42px Mini Now-Playing strip (!compact MediaShade only) with inset draggable scrub bar
 Item {
     id: root
 
@@ -12,6 +12,9 @@ Item {
     property bool reducedMotion: false
 
     signal artistClicked()
+    signal trackClicked()
+
+    property real scrubPreview: -1
 
     readonly property var track: Tmus.track ?? null
     readonly property bool hasTrack: !!track && !!(track.title)
@@ -19,6 +22,8 @@ Item {
     readonly property real pos: Math.max(0, Tmus.position || 0)
     readonly property real dur: Math.max(0, Tmus.duration || 0)
     readonly property real frac: dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
+    readonly property real displayedFrac: scrubPreview >= 0 ? scrubPreview : frac
+    readonly property real displayedPos: scrubPreview >= 0 ? (scrubPreview * dur) : pos
     readonly property bool liked: {
         void Tmus.ratingsVersion;
         return Tmus.trackId.length > 0 && Tmus.ratingOf(Tmus.trackId) === "liked";
@@ -37,21 +42,28 @@ Item {
             return;
         const clamped = Math.max(0, Math.min(1, f));
         const p = Players.current;
-        if (p && p.canSeek && p.positionSupported && p.length > 0) {
+        if (Tmus.isTmusPlayer(p) && p.canSeek && p.positionSupported && p.length > 0) {
             p.position = clamped * p.length;
+        } else if (typeof Tmus.seekTo === "function") {
+            Tmus.seekTo(clamped * dur);
         } else {
-            const targetSecs = Math.round(clamped * dur);
-            const delta = targetSecs - Math.round(pos);
-            if (delta !== 0)
-                Tmus.send(["seek", (delta > 0 ? "+" : "") + String(delta)]);
+            Tmus.send(["seek", String(Math.round(clamped * dur))]);
         }
     }
 
     visible: hasTrack
-    implicitHeight: visible ? 40 : 0
+    implicitHeight: visible ? 42 : 0
 
+    onActiveChanged: if (!active) scrubPreview = -1
     onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
     Component.onCompleted: if (artUrl) Art.fetch(artUrl)
+
+    Connections {
+        target: Tmus
+        function onTrackIdChanged() {
+            root.scrubPreview = -1;
+        }
+    }
 
     ClippingRectangle {
         id: stripBox
@@ -68,13 +80,13 @@ Item {
             border.color: Qt.alpha(Theme.text, 0.08)
         }
 
-        // Cover art
+        // Clickable cover art (jumps to playing track)
         ClippingRectangle {
             id: miniCover
 
-            x: 7
+            x: 8
             anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: -1
+            anchors.verticalCenterOffset: -2
             width: 26
             height: 26
             radius: 5
@@ -107,30 +119,62 @@ Item {
                 radius: miniCover.radius
                 color: "transparent"
                 border.width: 1
-                border.color: Qt.alpha(Theme.text, 0.12)
+                border.color: miniCoverMouse.containsMouse ? Qt.alpha(Theme.accent, 0.55) : Qt.alpha(Theme.text, 0.12)
+            }
+
+            MouseArea {
+                id: miniCoverMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    Sfx.tap("click");
+                    root.trackClicked();
+                }
             }
         }
 
-        // Title · Clickable Artist
+        // Clickable Title · Clickable Artist
         Row {
             anchors.left: miniCover.right
             anchors.leftMargin: 9
             anchors.right: miniControls.left
             anchors.rightMargin: 10
             anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: -1
+            anchors.verticalCenterOffset: -2
             spacing: 6
             clip: true
 
-            Label {
-                id: miniTitle
+            Item {
+                id: miniTitleWrap
+                width: Tmus.artists.length > 0
+                    ? Math.min(miniTitle.implicitWidth, parent.width * 0.58)
+                    : Math.min(miniTitle.implicitWidth, parent.width)
+                height: 18
                 anchors.verticalCenter: parent.verticalCenter
-                width: Math.min(implicitWidth, parent.width * 0.58)
-                text: Tmus.title
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-                color: Theme.text
-                elide: Text.ElideRight
+
+                Label {
+                    id: miniTitle
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    text: Tmus.title
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    font.underline: miniTitleMouse.containsMouse
+                    color: miniTitleMouse.containsMouse ? Theme.accent : Theme.text
+                    elide: Text.ElideRight
+                }
+
+                MouseArea {
+                    id: miniTitleMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        Sfx.tap("click");
+                        root.trackClicked();
+                    }
+                }
             }
 
             Label {
@@ -143,7 +187,7 @@ Item {
 
             Item {
                 visible: Tmus.artists.length > 0
-                width: Math.max(0, Math.min(miniArtistLbl.implicitWidth, parent.width - miniTitle.width - 18))
+                width: Math.max(0, Math.min(miniArtistLbl.implicitWidth, parent.width - miniTitleWrap.width - 18))
                 height: 18
                 anchors.verticalCenter: parent.verticalCenter
 
@@ -172,96 +216,180 @@ Item {
             }
         }
 
-        // Right controls: tabular time + prev/play/next/like
+        // Right controls: stable-width tabular time + prev/play/next/like
         Row {
             id: miniControls
 
             anchors.right: parent.right
             anchors.rightMargin: 8
             anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: -1
+            anchors.verticalCenterOffset: -2
             spacing: 2
 
             Label {
                 visible: root.dur > 0
+                width: Math.max(implicitWidth, root.dur >= 3600 ? 104 : 78)
+                horizontalAlignment: Text.AlignRight
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.fmtTime(root.pos) + " / " + root.fmtTime(root.dur)
+                text: root.fmtTime(root.displayedPos) + " / " + root.fmtTime(root.dur)
                 font.pixelSize: 11
-                font.weight: Font.Normal
-                color: Theme.subtext
+                font.weight: root.scrubPreview >= 0 ? Font.DemiBold : Font.Normal
+                color: root.scrubPreview >= 0 ? Theme.accent : Theme.subtext
                 rightPadding: 6
             }
 
             TmusIconButton {
-                size: 24
+                anchors.verticalCenter: parent.verticalCenter
+                size: 26
                 cornerRadius: 6
                 iconSize: 16
                 subtleBg: false
+                reducedMotion: root.reducedMotion
                 icon: "skip_previous"
+                tooltip: "Previous"
                 onClicked: Tmus.send(["prev"])
             }
             TmusIconButton {
-                size: 24
+                anchors.verticalCenter: parent.verticalCenter
+                size: 26
                 cornerRadius: 6
                 iconSize: 16
                 subtleBg: false
+                reducedMotion: root.reducedMotion
                 icon: Tmus.playing ? "pause" : "play_arrow"
                 accented: true
+                tooltip: Tmus.playing ? "Pause" : "Play"
                 onClicked: Tmus.send(["toggle"])
             }
             TmusIconButton {
-                size: 24
+                anchors.verticalCenter: parent.verticalCenter
+                size: 26
                 cornerRadius: 6
                 iconSize: 16
                 subtleBg: false
+                reducedMotion: root.reducedMotion
                 icon: "skip_next"
+                tooltip: "Next"
                 onClicked: Tmus.send(["next"])
             }
             TmusIconButton {
-                size: 24
+                anchors.verticalCenter: parent.verticalCenter
+                size: 26
                 cornerRadius: 6
                 iconSize: 16
                 subtleBg: false
+                reducedMotion: root.reducedMotion
+                enabled: Tmus.trackId.length > 0
                 icon: "favorite"
                 filled: root.liked
                 accented: root.liked
+                tooltip: root.liked ? "Unlike" : "Like"
                 onClicked: if (Tmus.trackId.length > 0) Tmus.toggleLike(Tmus.trackId)
             }
         }
 
-        // Bottom 2px scrubbable progress hairline
+        // Inset draggable progress bar (clears 10px bottom corner radius; visible even at 0:03)
         Item {
             id: scrubTrack
 
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
             anchors.bottom: parent.bottom
-            height: 8
+            height: 12
 
             Rectangle {
+                id: trackBar
+
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: scrubMouse.containsMouse ? 4 : 2
-                color: Qt.alpha(Theme.text, 0.08)
-                Behavior on height { NumberAnimation { duration: 120 } }
+                anchors.bottomMargin: 2
+                height: (scrubMouse.containsMouse || scrubMouse.pressed) ? 5 : 3
+                radius: height / 2
+                color: Qt.alpha(Theme.text, 0.15)
+                Behavior on height {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 120 }
+                }
 
                 Rectangle {
                     anchors.left: parent.left
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
-                    width: parent.width * root.frac
+                    width: root.displayedFrac > 0
+                        ? Math.max(4, Math.min(parent.width, parent.width * root.displayedFrac))
+                        : 0
+                    radius: parent.radius
                     color: Theme.accent
+                }
+            }
+
+            Rectangle {
+                id: scrubThumb
+
+                readonly property real d: scrubMouse.pressed ? 10 : 8
+
+                width: d
+                height: d
+                radius: d / 2
+                color: Theme.text
+                border.width: 1.5
+                border.color: Theme.accent
+                anchors.verticalCenter: trackBar.verticalCenter
+                x: Math.max(0, Math.min(trackBar.width - width, trackBar.width * root.displayedFrac - width / 2))
+                opacity: (scrubMouse.containsMouse || scrubMouse.pressed) && root.dur > 0 ? 1 : 0
+                scale: scrubMouse.pressed ? 1.1 : 1.0
+                Behavior on opacity {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 120 }
+                }
+                Behavior on scale {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 100 }
                 }
             }
 
             MouseArea {
                 id: scrubMouse
+
+                property real lastTick: -1
+
+                function fractionAt(mx) {
+                    return width > 0 ? Math.max(0, Math.min(1, mx / width)) : 0;
+                }
+
+                function updatePreview(mx) {
+                    const f = fractionAt(mx);
+                    root.scrubPreview = f;
+                    if (Math.abs(f - lastTick) >= 0.02) {
+                        lastTick = f;
+                        Sfx.play("slide", 45);
+                    }
+                }
+
                 anchors.fill: parent
                 hoverEnabled: true
                 enabled: root.dur > 0
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: mouse => root.seekToFraction(mouse.x / width)
+                onPressed: mouse => {
+                    lastTick = -1;
+                    updatePreview(mouse.x);
+                }
+                onPositionChanged: mouse => {
+                    if (pressed && root.scrubPreview >= 0)
+                        updatePreview(mouse.x);
+                }
+                onReleased: mouse => {
+                    if (root.scrubPreview >= 0) {
+                        const f = fractionAt(mouse.x);
+                        root.seekToFraction(f);
+                        root.scrubPreview = -1;
+                    }
+                }
+                onCanceled: root.scrubPreview = -1
+                onEnabledChanged: if (!enabled) root.scrubPreview = -1
             }
         }
     }

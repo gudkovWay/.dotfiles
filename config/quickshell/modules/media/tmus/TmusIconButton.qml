@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import qs.config
 import qs.components
 import qs.services
@@ -15,38 +16,92 @@ Rectangle {
     property bool active: false
     property bool accented: false
     property bool subtleBg: true
+    property string tooltip: ""
+    property bool reducedMotion: false
 
     signal clicked
 
+    activeFocusOnTab: enabled
     width: size
     height: size
     radius: cornerRadius
-    anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+    opacity: enabled ? 1.0 : 0.38
     color: root.active
-        ? Qt.alpha(Theme.accent, mouse.containsMouse ? 0.24 : 0.16)
-        : Qt.alpha(Theme.text, mouse.pressed ? 0.18 : mouse.containsMouse ? 0.12 : (root.subtleBg ? 0.05 : 0))
-    border.width: root.subtleBg || root.active ? 1 : 0
-    border.color: root.active
-        ? Qt.alpha(Theme.accent, 0.40)
-        : Qt.alpha(Theme.text, mouse.containsMouse ? 0.12 : 0.06)
-    Behavior on color { ColorAnimation { duration: 140 } }
+        ? Qt.alpha(Theme.accent, mouse.pressed && root.enabled ? 0.28 : (mouse.containsMouse && root.enabled ? 0.24 : 0.16))
+        : Qt.alpha(Theme.text, mouse.pressed && root.enabled ? 0.18 : (mouse.containsMouse && root.enabled ? 0.12 : (root.subtleBg ? 0.05 : 0)))
+    border.width: root.activeFocus ? 1.5 : (root.subtleBg || root.active ? 1 : 0)
+    border.color: root.activeFocus
+        ? Theme.accent
+        : (root.active
+            ? Qt.alpha(Theme.accent, 0.40)
+            : Qt.alpha(Theme.text, mouse.containsMouse && root.enabled ? 0.12 : 0.06))
+    scale: mouse.pressed && root.enabled && !root.reducedMotion ? 0.94 : 1
+
+    Behavior on opacity {
+        enabled: !root.reducedMotion
+        NumberAnimation { duration: 120 }
+    }
+    Behavior on color {
+        enabled: !root.reducedMotion
+        ColorAnimation { duration: 140 }
+    }
+    Behavior on scale {
+        enabled: !root.reducedMotion
+        NumberAnimation { duration: 90 }
+    }
+
+    Keys.onPressed: event => {
+        if (!root.enabled)
+            return;
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+            event.accepted = true;
+            Sfx.tap("click");
+            root.clicked();
+        }
+    }
 
     Icon {
         anchors.centerIn: parent
         text: root.icon
         font.pixelSize: root.iconSize
         fill: root.filled ? 1 : 0
-        color: (root.active || root.accented) ? Theme.accent : (mouse.containsMouse ? Theme.text : Theme.subtext)
+        color: (root.active || root.accented) ? Theme.accent : (mouse.containsMouse && root.enabled ? Theme.text : Theme.subtext)
     }
 
     MouseArea {
         id: mouse
         anchors.fill: parent
+        enabled: root.enabled
         hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
+        cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: {
             Sfx.tap("click");
             root.clicked();
+        }
+    }
+
+    QQC.ToolTip {
+        id: tip
+        visible: root.tooltip.length > 0 && root.enabled && mouse.containsMouse && !mouse.pressed
+        delay: 450
+        timeout: 3500
+        text: root.tooltip
+        leftPadding: 8
+        rightPadding: 8
+        topPadding: 4
+        bottomPadding: 4
+
+        contentItem: Label {
+            text: tip.text
+            font.pixelSize: 11
+            font.weight: Font.Medium
+            color: Theme.text
+        }
+        background: Rectangle {
+            radius: 6
+            color: Theme.bg
+            border.width: 1
+            border.color: Qt.alpha(Theme.text, 0.16)
         }
     }
 }

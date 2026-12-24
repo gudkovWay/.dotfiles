@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import qs.config
 import qs.components
 import qs.services
@@ -9,6 +10,7 @@ Item {
     property bool compact: false
     property bool reducedMotion: false
     property bool hasKeyboardFocus: false
+    property bool filterMode: false
     property int stackDepth: 0
     property var breadcrumbs: [] // [{ label, depth }]
     property string activeRootTab: "queue" // "foryou" | "queue" | "library"
@@ -18,6 +20,8 @@ Item {
     property string source: "" // "" | "ytmusic" | "soundcloud"
     property bool showSourceSwitcher: false
     property bool showQueueToolbar: false
+    property bool queueEmpty: false
+    property bool showLibraryNew: false
     property bool shuffleOn: false
     property string loopMode: "none" // "none" | "queue" | "track"
     property bool canJumpPlaying: false
@@ -48,6 +52,7 @@ Item {
     signal popOne()
     signal sourceSelected(string src)
     signal sourceCycled()
+    signal sourceCycledReverse()
     signal jumpPlayingClicked()
     signal closeClicked()
     signal expandSearchClicked()
@@ -55,6 +60,7 @@ Item {
     signal loopClicked()
     signal saveQueueClicked()
     signal clearQueueClicked()
+    signal newPlaylistClicked()
     signal searchEdited(string text)
     signal searchFocusEntered()
     signal commitSearch()
@@ -77,8 +83,15 @@ Item {
         searchInput.text = "";
     }
 
+    function resetArmedStates() {
+        clearArmed = false;
+        clearArmTimer.stop();
+    }
+
     // 2-step armed confirm for Clear Queue
     property bool clearArmed: false
+    onQueueEmptyChanged: if (queueEmpty) resetArmedStates()
+    onShowQueueToolbarChanged: if (!showQueueToolbar) resetArmedStates()
     Timer {
         id: clearArmTimer
         interval: 3000
@@ -387,47 +400,69 @@ Item {
                 }
             }
 
-            // Right zone: Source Switcher OR Queue Mini-Toolbar + Jump + Collapsed Search Icon + Close
+            // Right zone: Source Switcher OR Queue Mini-Toolbar + New Playlist + Jump + Collapsed Search Icon + Close
             Row {
                 id: rightControls
 
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 5
+                spacing: root.compact ? 4 : 5
 
-                // Queue Row-1 Mini-Toolbar (reuses empty right slot on Queue tab!)
+                // Queue Row-1 Mini-Toolbar (available in both full & compact modes!)
                 Row {
-                    visible: root.showQueueToolbar && !root.compact
+                    visible: root.showQueueToolbar
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4
+                    spacing: root.compact ? 3 : 4
 
                     TmusIconButton {
+                        anchors.verticalCenter: parent.verticalCenter
+                        size: root.compact ? 24 : 28
+                        cornerRadius: root.compact ? 6 : 8
+                        iconSize: root.compact ? 14 : 15
                         icon: "shuffle"
                         active: root.shuffleOn
+                        reducedMotion: root.reducedMotion
+                        tooltip: root.shuffleOn ? "Shuffle on (S)" : "Shuffle off (S)"
                         onClicked: root.shuffleClicked()
                     }
 
                     TmusIconButton {
+                        anchors.verticalCenter: parent.verticalCenter
+                        size: root.compact ? 24 : 28
+                        cornerRadius: root.compact ? 6 : 8
+                        iconSize: root.compact ? 14 : 15
                         icon: root.loopMode === "track" || root.loopMode === "one" ? "repeat_one" : "repeat"
                         active: root.loopMode !== "none" && root.loopMode !== ""
+                        reducedMotion: root.reducedMotion
+                        tooltip: (root.loopMode === "track" || root.loopMode === "one")
+                            ? "Loop track (M)"
+                            : (root.loopMode !== "none" && root.loopMode !== "" ? "Loop queue (M)" : "Loop off (M)")
                         onClicked: root.loopClicked()
                     }
 
                     TmusIconButton {
+                        anchors.verticalCenter: parent.verticalCenter
+                        size: root.compact ? 24 : 28
+                        cornerRadius: root.compact ? 6 : 8
+                        iconSize: root.compact ? 14 : 15
                         icon: "playlist_add"
                         active: false
+                        enabled: !root.queueEmpty
+                        reducedMotion: root.reducedMotion
+                        tooltip: root.queueEmpty ? "Queue is empty" : "Save queue as playlist"
                         onClicked: root.saveQueueClicked()
                     }
 
                     // 2-step armed Clear Queue button
                     Rectangle {
-                        height: 28
-                        width: root.clearArmed ? clearArmRow.implicitWidth + 14 : 28
-                        radius: 8
+                        height: root.compact ? 24 : 28
+                        width: root.clearArmed ? clearArmRow.implicitWidth + (root.compact ? 10 : 14) : (root.compact ? 24 : 28)
+                        radius: root.compact ? 6 : 8
                         anchors.verticalCenter: parent.verticalCenter
+                        opacity: root.queueEmpty ? 0.38 : 1
                         color: root.clearArmed
                             ? Qt.alpha(Theme.urgent, clearQMouse.containsMouse ? 0.30 : 0.20)
-                            : Qt.alpha(Theme.text, clearQMouse.containsMouse ? 0.12 : 0.05)
+                            : Qt.alpha(Theme.text, (!root.queueEmpty && clearQMouse.containsMouse) ? 0.12 : 0.05)
                         border.width: 1
                         border.color: root.clearArmed ? Qt.alpha(Theme.urgent, 0.55) : Qt.alpha(Theme.text, 0.06)
                         Behavior on width {
@@ -443,8 +478,8 @@ Item {
                             Icon {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "delete_sweep"
-                                font.pixelSize: 15
-                                color: root.clearArmed ? Theme.urgent : (clearQMouse.containsMouse ? Theme.urgent : Theme.subtext)
+                                font.pixelSize: root.compact ? 14 : 15
+                                color: root.clearArmed ? Theme.urgent : ((!root.queueEmpty && clearQMouse.containsMouse) ? Theme.urgent : Theme.subtext)
                             }
 
                             Label {
@@ -460,21 +495,38 @@ Item {
                         MouseArea {
                             id: clearQMouse
                             anchors.fill: parent
+                            enabled: !root.queueEmpty
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            QQC.ToolTip.visible: enabled && containsMouse
+                            QQC.ToolTip.delay: 450
+                            QQC.ToolTip.text: root.clearArmed ? "Click again to clear queue" : "Clear queue"
                             onClicked: {
                                 Sfx.tap("click");
                                 if (!root.clearArmed) {
                                     root.clearArmed = true;
                                     clearArmTimer.restart();
                                 } else {
-                                    root.clearArmed = false;
-                                    clearArmTimer.stop();
+                                    root.resetArmedStates();
                                     root.clearQueueClicked();
                                 }
                             }
                         }
                     }
+                }
+
+                // Library "+ New Playlist" button
+                TmusIconButton {
+                    visible: root.showLibraryNew
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: root.compact ? 24 : 28
+                    cornerRadius: root.compact ? 6 : 8
+                    iconSize: root.compact ? 14 : 15
+                    icon: "playlist_add"
+                    active: false
+                    reducedMotion: root.reducedMotion
+                    tooltip: "New playlist"
+                    onClicked: root.newPlaylistClicked()
                 }
 
                 // Segmented Source Switcher (ALL | YTM | SC) — full mode
@@ -590,11 +642,11 @@ Item {
 
                 // Counter badge
                 Rectangle {
-                    visible: root.countText.length > 0 && !(root.canJumpPlaying && !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue")
+                    visible: root.countText.length > 0 && !(root.canJumpPlaying && !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue") && !(root.compact && root.showQueueToolbar)
                     anchors.verticalCenter: parent.verticalCenter
-                    height: 28
+                    height: root.compact ? 24 : 28
                     width: plainCountLabel.implicitWidth + 12
-                    radius: 8
+                    radius: root.compact ? 6 : 8
                     color: Qt.alpha(Theme.text, 0.05)
 
                     Label {
@@ -610,14 +662,14 @@ Item {
                 Rectangle {
                     id: jumpPill
 
-                    readonly property bool showCounter: !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue" && root.countText.length > 0
+                    readonly property bool showCounter: !root.compact && !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue" && root.countText.length > 0
                     readonly property bool accented: !root.playingInView
 
                     visible: root.canJumpPlaying && (root.stackDepth === 0 || !root.compact)
                     anchors.verticalCenter: parent.verticalCenter
-                    height: 28
-                    width: showCounter ? jumpRow.implicitWidth + 14 : 28
-                    radius: 8
+                    height: root.compact ? 24 : 28
+                    width: showCounter ? jumpRow.implicitWidth + 14 : (root.compact ? 24 : 28)
+                    radius: root.compact ? 6 : 8
                     color: accented
                         ? Qt.alpha(Theme.accent, jumpMouse.containsMouse ? 0.24 : 0.15)
                         : Qt.alpha(Theme.text, jumpMouse.containsMouse ? 0.13 : 0.06)
@@ -652,6 +704,9 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
+                        QQC.ToolTip.visible: containsMouse
+                        QQC.ToolTip.delay: 450
+                        QQC.ToolTip.text: "Jump to playing track (G)"
                         onClicked: {
                             Sfx.tap("click");
                             root.jumpPlayingClicked();
@@ -662,15 +717,27 @@ Item {
                 // InlineFoldDock collapsed Search toggle icon on pushed views (+48px vertical room!)
                 TmusIconButton {
                     visible: root.stackDepth > 0 && !root.capsuleVisible
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: root.compact ? 24 : 28
+                    cornerRadius: root.compact ? 6 : 8
+                    iconSize: root.compact ? 14 : 15
                     icon: "search"
                     active: false
+                    reducedMotion: root.reducedMotion
+                    tooltip: "Search (/)"
                     onClicked: root.expandSearchClicked()
                 }
 
                 // Close back to Now Playing cover
                 TmusIconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: root.compact ? 24 : 28
+                    cornerRadius: root.compact ? 6 : 8
+                    iconSize: root.compact ? 14 : 15
                     icon: "close"
                     active: false
+                    reducedMotion: root.reducedMotion
+                    tooltip: "Close (Esc)"
                     onClicked: root.closeClicked()
                 }
             }
@@ -758,6 +825,7 @@ Item {
 
                     Keys.onPressed: event => {
                         const ctrl = !!(event.modifiers & Qt.ControlModifier);
+                        const shift = !!(event.modifiers & Qt.ShiftModifier);
                         const alt = !!(event.modifiers & Qt.AltModifier);
                         const meta = !!(event.modifiers & Qt.MetaModifier);
                         const scan = event.nativeScanCode;
@@ -770,7 +838,7 @@ Item {
                         }
 
                         // Accept inline ghost completion with Right arrow at end of text
-                        if (event.key === Qt.Key_Right && !ctrl && !alt && !meta && root.ghostSuffix.length > 0 && searchInput.cursorPosition === searchInput.text.length) {
+                        if (event.key === Qt.Key_Right && !ctrl && !alt && !meta && !shift && root.ghostSuffix.length > 0 && searchInput.cursorPosition === searchInput.text.length) {
                             searchInput.text = searchInput.text + root.ghostSuffix;
                             searchInput.cursorPosition = searchInput.text.length;
                             root.searchEdited(searchInput.text);
@@ -787,24 +855,32 @@ Item {
 
                         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                             if (!event.isAutoRepeat) {
-                                if (ctrl)
+                                if (ctrl && !alt && !meta)
                                     root.quickPlayFirst();
-                                else
+                                else if (!alt && !meta)
                                     root.commitSearch();
                             }
                             event.accepted = true;
                             return;
                         }
 
-                        if (event.key === Qt.Key_Down && !ctrl && !alt && !meta) {
+                        if (event.key === Qt.Key_Down && !ctrl && !alt && !meta && !shift) {
                             if (!event.isAutoRepeat)
                                 root.moveIntoResults();
                             event.accepted = true;
                             return;
                         }
 
+                        // Swallow Up / PageUp / PageDown / Menu / Shift+F10 so they never bubble to NORMAL mode
+                        if ((event.key === Qt.Key_Up && !ctrl && !alt && !meta && !shift) ||
+                            event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown ||
+                            event.key === Qt.Key_Menu || (shift && event.key === Qt.Key_F10)) {
+                            event.accepted = true;
+                            return;
+                        }
+
                         // Ctrl+U (scan 30, RU Г): sole clear-input shortcut (Ctrl+L freed for Ranger drill-in!)
-                        if (ctrl && !alt && !meta && (event.key === Qt.Key_U || scan === 30 || ch === "г")) {
+                        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_U || scan === 30 || ch === "г")) {
                             if (!event.isAutoRepeat) {
                                 searchInput.text = "";
                                 root.clearSearch();
@@ -814,15 +890,15 @@ Item {
                         }
 
                         // Ranger Ctrl+L (scan 46, RU д): drill straight into highlighted artist / track's artist!
-                        if (ctrl && !alt && !meta && (event.key === Qt.Key_L || scan === 46 || ch === "д")) {
+                        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_L || scan === 46 || ch === "д")) {
                             if (!event.isAutoRepeat)
                                 root.ctrlDrillIn();
                             event.accepted = true;
                             return;
                         }
 
-                        // Ranger Ctrl+H (scan 43, RU р): exit search -> normal (or pop stack)
-                        if (ctrl && !alt && !meta && (event.key === Qt.Key_H || scan === 43 || ch === "р")) {
+                        // Ranger Ctrl+H (scan 43, RU р): exit search -> normal
+                        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_H || scan === 43 || ch === "р")) {
                             if (!event.isAutoRepeat)
                                 root.ctrlDrillOut();
                             event.accepted = true;
@@ -830,21 +906,25 @@ Item {
                         }
 
                         // Home-row vertical nav while typing: Ctrl+J/K (scans 44/45) & Ctrl+N/P (scans 57/33)
-                        if (ctrl && !alt && !meta && (event.key === Qt.Key_J || scan === 44 || ch === "о" || event.key === Qt.Key_N || scan === 57 || ch === "т")) {
+                        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_J || scan === 44 || ch === "о" || event.key === Qt.Key_N || scan === 57 || ch === "т")) {
                             root.ctrlMoveVertical(1);
                             event.accepted = true;
                             return;
                         }
-                        if (ctrl && !alt && !meta && (event.key === Qt.Key_K || scan === 45 || ch === "л" || event.key === Qt.Key_P || scan === 33 || ch === "з")) {
+                        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_K || scan === 45 || ch === "л" || event.key === Qt.Key_P || scan === 33 || ch === "з")) {
                             root.ctrlMoveVertical(-1);
                             event.accepted = true;
                             return;
                         }
 
-                        // Tab cycles source filter without wiping search query
+                        // Tab / Shift+Tab cycles source filter forward / reverse without wiping search query
                         if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
-                            if (!event.isAutoRepeat)
-                                root.sourceCycled();
+                            if (!event.isAutoRepeat) {
+                                if (event.key === Qt.Key_Backtab || shift)
+                                    root.sourceCycledReverse();
+                                else
+                                    root.sourceCycled();
+                            }
                             event.accepted = true;
                             return;
                         }
@@ -935,25 +1015,30 @@ Item {
                         id: modePill
 
                         readonly property bool isSearch: searchInput.activeFocus
+                        readonly property bool isFilter: !isSearch && root.filterMode
 
                         visible: root.hasKeyboardFocus
                         height: 22
                         width: modeLabel.implicitWidth + 12
                         radius: 6
                         anchors.verticalCenter: parent.verticalCenter
-                        color: isSearch ? Theme.accent : Qt.alpha(Theme.text, 0.09)
+                        color: isSearch
+                            ? Theme.accent
+                            : isFilter
+                                ? Qt.alpha(Theme.accent, 0.22)
+                                : Qt.alpha(Theme.text, 0.09)
                         border.width: isSearch ? 0 : 1
-                        border.color: Qt.alpha(Theme.text, 0.08)
+                        border.color: isFilter ? Qt.alpha(Theme.accent, 0.55) : Qt.alpha(Theme.text, 0.08)
                         Behavior on color { ColorAnimation { duration: 150 } }
 
                         Label {
                             id: modeLabel
                             anchors.centerIn: parent
-                            text: modePill.isSearch ? "SEARCH" : "NORMAL"
+                            text: modePill.isSearch ? "SEARCH" : modePill.isFilter ? "FILTER" : "NORMAL"
                             font.pixelSize: 9
                             font.weight: Font.Bold
                             font.letterSpacing: 0.7
-                            color: modePill.isSearch ? Theme.bg : Theme.subtext
+                            color: modePill.isSearch ? Theme.bg : modePill.isFilter ? Theme.accent : Theme.subtext
                         }
                     }
                 }

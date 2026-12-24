@@ -7,7 +7,7 @@ import qs.services
 
 // New "For You" Root Tab:
 // Sub-tab 0: Taste Mix (Personal Mix | Discover Unheard + Artists For You)
-// Sub-tab 1: YTM Home (Quick Picks + Horizontal Shelves from `tmus home`)
+// Sub-tab 1: Home (Quick Picks + Horizontal Shelves from `tmus home`)
 // Sub-tab 2: Vault · Gems (Already-cached offline tracks ready for 0ms play)
 Item {
     id: root
@@ -21,8 +21,8 @@ Item {
     property bool homeHasMore: false
     property string homeError: ""
 
-    property int subTab: 0 // 0 = Taste Mix, 1 = YTM Home, 2 = Vault · Gems
-    property bool discoverMode: false // false = personal_mix, true = discover_unheard
+    property int subTab: 0 // 0 = Taste Mix, 1 = Home, 2 = Vault · Gems
+    property bool discoverMode: false // parent-controlled: false = personal_mix, true = discover_unheard
     property string focusZone: "tracks" // "artists" | "tracks" (used on Taste Mix)
     property int artistCursor: 0
     property int cursor: 0
@@ -32,13 +32,17 @@ Item {
     property bool isPlayingAudio: false
     property int ratingsVersion: 0
     property real listHeight: 330
+    property string activeSource: ""
+    property bool keyboardLocked: false
+    property bool mouseActive: false
 
     signal subTabSelected(int tab)
+    signal discoverModeSelected(bool discover)
     signal refreshRecommendRequested()
     signal refreshHomeRequested()
     signal loadMoreHomeRequested()
     signal artistActivated(var artist)
-    signal artistCursorHovered(int idx)
+    signal artistCursorHovered(Item item, real x, real y, int idx)
     signal trackActivated(var listTracks, int index)
     signal trackArtist(var track)
     signal trackArtistRef(var track, var refObj)
@@ -55,7 +59,7 @@ Item {
     readonly property var tasteItems: discoverMode ? (feed?.discover_unheard ?? []) : (feed?.personal_mix ?? [])
     readonly property var vaultItems: feed?.forgotten_gems ?? []
 
-    // Extract Quick Picks tracks (first shelf with tracks) & remaining shelves from YTM Home
+    // Extract Quick Picks tracks (first shelf with tracks) & remaining shelves from Home
     readonly property var homeQuickTracks: {
         const shelves = homeShelves ?? [];
         for (let i = 0; i < shelves.length; ++i) {
@@ -66,6 +70,9 @@ Item {
         }
         return [];
     }
+
+    // Rendered Quick Picks slice — shared across ListView, header count, activeTrackList & activeTrackCount
+    readonly property var renderedQuickTracks: homeQuickTracks.slice(0, compact ? 4 : 5)
 
     readonly property var homeCardShelves: {
         const shelves = homeShelves ?? [];
@@ -84,6 +91,10 @@ Item {
         return out;
     }
 
+    readonly property string homeTabLabel: compact
+        ? "Home"
+        : (activeSource === "soundcloud" ? "SC Home" : (activeSource === "ytmusic" ? "YTM Home" : "Home"))
+
     readonly property string summaryLine: {
         if (!summary) return "";
         const parts = [];
@@ -94,16 +105,208 @@ Item {
         return parts.join(" · ");
     }
 
+    readonly property string insightFallbackText: {
+        if (recommendLoading) {
+            if (activeSource === "soundcloud") return "Building your SoundCloud taste profile…";
+            if (activeSource === "ytmusic") return "Building your YouTube Music taste profile…";
+            return "Building your hybrid YTM + SC taste profile…";
+        }
+        return "Play or like tracks to shape your mix";
+    }
+
+    // Dismissible error banner state
+    property string _dismissedRecErr: ""
+    property string _dismissedHomeErr: ""
+    onRecommendErrorChanged: {
+        if (!recommendError || recommendError !== _dismissedRecErr)
+            _dismissedRecErr = "";
+    }
+    onHomeErrorChanged: {
+        if (!homeError || homeError !== _dismissedHomeErr)
+            _dismissedHomeErr = "";
+    }
+
+    readonly property bool showTasteErrBanner: recommendError.length > 0 && recommendError !== _dismissedRecErr && tasteItems.length > 0
+    readonly property bool showHomeErrBanner: homeError.length > 0 && homeError !== _dismissedHomeErr && homeShelves.length > 0
+    readonly property bool showVaultErrBanner: recommendError.length > 0 && recommendError !== _dismissedRecErr && vaultItems.length > 0
+
+    // Per-subtab / mode scroll persistence & in-place refresh preservation
+    property var _scrollCache: ({ mix: 0, discover: 0, home: 0, vault: 0, artistsX: 0 })
+    property var _pendingScrolls: ({ mix: -1, discover: -1, home: -1, vault: -1, artistsX: -1 })
+    property bool _restoringScroll: false
+
+    Timer { id: tasteUserScrollTimer; interval: 380 }
+    Timer { id: homeUserScrollTimer; interval: 380 }
+    Timer { id: vaultUserScrollTimer; interval: 380 }
+
+    function _tasteUserScrolling() {
+        return tasteList.moving || tasteList.dragging || tasteList.flicking || tasteBar.pressed || tasteUserScrollTimer.running;
+    }
+
+    function _homeUserScrolling() {
+        return homeFlick.moving || homeFlick.dragging || homeFlick.flicking || homeVbar.pressed || homeUserScrollTimer.running;
+    }
+
+    function _vaultUserScrolling() {
+        return vaultList.moving || vaultList.dragging || vaultList.flicking || vaultBar.pressed || vaultUserScrollTimer.running;
+    }
+
+    function _tasteKey() {
+        return discoverMode ? "discover" : "mix";
+    }
+
+    function _setPending(key, value) {
+        const next = Object.assign({}, _pendingScrolls);
+        next[key] = value;
+        _pendingScrolls = next;
+    }
+
+    function _setCached(key, value) {
+        const next = Object.assign({}, _scrollCache);
+        next[key] = Math.max(0, value);
+        _scrollCache = next;
+    }
+
+    function currentScrollOffsets() {
+        const out = Object.assign({}, _scrollCache);
+        const tk = _tasteKey();
+        if (subTab === 0 && _pendingScrolls[tk] < 0 && tasteList.visible && tasteList.count > 0 && tasteList.contentHeight > 0)
+            out[tk] = Math.max(0, tasteList.contentY - tasteList.originY);
+        if (subTab === 0 && fyArtistStrip.visible) {
+            const ax = fyArtistStrip.currentScrollX();
+            if (ax >= 0) out.artistsX = ax;
+        }
+        if (subTab === 1 && _pendingScrolls.home < 0 && homeFlick.visible && homeFlick.contentHeight > 0)
+            out.home = Math.max(0, homeFlick.contentY - homeFlick.originY);
+        if (subTab === 2 && _pendingScrolls.vault < 0 && vaultList.visible && vaultList.count > 0 && vaultList.contentHeight > 0)
+            out.vault = Math.max(0, vaultList.contentY - vaultList.originY);
+        return out;
+    }
+
+    function applyPendingScrolls() {
+        if (_restoringScroll)
+            return;
+        _restoringScroll = true;
+        try {
+            const rowStep = (root.compact ? 46 : 52) + 2;
+            const tk = _tasteKey();
+            const pendingT = _pendingScrolls[tk];
+            if (subTab === 0 && tasteList.visible && tasteList.count > 0 && tasteList.height > 0 && tasteList.contentHeight > 0 && pendingT >= 0) {
+                const estT = Math.max(0, tasteList.count * rowStep - 2);
+                const neededT = Math.max(0, Math.min(estT, pendingT + tasteList.height) - 4);
+                if (pendingT === 0 || tasteList.contentHeight >= neededT) {
+                    const maxOff = Math.max(0, tasteList.contentHeight - tasteList.height);
+                    const clamped = Math.max(0, Math.min(pendingT, maxOff));
+                    tasteList.contentY = tasteList.originY + clamped;
+                    _setCached(tk, clamped);
+                    _setPending(tk, -1);
+                }
+            }
+            const pendingH = _pendingScrolls.home;
+            if (subTab === 1 && homeFlick.visible && homeFlick.height > 0 && homeFlick.contentHeight > 0 && pendingH >= 0) {
+                const hasHomeContent = renderedQuickTracks.length > 0 || homeCardShelves.length > 0;
+                const estH = 22
+                    + (renderedQuickTracks.length > 0 ? (10 + renderedQuickTracks.length * rowStep) : 0)
+                    + homeCardShelves.length * 94;
+                const neededH = Math.max(0, Math.min(estH, pendingH + homeFlick.height) - 8);
+                if (!hasHomeContent || pendingH === 0 || homeFlick.contentHeight >= neededH) {
+                    const maxH = Math.max(0, homeFlick.contentHeight - homeFlick.height);
+                    const clampedH = Math.max(0, Math.min(pendingH, maxH));
+                    homeFlick.contentY = homeFlick.originY + clampedH;
+                    _setCached("home", clampedH);
+                    _setPending("home", -1);
+                }
+            }
+            const pendingV = _pendingScrolls.vault;
+            if (subTab === 2 && vaultList.visible && vaultList.count > 0 && vaultList.height > 0 && vaultList.contentHeight > 0 && pendingV >= 0) {
+                const estV = Math.max(0, vaultList.count * rowStep - 2);
+                const neededV = Math.max(0, Math.min(estV, pendingV + vaultList.height) - 4);
+                if (pendingV === 0 || vaultList.contentHeight >= neededV) {
+                    const maxV = Math.max(0, vaultList.contentHeight - vaultList.height);
+                    const clampedV = Math.max(0, Math.min(pendingV, maxV));
+                    vaultList.contentY = vaultList.originY + clampedV;
+                    _setCached("vault", clampedV);
+                    _setPending("vault", -1);
+                }
+            }
+        } finally {
+            _restoringScroll = false;
+        }
+    }
+
+    function restoreScrollOffsets(offsets) {
+        if (!offsets || typeof offsets !== "object")
+            return;
+        const nextCache = Object.assign({}, _scrollCache);
+        const nextPending = Object.assign({}, _pendingScrolls);
+        const keys = ["mix", "discover", "home", "vault"];
+        for (let i = 0; i < keys.length; ++i) {
+            const k = keys[i];
+            if (typeof offsets[k] === "number" && !isNaN(offsets[k])) {
+                const v = Math.max(0, offsets[k]);
+                nextCache[k] = v;
+                nextPending[k] = v;
+            }
+        }
+        if (typeof offsets.artistsX === "number" && !isNaN(offsets.artistsX)) {
+            nextCache.artistsX = Math.max(0, offsets.artistsX);
+            nextPending.artistsX = -1;
+        }
+        _scrollCache = nextCache;
+        _pendingScrolls = nextPending;
+        if (typeof offsets.artistsX === "number" && !isNaN(offsets.artistsX))
+            fyArtistStrip.restoreScrollX(offsets.artistsX);
+        applyPendingScrolls();
+        Qt.callLater(applyPendingScrolls);
+    }
+
+    onDiscoverModeChanged: {
+        const k = _tasteKey();
+        if (_pendingScrolls[k] < 0)
+            _setPending(k, _scrollCache[k] ?? 0);
+        Qt.callLater(applyPendingScrolls);
+    }
+
+    onSubTabChanged: {
+        if (subTab === 0) {
+            const k = _tasteKey();
+            if (_pendingScrolls[k] < 0 && (_scrollCache[k] ?? 0) > 0)
+                _setPending(k, _scrollCache[k]);
+        } else if (subTab === 1) {
+            if (_pendingScrolls.home < 0 && (_scrollCache.home ?? 0) > 0)
+                _setPending("home", _scrollCache.home);
+        } else if (subTab === 2) {
+            if (_pendingScrolls.vault < 0 && (_scrollCache.vault ?? 0) > 0)
+                _setPending("vault", _scrollCache.vault);
+        }
+        Qt.callLater(applyPendingScrolls);
+    }
+
+    onVisibleChanged: {
+        if (visible)
+            Qt.callLater(applyPendingScrolls);
+    }
+
+    onFeedChanged: {
+        // Preserve scroll offset across in-place Refresh instead of snapping to top
+        const tk = _tasteKey();
+        if (_pendingScrolls[tk] < 0 && (_scrollCache[tk] ?? 0) > 0)
+            _setPending(tk, _scrollCache[tk]);
+        if (_pendingScrolls.vault < 0 && (_scrollCache.vault ?? 0) > 0)
+            _setPending("vault", _scrollCache.vault);
+        Qt.callLater(applyPendingScrolls);
+    }
+
     function activeTrackList() {
         if (subTab === 0) return tasteItems.map(x => x.track || x);
-        if (subTab === 1) return homeQuickTracks;
+        if (subTab === 1) return renderedQuickTracks;
         if (subTab === 2) return vaultItems.map(x => x.track || x);
         return [];
     }
 
     function activeTrackCount() {
         if (subTab === 0) return tasteItems.length;
-        if (subTab === 1) return homeQuickTracks.length;
+        if (subTab === 1) return renderedQuickTracks.length;
         if (subTab === 2) return vaultItems.length;
         return 0;
     }
@@ -114,18 +317,38 @@ Item {
     }
 
     function cursorVisualY() {
+        if (subTab === 0 && focusZone === "artists" && fyArtistStrip.visible)
+            return fyArtistStrip.mapToItem(root, 0, fyArtistStrip.height).y;
         const view = subTab === 0 ? tasteList : subTab === 2 ? vaultList : homeQuickList;
         const it = view ? view.itemAtIndex(cursor) : null;
         return it ? it.mapToItem(root, 0, it.height).y : 160;
     }
 
     function positionAtCursor() {
-        if (subTab === 0 && focusZone === "tracks" && cursor >= 0 && cursor < tasteList.count)
+        if (subTab === 0 && focusZone === "tracks" && cursor >= 0 && cursor < tasteList.count) {
             tasteList.positionViewAtIndex(cursor, ListView.Contain);
-        else if (subTab === 1 && cursor >= 0 && cursor < homeQuickList.count)
+            if (tasteList.contentHeight > 0)
+                _setCached(_tasteKey(), tasteList.contentY - tasteList.originY);
+        } else if (subTab === 1 && cursor >= 0 && cursor < homeQuickList.count) {
             homeQuickList.positionViewAtIndex(cursor, ListView.Contain);
-        else if (subTab === 2 && cursor >= 0 && cursor < vaultList.count)
+            const it = homeQuickList.itemAtIndex(cursor);
+            if (it && homeFlick.height > 0) {
+                const topY = it.mapToItem(homeCol, 0, 0).y;
+                const botY = topY + it.height;
+                const maxOff = Math.max(0, homeFlick.contentHeight - homeFlick.height);
+                const curOff = homeFlick.contentY - homeFlick.originY;
+                if (topY < curOff)
+                    homeFlick.contentY = homeFlick.originY + Math.max(0, Math.min(topY, maxOff));
+                else if (botY > curOff + homeFlick.height)
+                    homeFlick.contentY = homeFlick.originY + Math.max(0, Math.min(botY - homeFlick.height, maxOff));
+                if (homeFlick.contentHeight > 0)
+                    _setCached("home", homeFlick.contentY - homeFlick.originY);
+            }
+        } else if (subTab === 2 && cursor >= 0 && cursor < vaultList.count) {
             vaultList.positionViewAtIndex(cursor, ListView.Contain);
+            if (vaultList.contentHeight > 0)
+                _setCached("vault", vaultList.contentY - vaultList.originY);
+        }
     }
 
     implicitHeight: col.implicitHeight
@@ -136,13 +359,13 @@ Item {
         width: parent.width
         spacing: root.compact ? 6 : 8
 
-        // Segmented Sub-Tabs: Taste Mix | YTM Home | Vault · Gems
+        // Segmented Sub-Tabs: Taste Mix | Home | Vault · Gems
         Rectangle {
             id: fyTabs
 
             readonly property var tabs: [
                 { label: root.compact ? "Taste" : "Taste Mix", icon: "auto_awesome" },
-                { label: root.compact ? "Home" : "YTM Home", icon: "explore" },
+                { label: root.homeTabLabel, icon: "explore" },
                 { label: root.compact ? "Vault" : "Vault · Gems", icon: "inventory_2" }
             ]
 
@@ -245,7 +468,7 @@ Item {
                     anchors.right: mixRight.left
                     anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.summaryLine.length > 0 ? root.summaryLine : "Building your hybrid YTM + SC taste profile…"
+                    text: root.summaryLine.length > 0 ? root.summaryLine : root.insightFallbackText
                     font.pixelSize: 11
                     font.weight: Font.Normal
                     color: Theme.subtext
@@ -302,7 +525,7 @@ Item {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             Sfx.tap("click");
-                                            root.discoverMode = modelData.disc;
+                                            root.discoverModeSelected(modelData.disc);
                                         }
                                     }
                                 }
@@ -310,23 +533,104 @@ Item {
                         }
                     }
 
-                    // Refresh taste feed
+                    // Refresh taste feed (with busy spin & double-click guard)
                     Rectangle {
                         width: 22
                         height: 22
                         radius: 6
                         anchors.verticalCenter: parent.verticalCenter
-                        color: Qt.alpha(Theme.text, refMouse.containsMouse ? 0.14 : 0.05)
+                        color: Qt.alpha(Theme.text, !root.recommendLoading && refMouse.containsMouse ? 0.14 : 0.05)
+                        opacity: root.recommendLoading ? 0.85 : 1
 
                         Icon {
+                            id: tasteRefIcon
                             anchors.centerIn: parent
                             text: "refresh"
                             font.pixelSize: 14
-                            color: refMouse.containsMouse ? Theme.accent : Theme.subtext
+                            color: root.recommendLoading || refMouse.containsMouse ? Theme.accent : Theme.subtext
+
+                            RotationAnimation on rotation {
+                                from: 0
+                                to: 360
+                                duration: 900
+                                loops: Animation.Infinite
+                                running: root.recommendLoading && !root.reducedMotion
+                                onRunningChanged: if (!running) tasteRefIcon.rotation = 0
+                            }
                         }
 
                         MouseArea {
                             id: refMouse
+                            anchors.fill: parent
+                            enabled: !root.recommendLoading
+                            hoverEnabled: true
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.BusyCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.refreshRecommendRequested();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dismissible inline error banner when refresh fails with cached tracks still displayed
+            Rectangle {
+                id: tasteErrBanner
+
+                visible: root.showTasteErrBanner
+                width: parent.width
+                height: 28
+                radius: 8
+                color: Qt.alpha(Theme.urgent, 0.12)
+                border.width: 1
+                border.color: Qt.alpha(Theme.urgent, 0.34)
+
+                Icon {
+                    id: tErrIco
+                    x: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "error_outline"
+                    font.pixelSize: 14
+                    color: Theme.urgent
+                }
+
+                Label {
+                    anchors.left: tErrIco.right
+                    anchors.leftMargin: 6
+                    anchors.right: tErrActions.left
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.recommendError
+                    font.pixelSize: 11
+                    color: Theme.urgent
+                    elide: Text.ElideRight
+                }
+
+                Row {
+                    id: tErrActions
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 4
+
+                    Rectangle {
+                        height: 20
+                        width: tRetryLbl.implicitWidth + 12
+                        radius: 6
+                        color: Qt.alpha(Theme.urgent, tRetryMouse.containsMouse ? 0.26 : 0.16)
+
+                        Label {
+                            id: tRetryLbl
+                            anchors.centerIn: parent
+                            text: "Retry"
+                            font.pixelSize: 10
+                            font.weight: Font.DemiBold
+                            color: Theme.urgent
+                        }
+
+                        MouseArea {
+                            id: tRetryMouse
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
@@ -336,6 +640,44 @@ Item {
                             }
                         }
                     }
+
+                    Rectangle {
+                        width: 20
+                        height: 20
+                        radius: 6
+                        color: tDismissMouse.containsMouse ? Qt.alpha(Theme.urgent, 0.20) : "transparent"
+
+                        Icon {
+                            anchors.centerIn: parent
+                            text: "close"
+                            font.pixelSize: 12
+                            color: Theme.urgent
+                        }
+
+                        MouseArea {
+                            id: tDismissMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root._dismissedRecErr = root.recommendError
+                        }
+                    }
+                }
+            }
+
+            // Full "foryou" skeleton while cold-loading (exact height match prevents ~88px pop-in)
+            Item {
+                visible: root.recommendLoading && root.tasteItems.length === 0 && root.artistsForYou.length === 0
+                width: parent.width
+                height: Math.max(150, root.listHeight - 36 - (tasteErrBanner.visible ? tasteErrBanner.height + 8 : 0))
+                clip: true
+
+                TmusSkeleton {
+                    width: parent.width
+                    mode: "foryou"
+                    rowCount: 4
+                    compact: root.compact
+                    reducedMotion: root.reducedMotion
                 }
             }
 
@@ -350,18 +692,25 @@ Item {
                 cursor: root.artistCursor
                 compact: root.compact
                 reducedMotion: root.reducedMotion
+                keyboardLocked: root.keyboardLocked
 
-                onCursorHovered: idx => root.artistCursorHovered(idx)
+                onCursorHovered: (item, x, y, idx) => root.artistCursorHovered(item, x, y, idx)
                 onArtistActivated: art => root.artistActivated(art)
             }
 
             // Taste Tracks List
             Item {
+                visible: !(root.recommendLoading && root.tasteItems.length === 0 && root.artistsForYou.length === 0)
                 width: parent.width
-                height: Math.max(150, root.listHeight - (fyArtistStrip.visible ? fyArtistStrip.implicitHeight + 48 : 40))
+                height: Math.max(
+                    150,
+                    root.listHeight
+                        - (fyArtistStrip.visible ? fyArtistStrip.implicitHeight + 42 : 36)
+                        - (tasteErrBanner.visible ? tasteErrBanner.height + 8 : 0)
+                )
 
                 TmusSkeleton {
-                    visible: root.recommendLoading && root.tasteItems.length === 0
+                    visible: root.recommendLoading && root.tasteItems.length === 0 && root.artistsForYou.length > 0
                     width: parent.width
                     mode: "tracks"
                     rowCount: 4
@@ -369,24 +718,112 @@ Item {
                     reducedMotion: root.reducedMotion
                 }
 
-                Label {
+                Column {
                     anchors.centerIn: parent
+                    width: Math.min(parent.width - 32, 420)
                     visible: !root.recommendLoading && root.tasteItems.length === 0
-                    text: root.recommendError.length > 0 ? root.recommendError : "Play or like a few tracks to build your Taste Mix"
-                    font.pixelSize: 13
-                    color: root.recommendError.length > 0 ? Theme.urgent : Theme.subtext
+                    spacing: 8
+
+                    Label {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: root.recommendError.length > 0
+                            ? root.recommendError
+                            : (root.discoverMode
+                                ? "No unheard discoveries yet — refresh or play a few more tracks"
+                                : "Play or like a few tracks to build your Taste Mix")
+                        font.pixelSize: 13
+                        color: root.recommendError.length > 0 ? Theme.urgent : Theme.subtext
+                    }
+
+                    Rectangle {
+                        visible: root.recommendError.length > 0
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: tasteEmptyRetryLbl.implicitWidth + 20
+                        height: 28
+                        radius: 14
+                        color: Qt.alpha(Theme.accent, tasteEmptyRetryMouse.containsMouse ? 0.24 : 0.16)
+                        border.width: 1
+                        border.color: Qt.alpha(Theme.accent, 0.35)
+
+                        Label {
+                            id: tasteEmptyRetryLbl
+                            anchors.centerIn: parent
+                            text: "Retry"
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                            color: Theme.accent
+                        }
+
+                        MouseArea {
+                            id: tasteEmptyRetryMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.refreshRecommendRequested();
+                            }
+                        }
+                    }
+                }
+
+                // Subtle top & bottom scroll edge hairlines
+                Rectangle {
+                    anchors.top: parent.top
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: tasteList.visible && tasteList.count > 0 && !tasteList.atYBeginning ? 1 : 0
+                    Behavior on opacity {
+                        enabled: !root.reducedMotion
+                        NumberAnimation { duration: 140 }
+                    }
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: tasteList.visible && tasteList.count > 0 && !tasteList.atYEnd ? 1 : 0
+                    Behavior on opacity {
+                        enabled: !root.reducedMotion
+                        NumberAnimation { duration: 140 }
+                    }
                 }
 
                 ListView {
                     id: tasteList
 
                     anchors.fill: parent
-                    anchors.rightMargin: 8
+                    anchors.rightMargin: tasteBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                     visible: root.tasteItems.length > 0
                     clip: true
                     spacing: 2
+                    cacheBuffer: 400
                     boundsBehavior: Flickable.StopAtBounds
                     model: root.tasteItems.length
+
+                    onVisibleChanged: if (visible) root.applyPendingScrolls()
+                    onHeightChanged: root.applyPendingScrolls()
+                    onContentHeightChanged: root.applyPendingScrolls()
+                    onCountChanged: root.applyPendingScrolls()
+                    onMovementStarted: tasteUserScrollTimer.restart()
+                    onContentYChanged: {
+                        if (!root._restoringScroll && root._tasteUserScrolling() && visible && count > 0 && height > 0 && contentHeight > 0)
+                            root._setCached(root._tasteKey(), contentY - originY);
+                    }
+
+                    WheelHandler {
+                        target: null
+                        onWheel: event => {
+                            tasteUserScrollTimer.restart();
+                            event.accepted = false;
+                        }
+                    }
 
                     QQC.ScrollBar.vertical: QQC.ScrollBar {
                         id: tasteBar
@@ -398,7 +835,10 @@ Item {
                         width: 6
                         policy: tasteList.contentHeight > tasteList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
                         opacity: hovered || pressed || tasteList.moving ? 0.72 : 0
-                        Behavior on opacity { NumberAnimation { duration: 150 } }
+                        Behavior on opacity {
+                            enabled: !root.reducedMotion
+                            NumberAnimation { duration: 150 }
+                        }
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -424,7 +864,7 @@ Item {
                         compact: root.compact
                         reducedMotion: root.reducedMotion
                         rateable: true
-                        showProviderBadge: true
+                        showProviderBadge: root.activeSource === ""
                         showArtistAction: true
                         reasonTag: rec.reason ?? ""
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
@@ -445,7 +885,7 @@ Item {
             }
         }
 
-        // SUB-TAB 1: YTM Home (Quick Picks + Horizontal Shelves)
+        // SUB-TAB 1: Home (Quick Picks + Horizontal Shelves)
         Item {
             visible: root.subTab === 1
             width: parent.width
@@ -454,18 +894,21 @@ Item {
             TmusSkeleton {
                 visible: root.homeLoading && root.homeShelves.length === 0
                 width: parent.width
-                mode: "tracks"
+                mode: "home"
                 compact: root.compact
                 reducedMotion: root.reducedMotion
             }
 
             Column {
                 anchors.centerIn: parent
+                width: Math.min(parent.width - 32, 420)
                 visible: !root.homeLoading && root.homeShelves.length === 0
                 spacing: 8
 
                 Label {
-                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
                     text: root.homeError.length > 0 ? root.homeError : "No Home shelves available"
                     font.pixelSize: 13
                     color: root.homeError.length > 0 ? Theme.urgent : Theme.subtext
@@ -476,24 +919,55 @@ Item {
                     width: hrLbl.implicitWidth + 20
                     height: 28
                     radius: 14
-                    color: Qt.alpha(Theme.accent, 0.16)
+                    color: Qt.alpha(Theme.accent, hrMouse.containsMouse ? 0.24 : 0.16)
                     border.width: 1
                     border.color: Qt.alpha(Theme.accent, 0.35)
 
                     Label {
                         id: hrLbl
                         anchors.centerIn: parent
-                        text: "Refresh"
+                        text: root.homeError.length > 0 ? "Retry" : "Refresh"
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                         color: Theme.accent
                     }
 
                     MouseArea {
+                        id: hrMouse
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.refreshHomeRequested()
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.refreshHomeRequested();
+                        }
                     }
+                }
+            }
+
+            // Top & bottom scroll edge hairlines for Home
+            Rectangle {
+                anchors.top: parent.top
+                width: parent.width
+                height: 1
+                z: 3
+                color: Qt.alpha(Theme.text, 0.10)
+                opacity: homeFlick.visible && !homeFlick.atYBeginning ? 1 : 0
+                Behavior on opacity {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 140 }
+                }
+            }
+            Rectangle {
+                anchors.bottom: parent.bottom
+                width: parent.width
+                height: 1
+                z: 3
+                color: Qt.alpha(Theme.text, 0.10)
+                opacity: homeFlick.visible && !homeFlick.atYEnd ? 1 : 0
+                Behavior on opacity {
+                    enabled: !root.reducedMotion
+                    NumberAnimation { duration: 140 }
                 }
             }
 
@@ -506,195 +980,544 @@ Item {
                 contentWidth: width
                 contentHeight: homeCol.implicitHeight
                 boundsBehavior: Flickable.StopAtBounds
+
+                onVisibleChanged: if (visible) root.applyPendingScrolls()
+                onHeightChanged: root.applyPendingScrolls()
+                onContentHeightChanged: root.applyPendingScrolls()
+                onMovementStarted: homeUserScrollTimer.restart()
+                onContentYChanged: {
+                    if (!root._restoringScroll && root._homeUserScrolling() && visible && height > 0 && contentHeight > 0)
+                        root._setCached("home", contentY - originY);
+                }
+
+                WheelHandler {
+                    target: null
+                    onWheel: event => {
+                        homeUserScrollTimer.restart();
+                        event.accepted = false;
+                    }
+                }
                 onAtYEndChanged: {
-                    if (atYEnd && root.visible && root.homeHasMore && !root.homeLoading && !root.homeMoreLoading) {
+                    if (atYEnd && root.visible && root.subTab === 1 && root.homeHasMore && !root.homeLoading && !root.homeMoreLoading) {
                         Qt.callLater(() => {
-                            if (homeFlick.atYEnd && root.visible && root.homeHasMore && !root.homeLoading && !root.homeMoreLoading)
+                            if (homeFlick.atYEnd && root.visible && root.subTab === 1 && root.homeHasMore && !root.homeLoading && !root.homeMoreLoading)
                                 root.loadMoreHomeRequested();
                         });
                     }
                 }
 
+                QQC.ScrollBar.vertical: QQC.ScrollBar {
+                    id: homeVbar
+                    parent: homeFlick.parent
+                    z: 2
+                    x: homeFlick.parent.width - width
+                    y: 4
+                    height: homeFlick.height - 8
+                    width: 6
+                    policy: homeFlick.contentHeight > homeFlick.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+                    opacity: hovered || pressed || homeFlick.moving ? 0.72 : 0
+                    Behavior on opacity {
+                        enabled: !root.reducedMotion
+                        NumberAnimation { duration: 150 }
+                    }
+                    background: null
+                    contentItem: Rectangle {
+                        implicitWidth: 4
+                        radius: 2
+                        color: homeVbar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, homeVbar.hovered ? 0.75 : 0.48)
+                    }
+                }
+
                 Column {
                     id: homeCol
-                    width: homeFlick.width - 8
+                    width: homeFlick.width - (homeVbar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0)
                     spacing: 10
 
-                    // Quick Picks track shelf
-                    Column {
-                        visible: root.homeQuickTracks.length > 0
+                    // Dismissible inline error banner for Refresh / loadMoreHome errors
+                    Rectangle {
+                        visible: root.showHomeErrBanner
                         width: parent.width
-                        spacing: 4
+                        height: 28
+                        radius: 8
+                        color: Qt.alpha(Theme.urgent, 0.12)
+                        border.width: 1
+                        border.color: Qt.alpha(Theme.urgent, 0.34)
+
+                        Icon {
+                            id: hErrIco
+                            x: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "error_outline"
+                            font.pixelSize: 14
+                            color: Theme.urgent
+                        }
 
                         Label {
-                            text: "QUICK PICKS · " + root.homeQuickTracks.length
+                            anchors.left: hErrIco.right
+                            anchors.leftMargin: 6
+                            anchors.right: hErrActions.left
+                            anchors.rightMargin: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.homeError
+                            font.pixelSize: 11
+                            color: Theme.urgent
+                            elide: Text.ElideRight
+                        }
+
+                        Row {
+                            id: hErrActions
+                            anchors.right: parent.right
+                            anchors.rightMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 4
+
+                            Rectangle {
+                                height: 20
+                                width: hRetryLbl.implicitWidth + 12
+                                radius: 6
+                                color: Qt.alpha(Theme.urgent, hRetryMouse.containsMouse ? 0.26 : 0.16)
+
+                                Label {
+                                    id: hRetryLbl
+                                    anchors.centerIn: parent
+                                    text: "Retry"
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    color: Theme.urgent
+                                }
+
+                                MouseArea {
+                                    id: hRetryMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        Sfx.tap("click");
+                                        root.refreshHomeRequested();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 20
+                                height: 20
+                                radius: 6
+                                color: hDismissMouse.containsMouse ? Qt.alpha(Theme.urgent, 0.20) : "transparent"
+
+                                Icon {
+                                    anchors.centerIn: parent
+                                    text: "close"
+                                    font.pixelSize: 12
+                                    color: Theme.urgent
+                                }
+
+                                MouseArea {
+                                    id: hDismissMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root._dismissedHomeErr = root.homeError
+                                }
+                            }
+                        }
+                    }
+
+                    // Top bar (Quick Picks label + Refresh button with busy spinner)
+                    Item {
+                        width: parent.width
+                        height: 22
+
+                        Label {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.renderedQuickTracks.length > 0
+                                ? ("QUICK PICKS · " + root.renderedQuickTracks.length)
+                                : "HOME SHELVES"
                             font.pixelSize: 10
                             font.weight: Font.DemiBold
                             font.letterSpacing: 0.9
                             color: Theme.accent
                         }
 
-                        ListView {
-                            id: homeQuickList
-                            width: parent.width
-                            height: Math.min(root.homeQuickTracks.length, root.compact ? 4 : 5) * (root.compact ? 48 : 54)
-                            interactive: false
-                            spacing: 2
-                            model: Math.min(root.homeQuickTracks.length, root.compact ? 4 : 5)
+                        Rectangle {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 22
+                            height: 22
+                            radius: 6
+                            color: Qt.alpha(Theme.text, !root.homeLoading && homeRefMouse.containsMouse ? 0.14 : 0.05)
+                            opacity: root.homeLoading ? 0.85 : 1
 
-                            delegate: TmusTrackRow {
-                                required property int index
-                                readonly property var tr: root.homeQuickTracks[index] ?? ({})
-                                readonly property string tKey: Tmus.keyOf(tr?.id)
+                            Icon {
+                                id: homeRefIcon
+                                anchors.centerIn: parent
+                                text: "refresh"
+                                font.pixelSize: 14
+                                color: root.homeLoading || homeRefMouse.containsMouse ? Theme.accent : Theme.subtext
 
-                                width: homeQuickList.width
-                                rowHeight: root.compact ? 46 : 52
-                                numberWidth: 24
-                                entry: tr
-                                rowIndex: index
-                                selected: root.subTab === 1 && index === root.cursor
-                                playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
-                                isPlayingAudio: root.isPlayingAudio
-                                compact: root.compact
-                                reducedMotion: root.reducedMotion
-                                rateable: true
-                                showProviderBadge: true
-                                showArtistAction: true
-                                rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
+                                RotationAnimation on rotation {
+                                    from: 0
+                                    to: 360
+                                    duration: 900
+                                    loops: Animation.Infinite
+                                    running: root.homeLoading && !root.reducedMotion
+                                    onRunningChanged: if (!running) homeRefIcon.rotation = 0
+                                }
+                            }
 
-                                onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
-                                onActivated: root.trackActivated(root.homeQuickTracks, index)
-                                onArtistClicked: root.trackArtist(tr)
-                                onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
-                                onQueueNextClicked: root.trackQueueNext(tr)
-                                onRadioClicked: root.trackRadio(tr)
-                                onLikeClicked: root.trackLike(tr)
-                                onContextMenuRequested: (lx, ly) => {
-                                    const p = mapToItem(root, lx, ly);
-                                    root.trackContextMenu(tr, index, p.x, p.y);
+                            MouseArea {
+                                id: homeRefMouse
+                                anchors.fill: parent
+                                enabled: !root.homeLoading
+                                hoverEnabled: true
+                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.BusyCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.refreshHomeRequested();
                                 }
                             }
                         }
                     }
 
-                    // Horizontal card shelves (Albums / Mixes / Playlists / Artists)
+                    // Quick Picks track shelf
+                    ListView {
+                        id: homeQuickList
+
+                        visible: root.renderedQuickTracks.length > 0
+                        width: parent.width
+                        height: root.renderedQuickTracks.length * (root.compact ? 48 : 54)
+                        interactive: false
+                        spacing: 2
+                        model: root.renderedQuickTracks.length
+
+                        delegate: TmusTrackRow {
+                            required property int index
+                            readonly property var tr: root.renderedQuickTracks[index] ?? ({})
+                            readonly property string tKey: Tmus.keyOf(tr?.id)
+
+                            width: homeQuickList.width
+                            rowHeight: root.compact ? 46 : 52
+                            numberWidth: 24
+                            entry: tr
+                            rowIndex: index
+                            selected: root.subTab === 1 && index === root.cursor
+                            playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
+                            isPlayingAudio: root.isPlayingAudio
+                            compact: root.compact
+                            reducedMotion: root.reducedMotion
+                            rateable: true
+                            showProviderBadge: root.activeSource === ""
+                            showArtistAction: true
+                            rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
+
+                            onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                            onActivated: root.trackActivated(root.renderedQuickTracks, index)
+                            onArtistClicked: root.trackArtist(tr)
+                            onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
+                            onQueueNextClicked: root.trackQueueNext(tr)
+                            onRadioClicked: root.trackRadio(tr)
+                            onLikeClicked: root.trackLike(tr)
+                            onContextMenuRequested: (lx, ly) => {
+                                const p = mapToItem(root, lx, ly);
+                                root.trackContextMenu(tr, index, p.x, p.y);
+                            }
+                        }
+                    }
+
+                    // Horizontal card shelves (all loaded shelves, no .slice(0, 6) cap)
                     Repeater {
-                        model: root.homeCardShelves.slice(0, 6)
+                        model: root.homeCardShelves
 
                         Column {
+                            id: shelfCol
+
                             required property var modelData
+                            readonly property bool shelfOverflow: shelfList.contentWidth > shelfList.width + 2
+                            property real _shelfTargetX: 0
+
+                            function scrollShelfBy(deltaPx) {
+                                if (!shelfOverflow)
+                                    return;
+                                const maxX = Math.max(0, shelfList.contentWidth - shelfList.width);
+                                const base = shelfAnim.running ? _shelfTargetX : shelfList.contentX;
+                                const clamped = Math.max(shelfList.originX, Math.min(shelfList.originX + maxX, base + deltaPx));
+                                _shelfTargetX = clamped;
+                                if (root.reducedMotion || Math.abs(clamped - shelfList.contentX) < 1) {
+                                    shelfAnim.stop();
+                                    shelfList.contentX = clamped;
+                                    return;
+                                }
+                                shelfAnim.stop();
+                                shelfAnim.to = clamped;
+                                shelfAnim.start();
+                            }
+
                             width: homeCol.width
                             spacing: 6
 
-                            Label {
-                                text: String(modelData.title || "Shelves").toUpperCase()
-                                font.pixelSize: 10
-                                font.weight: Font.DemiBold
-                                font.letterSpacing: 0.8
-                                color: Qt.alpha(Theme.subtext, 0.88)
+                            NumberAnimation {
+                                id: shelfAnim
+                                target: shelfList
+                                property: "contentX"
+                                duration: 170
+                                easing.type: Easing.OutCubic
                             }
 
-                            ListView {
+                            Item {
                                 width: parent.width
-                                height: 60
-                                orientation: ListView.Horizontal
-                                spacing: 8
-                                clip: true
-                                boundsBehavior: Flickable.StopAtBounds
-                                model: (modelData.items ?? []).length
+                                height: 18
 
-                                delegate: Rectangle {
-                                    id: shCard
+                                Label {
+                                    anchors.left: parent.left
+                                    anchors.right: shNavBtns.visible ? shNavBtns.left : parent.right
+                                    anchors.rightMargin: shNavBtns.visible ? 8 : 0
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: String(modelData.title || "Shelves").toUpperCase()
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    font.letterSpacing: 0.8
+                                    color: Qt.alpha(Theme.subtext, 0.88)
+                                    elide: Text.ElideRight
+                                }
 
-                                    required property int index
-                                    readonly property var shItem: (modelData.items ?? [])[index] ?? ({})
-                                    readonly property string imgUrl: shItem.art_url ?? shItem.track?.art_url ?? ""
-                                    readonly property string titleStr: shItem.title ?? shItem.name ?? shItem.track?.title ?? ""
-                                    readonly property string subStr: shItem.subtitle ?? (Array.isArray(shItem.artists) ? shItem.artists.join(", ") : "") ?? ""
-                                    readonly property bool isArtistCard: shItem.kind === "artist"
+                                Row {
+                                    id: shNavBtns
+                                    visible: shelfCol.shelfOverflow
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 4
 
-                                    width: root.compact ? 168 : 204
-                                    height: 60
-                                    radius: 10
-                                    color: Qt.alpha(Theme.surface, shMouse.containsMouse ? 0.94 : 0.78)
-                                    border.width: 1
-                                    border.color: Qt.alpha(Theme.text, shMouse.containsMouse ? 0.16 : 0.08)
-
-                                    Component.onCompleted: if (imgUrl) Art.fetch(imgUrl)
-
-                                    ClippingRectangle {
-                                        id: shArt
-                                        x: 8
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 42
-                                        height: 42
-                                        radius: shCard.isArtistCard ? 21 : 6
-                                        color: Qt.alpha(Theme.text, 0.07)
+                                    Rectangle {
+                                        readonly property bool canScroll: !shelfList.atXBeginning
+                                        width: 18
+                                        height: 16
+                                        radius: 4
+                                        color: Qt.alpha(Theme.text, canScroll && shPrevMouse.containsMouse ? 0.14 : 0.05)
+                                        opacity: canScroll ? 1 : 0.35
 
                                         Icon {
                                             anchors.centerIn: parent
-                                            visible: shImg.status !== Image.Ready
-                                            text: shCard.isArtistCard ? "person" : "album"
-                                            font.pixelSize: 18
-                                            color: Qt.alpha(Theme.subtext, 0.55)
+                                            text: "chevron_left"
+                                            font.pixelSize: 13
+                                            color: shPrevMouse.containsMouse && parent.canScroll ? Theme.text : Theme.subtext
                                         }
 
-                                        Image {
-                                            id: shImg
+                                        MouseArea {
+                                            id: shPrevMouse
                                             anchors.fill: parent
-                                            source: Art.local(shCard.imgUrl)
-                                            sourceSize.width: 96
-                                            sourceSize.height: 96
-                                            fillMode: Image.PreserveAspectCrop
-                                            opacity: status === Image.Ready ? 1 : 0
-                                        }
-
-                                        Rectangle {
-                                            anchors.fill: parent
-                                            radius: shArt.radius
-                                            color: "transparent"
-                                            border.width: 1
-                                            border.color: Qt.alpha(Theme.text, 0.12)
+                                            enabled: parent.canScroll
+                                            hoverEnabled: true
+                                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: {
+                                                Sfx.tap("click");
+                                                shelfCol.scrollShelfBy(-Math.max(212, Math.floor(shelfList.width * 0.65)));
+                                            }
                                         }
                                     }
 
-                                    Column {
-                                        anchors.left: shArt.right
-                                        anchors.leftMargin: 9
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: 9
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 2
+                                    Rectangle {
+                                        readonly property bool canScroll: !shelfList.atXEnd
+                                        width: 18
+                                        height: 16
+                                        radius: 4
+                                        color: Qt.alpha(Theme.text, canScroll && shNextMouse.containsMouse ? 0.14 : 0.05)
+                                        opacity: canScroll ? 1 : 0.35
 
-                                        Label {
-                                            width: parent.width
-                                            text: shCard.titleStr
-                                            font.pixelSize: 12
-                                            font.weight: Font.DemiBold
-                                            color: Theme.text
-                                            elide: Text.ElideRight
+                                        Icon {
+                                            anchors.centerIn: parent
+                                            text: "chevron_right"
+                                            font.pixelSize: 13
+                                            color: shNextMouse.containsMouse && parent.canScroll ? Theme.text : Theme.subtext
                                         }
 
-                                        Label {
-                                            visible: text.length > 0
-                                            width: parent.width
-                                            text: shCard.subStr
-                                            font.pixelSize: 11
-                                            font.weight: Font.Normal
-                                            color: Theme.subtext
-                                            elide: Text.ElideRight
+                                        MouseArea {
+                                            id: shNextMouse
+                                            anchors.fill: parent
+                                            enabled: parent.canScroll
+                                            hoverEnabled: true
+                                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: {
+                                                Sfx.tap("click");
+                                                shelfCol.scrollShelfBy(Math.max(212, Math.floor(shelfList.width * 0.65)));
+                                            }
                                         }
                                     }
+                                }
+                            }
 
-                                    MouseArea {
-                                        id: shMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            Sfx.tap("click");
-                                            root.shelfItemActivated(shItem);
+                            Item {
+                                width: parent.width
+                                height: 60
+
+                                WheelHandler {
+                                    target: null
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                    onWheel: event => {
+                                        if (!shelfCol.shelfOverflow) {
+                                            event.accepted = false;
+                                            return;
                                         }
+                                        const dx = event.angleDelta.x;
+                                        const dy = event.angleDelta.y;
+                                        const primary = Math.abs(dx) > Math.abs(dy) ? -dx : -dy;
+                                        if (primary === 0) {
+                                            event.accepted = false;
+                                            return;
+                                        }
+                                        const explicitHoriz = (Math.abs(dx) > Math.abs(dy)) || !!(event.modifiers & Qt.ShiftModifier);
+                                        const canMove = (primary > 0 && !shelfList.atXEnd) || (primary < 0 && !shelfList.atXBeginning);
+                                        if (explicitHoriz || canMove) {
+                                            shelfCol.scrollShelfBy(primary * 0.85);
+                                            event.accepted = true;
+                                            return;
+                                        }
+                                        event.accepted = false;
+                                    }
+                                }
+
+                                ListView {
+                                    id: shelfList
+
+                                    anchors.fill: parent
+                                    orientation: ListView.Horizontal
+                                    spacing: 8
+                                    clip: true
+                                    cacheBuffer: 420
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    model: (modelData.items ?? []).length
+
+                                    delegate: Rectangle {
+                                        id: shCard
+
+                                        required property int index
+                                        readonly property var shItem: (modelData.items ?? [])[index] ?? ({})
+                                        readonly property string imgUrl: shItem.art_url ?? shItem.track?.art_url ?? ""
+                                        readonly property string titleStr: shItem.title ?? shItem.name ?? shItem.track?.title ?? ""
+                                        readonly property string subStr: shItem.subtitle ?? (Array.isArray(shItem.artists) ? shItem.artists.join(", ") : "") ?? ""
+                                        readonly property bool isArtistCard: shItem.kind === "artist"
+
+                                        width: root.compact ? 168 : 204
+                                        height: 60
+                                        radius: 10
+                                        color: Qt.alpha(Theme.surface, shMouse.containsMouse ? 0.94 : 0.78)
+                                        border.width: 1
+                                        border.color: Qt.alpha(Theme.text, shMouse.containsMouse ? 0.16 : 0.08)
+
+                                        Component.onCompleted: if (imgUrl) Art.fetch(imgUrl)
+                                        onImgUrlChanged: if (imgUrl) Art.fetch(imgUrl)
+
+                                        ClippingRectangle {
+                                            id: shArt
+                                            x: 8
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 42
+                                            height: 42
+                                            radius: shCard.isArtistCard ? 21 : 6
+                                            color: Qt.alpha(Theme.text, 0.07)
+
+                                            Icon {
+                                                anchors.centerIn: parent
+                                                visible: shImg.status !== Image.Ready
+                                                text: shCard.isArtistCard ? "person" : "album"
+                                                font.pixelSize: 18
+                                                color: Qt.alpha(Theme.subtext, 0.55)
+                                            }
+
+                                            Image {
+                                                id: shImg
+                                                anchors.fill: parent
+                                                source: Art.local(shCard.imgUrl)
+                                                sourceSize.width: 96
+                                                sourceSize.height: 96
+                                                fillMode: Image.PreserveAspectCrop
+                                                opacity: status === Image.Ready ? 1 : 0
+                                            }
+
+                                            Rectangle {
+                                                anchors.fill: parent
+                                                radius: shArt.radius
+                                                color: "transparent"
+                                                border.width: 1
+                                                border.color: Qt.alpha(Theme.text, 0.12)
+                                            }
+                                        }
+
+                                        Column {
+                                            anchors.left: shArt.right
+                                            anchors.leftMargin: 9
+                                            anchors.right: parent.right
+                                            anchors.rightMargin: 9
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 2
+
+                                            Label {
+                                                width: parent.width
+                                                text: shCard.titleStr
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                                color: Theme.text
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Label {
+                                                visible: text.length > 0
+                                                width: parent.width
+                                                text: shCard.subStr
+                                                font.pixelSize: 11
+                                                font.weight: Font.Normal
+                                                color: Theme.subtext
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: shMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                Sfx.tap("click");
+                                                root.shelfItemActivated(shItem);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Left & right edge fades on horizontal Home shelf
+                                Rectangle {
+                                    z: 2
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    width: 26
+                                    visible: shelfCol.shelfOverflow
+                                    opacity: shelfList.atXBeginning ? 0 : 1
+                                    Behavior on opacity {
+                                        enabled: !root.reducedMotion
+                                        NumberAnimation { duration: 140 }
+                                    }
+                                    gradient: Gradient {
+                                        orientation: Gradient.Horizontal
+                                        GradientStop { position: 0.0; color: Qt.alpha(Theme.bg, 0.88) }
+                                        GradientStop { position: 1.0; color: Qt.alpha(Theme.bg, 0.0) }
+                                    }
+                                }
+                                Rectangle {
+                                    z: 2
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    width: 34
+                                    visible: shelfCol.shelfOverflow
+                                    opacity: shelfList.atXEnd ? 0 : 1
+                                    Behavior on opacity {
+                                        enabled: !root.reducedMotion
+                                        NumberAnimation { duration: 140 }
+                                    }
+                                    gradient: Gradient {
+                                        orientation: Gradient.Horizontal
+                                        GradientStop { position: 0.0; color: Qt.alpha(Theme.bg, 0.0) }
+                                        GradientStop { position: 1.0; color: Qt.alpha(Theme.bg, 0.90) }
                                     }
                                 }
                             }
@@ -729,8 +1552,11 @@ Item {
                 Row {
                     anchors.left: parent.left
                     anchors.leftMargin: 10
+                    anchors.right: vaultActions.left
+                    anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
+                    clip: true
 
                     Icon {
                         anchors.verticalCenter: parent.verticalCenter
@@ -741,21 +1567,25 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(0, parent.width - 22)
                         text: "Forgotten Gems · Ready offline (" + root.vaultItems.length + ")"
                         font.pixelSize: 12
                         font.weight: Font.Medium
                         color: Theme.text
+                        elide: Text.ElideRight
                     }
                 }
 
                 Row {
+                    id: vaultActions
+
                     anchors.right: parent.right
                     anchors.rightMargin: 6
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
-                    visible: root.vaultItems.length > 0
 
                     Rectangle {
+                        visible: root.vaultItems.length > 0
                         height: 24
                         width: vpRow.implicitWidth + 16
                         radius: 12
@@ -793,10 +1623,11 @@ Item {
                     }
 
                     Rectangle {
+                        visible: root.vaultItems.length > 0
                         width: 24
                         height: 24
                         radius: 12
-                        color: Qt.alpha(Theme.text, 0.09)
+                        color: Qt.alpha(Theme.text, vaultShufMouse.containsMouse ? 0.16 : 0.09)
                         border.width: 1
                         border.color: Qt.alpha(Theme.text, 0.10)
 
@@ -808,7 +1639,9 @@ Item {
                         }
 
                         MouseArea {
+                            id: vaultShufMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 Sfx.tap("click");
@@ -816,12 +1649,146 @@ Item {
                             }
                         }
                     }
+
+                    // Refresh vault gems (with busy spin & double-click guard)
+                    Rectangle {
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: Qt.alpha(Theme.text, !root.recommendLoading && vaultRefMouse.containsMouse ? 0.16 : 0.07)
+                        border.width: 1
+                        border.color: Qt.alpha(Theme.text, 0.09)
+                        opacity: root.recommendLoading ? 0.85 : 1
+
+                        Icon {
+                            id: vaultRefIcon
+                            anchors.centerIn: parent
+                            text: "refresh"
+                            font.pixelSize: 14
+                            color: root.recommendLoading || vaultRefMouse.containsMouse ? Theme.accent : Theme.subtext
+
+                            RotationAnimation on rotation {
+                                from: 0
+                                to: 360
+                                duration: 900
+                                loops: Animation.Infinite
+                                running: root.recommendLoading && !root.reducedMotion
+                                onRunningChanged: if (!running) vaultRefIcon.rotation = 0
+                            }
+                        }
+
+                        MouseArea {
+                            id: vaultRefMouse
+                            anchors.fill: parent
+                            enabled: !root.recommendLoading
+                            hoverEnabled: true
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.BusyCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.refreshRecommendRequested();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dismissible inline error banner for Vault when refresh fails
+            Rectangle {
+                id: vaultErrBanner
+
+                visible: root.showVaultErrBanner
+                width: parent.width
+                height: 28
+                radius: 8
+                color: Qt.alpha(Theme.urgent, 0.12)
+                border.width: 1
+                border.color: Qt.alpha(Theme.urgent, 0.34)
+
+                Icon {
+                    id: vErrIco
+                    x: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "error_outline"
+                    font.pixelSize: 14
+                    color: Theme.urgent
+                }
+
+                Label {
+                    anchors.left: vErrIco.right
+                    anchors.leftMargin: 6
+                    anchors.right: vErrActions.left
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.recommendError
+                    font.pixelSize: 11
+                    color: Theme.urgent
+                    elide: Text.ElideRight
+                }
+
+                Row {
+                    id: vErrActions
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 4
+
+                    Rectangle {
+                        height: 20
+                        width: vRetryLbl.implicitWidth + 12
+                        radius: 6
+                        color: Qt.alpha(Theme.urgent, vRetryMouse.containsMouse ? 0.26 : 0.16)
+
+                        Label {
+                            id: vRetryLbl
+                            anchors.centerIn: parent
+                            text: "Retry"
+                            font.pixelSize: 10
+                            font.weight: Font.DemiBold
+                            color: Theme.urgent
+                        }
+
+                        MouseArea {
+                            id: vRetryMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.refreshRecommendRequested();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 20
+                        height: 20
+                        radius: 6
+                        color: vDismissMouse.containsMouse ? Qt.alpha(Theme.urgent, 0.20) : "transparent"
+
+                        Icon {
+                            anchors.centerIn: parent
+                            text: "close"
+                            font.pixelSize: 12
+                            color: Theme.urgent
+                        }
+
+                        MouseArea {
+                            id: vDismissMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root._dismissedRecErr = root.recommendError
+                        }
+                    }
                 }
             }
 
             Item {
                 width: parent.width
-                height: Math.max(150, root.listHeight - 44)
+                height: Math.max(
+                    150,
+                    root.listHeight - 44 - (vaultErrBanner.visible ? vaultErrBanner.height + 8 : 0)
+                )
 
                 TmusSkeleton {
                     visible: root.recommendLoading && root.vaultItems.length === 0
@@ -832,24 +1799,110 @@ Item {
                     reducedMotion: root.reducedMotion
                 }
 
-                Label {
+                Column {
                     anchors.centerIn: parent
+                    width: Math.min(parent.width - 32, 420)
                     visible: !root.recommendLoading && root.vaultItems.length === 0
-                    text: "No cached forgotten gems yet"
-                    font.pixelSize: 13
-                    color: Theme.subtext
+                    spacing: 8
+
+                    Label {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: root.recommendError.length > 0
+                            ? root.recommendError
+                            : "No cached forgotten gems yet"
+                        font.pixelSize: 13
+                        color: root.recommendError.length > 0 ? Theme.urgent : Theme.subtext
+                    }
+
+                    Rectangle {
+                        visible: root.recommendError.length > 0
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: vaultEmptyRetryLbl.implicitWidth + 20
+                        height: 28
+                        radius: 14
+                        color: Qt.alpha(Theme.accent, vaultEmptyRetryMouse.containsMouse ? 0.24 : 0.16)
+                        border.width: 1
+                        border.color: Qt.alpha(Theme.accent, 0.35)
+
+                        Label {
+                            id: vaultEmptyRetryLbl
+                            anchors.centerIn: parent
+                            text: "Retry"
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                            color: Theme.accent
+                        }
+
+                        MouseArea {
+                            id: vaultEmptyRetryMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.refreshRecommendRequested();
+                            }
+                        }
+                    }
+                }
+
+                // Subtle top & bottom scroll edge hairlines
+                Rectangle {
+                    anchors.top: parent.top
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: vaultList.visible && vaultList.count > 0 && !vaultList.atYBeginning ? 1 : 0
+                    Behavior on opacity {
+                        enabled: !root.reducedMotion
+                        NumberAnimation { duration: 140 }
+                    }
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: vaultList.visible && vaultList.count > 0 && !vaultList.atYEnd ? 1 : 0
+                    Behavior on opacity {
+                        enabled: !root.reducedMotion
+                        NumberAnimation { duration: 140 }
+                    }
                 }
 
                 ListView {
                     id: vaultList
 
                     anchors.fill: parent
-                    anchors.rightMargin: 8
+                    anchors.rightMargin: vaultBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                     visible: root.vaultItems.length > 0
                     clip: true
                     spacing: 2
+                    cacheBuffer: 400
                     boundsBehavior: Flickable.StopAtBounds
                     model: root.vaultItems.length
+
+                    onVisibleChanged: if (visible) root.applyPendingScrolls()
+                    onHeightChanged: root.applyPendingScrolls()
+                    onContentHeightChanged: root.applyPendingScrolls()
+                    onCountChanged: root.applyPendingScrolls()
+                    onMovementStarted: vaultUserScrollTimer.restart()
+                    onContentYChanged: {
+                        if (!root._restoringScroll && root._vaultUserScrolling() && visible && count > 0 && height > 0 && contentHeight > 0)
+                            root._setCached("vault", contentY - originY);
+                    }
+
+                    WheelHandler {
+                        target: null
+                        onWheel: event => {
+                            vaultUserScrollTimer.restart();
+                            event.accepted = false;
+                        }
+                    }
 
                     QQC.ScrollBar.vertical: QQC.ScrollBar {
                         id: vaultBar
@@ -861,7 +1914,10 @@ Item {
                         width: 6
                         policy: vaultList.contentHeight > vaultList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
                         opacity: hovered || pressed || vaultList.moving ? 0.72 : 0
-                        Behavior on opacity { NumberAnimation { duration: 150 } }
+                        Behavior on opacity {
+                            enabled: !root.reducedMotion
+                            NumberAnimation { duration: 150 }
+                        }
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -887,9 +1943,9 @@ Item {
                         compact: root.compact
                         reducedMotion: root.reducedMotion
                         rateable: true
-                        showProviderBadge: true
+                        showProviderBadge: root.activeSource === ""
                         showArtistAction: true
-                        reasonTag: rec.reason ?? "Cached offline"
+                        reasonTag: (rec.reason && String(rec.reason).length > 0) ? String(rec.reason) : "Cached offline"
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                         onHovered: (item, x, y) => root.rowHovered(item, x, y, index)

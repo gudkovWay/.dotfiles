@@ -27,6 +27,7 @@ Item {
     property real listHeight: 320
     property bool localFilterOpen: false
     property string localFilterText: ""
+    property bool editablePlaylist: false
 
     signal playAll(bool shuffle)
     signal startRadio()
@@ -39,7 +40,7 @@ Item {
     signal trackQueueNext(var track)
     signal trackRadio(var track)
     signal trackLike(var track)
-    signal trackContextMenu(var track, int origIndex, real gx, real gy)
+    signal trackContextMenu(var track, int displayIndex, int origIndex, real gx, real gy)
     signal loadMore()
     signal rowHovered(Item item, real x, real y, int index)
     signal retryRequested()
@@ -51,9 +52,32 @@ Item {
         if (!id) return "";
         return typeof id === "string" ? id.split(":").pop() : (id.id ?? "");
     }
-    readonly property bool isLikedMusic: rawMetaId === "LM" || /liked/i.test(titleText)
+    readonly property bool isLikedMusic: rawMetaId === "LM"
+        || rawMetaId === "liked"
+        || /^liked\s+(music|songs|tracks)$/i.test(titleText.trim())
+    readonly property bool hasPlayableTracks: !loading && tracks && tracks.length > 0
 
-    // Collect up to 4 unique track cover URLs for crisp 2x2 mosaic when playlist lacks own artwork
+    readonly property string displayArtistName: {
+        if (fallbackArtistName && fallbackArtistName.trim().length > 0)
+            return fallbackArtistName.trim();
+        if (meta?.artist && String(meta.artist).trim().length > 0)
+            return String(meta.artist).trim();
+        if (meta?.artists) {
+            if (typeof meta.artists === "string" && meta.artists.trim().length > 0)
+                return meta.artists.trim();
+            if (Array.isArray(meta.artists) && meta.artists.length > 0)
+                return String(meta.artists[0] ?? "").trim();
+        }
+        const first = (tracks && tracks.length > 0) ? (tracks[0]?.track || tracks[0]) : null;
+        const fa = first?.artists;
+        if (typeof fa === "string" && fa.trim().length > 0)
+            return fa.split(",")[0].trim();
+        if (Array.isArray(fa) && fa.length > 0)
+            return String(fa[0] ?? "").trim();
+        return "";
+    }
+
+    // Pure binding: collect up to 4 unique track cover URLs for 2x2 mosaic when playlist lacks own artwork
     readonly property var mosaicUrls: {
         if (artUrl.length > 0)
             return [];
@@ -66,7 +90,6 @@ Item {
             if (u && !seen[u]) {
                 seen[u] = true;
                 out.push(u);
-                Art.fetch(u);
             }
         }
         return out;
@@ -92,7 +115,8 @@ Item {
         if (secs <= 0) return "";
         const h = Math.floor(secs / 3600);
         const m = Math.floor((secs % 3600) / 60);
-        return h > 0 ? (h + "h " + m + "m") : (m + " min");
+        const base = h > 0 ? (h + "h " + m + "m") : (m + " min");
+        return hasMore ? (base + "+") : base;
     }
 
     readonly property string metaLine: {
@@ -125,6 +149,27 @@ Item {
 
     property real pendingScrollOffset: -1
 
+    function fetchMosaicArt() {
+        const urls = mosaicUrls;
+        for (let i = 0; i < urls.length; ++i)
+            Art.fetch(urls[i]);
+    }
+
+    function maybeTriggerShortPageLoadMore() {
+        if (!root.visible || !releaseList.visible || releaseList.count <= 0 || releaseList.height <= 0)
+            return;
+        if (!root.localFilterOpen && root.hasMore && !root.loading && !root.loadingMore
+                && (releaseList.atYEnd || releaseList.contentHeight <= releaseList.height)) {
+            Qt.callLater(() => {
+                if (root.visible && releaseList.visible && releaseList.count > 0 && !root.localFilterOpen
+                        && root.hasMore && !root.loading && !root.loadingMore
+                        && (releaseList.atYEnd || releaseList.contentHeight <= releaseList.height)) {
+                    root.loadMore();
+                }
+            });
+        }
+    }
+
     function visibleCount() {
         return displayedRows.length;
     }
@@ -155,11 +200,23 @@ Item {
     }
 
     function currentScrollOffset() {
+        if (pendingScrollOffset >= 0)
+            return pendingScrollOffset;
         return Math.max(0, releaseList.contentY - releaseList.originY);
     }
 
     function applyPendingScroll() {
-        if (pendingScrollOffset < 0 || releaseList.count <= 0 || releaseList.height <= 0)
+        if (pendingScrollOffset < 0)
+            return;
+        if (!root.visible || !releaseList.visible || releaseList.count <= 0 || releaseList.height <= 0 || releaseList.contentHeight <= 0)
+            return;
+        const rowStep = (root.compact ? 46 : 52) + 2;
+        const estContentH = Math.max(0, releaseList.count * rowStep - 2);
+        const neededH = pendingScrollOffset > 0
+            ? Math.min(estContentH, pendingScrollOffset + releaseList.height)
+            : 0;
+        if (pendingScrollOffset > 0 && ((releaseList.contentHeight <= releaseList.height && estContentH > releaseList.height)
+                || releaseList.contentHeight + 4 < neededH))
             return;
         const maxOff = Math.max(0, releaseList.contentHeight - releaseList.height);
         releaseList.contentY = releaseList.originY + Math.min(pendingScrollOffset, maxOff);
@@ -171,8 +228,13 @@ Item {
         Qt.callLater(applyPendingScroll);
     }
 
+    onVisibleChanged: if (visible) Qt.callLater(applyPendingScroll)
     onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
-    Component.onCompleted: if (artUrl) Art.fetch(artUrl)
+    onMosaicUrlsChanged: fetchMosaicArt()
+    Component.onCompleted: {
+        if (artUrl) Art.fetch(artUrl);
+        fetchMosaicArt();
+    }
 
     implicitHeight: col.implicitHeight
 
@@ -182,7 +244,7 @@ Item {
         width: parent.width
         spacing: root.compact ? 8 : 10
 
-        // Redesigned Ambient Release / Playlist Hero Card (zero hollow void!)
+        // Redesigned Ambient Release / Playlist Hero Card
         ClippingRectangle {
             id: relHeroCard
 
@@ -224,11 +286,12 @@ Item {
                 border.color: Qt.alpha(Theme.text, 0.10)
             }
 
-            // Smart 74x74 Cover Tile (Cover | 2x2 Mosaic | Liked Music Gradient Heart)
+            // Smart 74x74 Cover Tile (Cover | 2x2 Mosaic | Fallback Gradient Icon while loading/failed)
             ClippingRectangle {
                 id: relCover
 
                 readonly property int sz: root.compact ? 56 : 74
+                readonly property bool mosaicMode: root.artUrl.length === 0 && root.mosaicUrls.length >= 2
 
                 x: root.compact ? 12 : 16
                 anchors.verticalCenter: parent.verticalCenter
@@ -237,10 +300,12 @@ Item {
                 radius: 10
                 color: Qt.alpha(Theme.bg, 0.65)
 
-                // Rich gradient tile for Liked Music (when no art / no mosaic yet)
+                // Always-ready gradient + icon fallback underneath while art loads or fails
                 Rectangle {
                     anchors.fill: parent
-                    visible: root.artUrl.length === 0 && root.mosaicUrls.length === 0
+                    visible: !relCover.mosaicMode
+                        ? singleCoverImg.status !== Image.Ready
+                        : true
                     gradient: Gradient {
                         orientation: Gradient.Vertical
                         GradientStop { position: 0.0; color: root.isLikedMusic ? Qt.alpha("#ff5c8a", 0.72) : Qt.alpha(Theme.accent, 0.28) }
@@ -249,7 +314,7 @@ Item {
 
                     Icon {
                         anchors.centerIn: parent
-                        text: root.isLikedMusic ? "favorite" : "queue_music"
+                        text: root.isLikedMusic ? "favorite" : (root.kindText === "Album" || root.kindText === "Single" || root.kindText === "EP" ? "album" : "queue_music")
                         font.pixelSize: root.compact ? 26 : 34
                         fill: 1
                         color: root.isLikedMusic ? "#ffffff" : Theme.accent
@@ -274,23 +339,34 @@ Item {
 
                 // 2x2 Cover Mosaic from up to 4 unique track covers
                 Grid {
+                    id: mosaicGrid
                     anchors.fill: parent
-                    visible: root.artUrl.length === 0 && root.mosaicUrls.length >= 2
+                    visible: relCover.mosaicMode
                     columns: 2
                     rows: 2
                     spacing: 1
 
                     Repeater {
                         model: 4
-                        Image {
+                        Rectangle {
                             required property int index
                             readonly property string url: root.mosaicUrls[index % Math.max(1, root.mosaicUrls.length)] ?? ""
                             width: (relCover.width - 1) / 2
                             height: (relCover.height - 1) / 2
-                            source: Art.local(url)
-                            sourceSize.width: 80
-                            sourceSize.height: 80
-                            fillMode: Image.PreserveAspectCrop
+                            color: "transparent"
+
+                            Image {
+                                anchors.fill: parent
+                                source: Art.local(parent.url)
+                                sourceSize.width: 80
+                                sourceSize.height: 80
+                                fillMode: Image.PreserveAspectCrop
+                                opacity: status === Image.Ready ? 1 : 0
+                                Behavior on opacity {
+                                    enabled: !root.reducedMotion
+                                    NumberAnimation { duration: 180 }
+                                }
+                            }
                         }
                     }
                 }
@@ -327,7 +403,7 @@ Item {
                 }
             }
 
-            // Identity + Meta + Action Pill Row (balanced, zero hollow void!)
+            // Identity + Meta + Action Pill Row
             Column {
                 anchors.left: relCover.right
                 anchors.leftMargin: root.compact ? 12 : 16
@@ -376,7 +452,7 @@ Item {
                     spacing: 6
 
                     Item {
-                        visible: root.fallbackArtistName.length > 0
+                        visible: root.displayArtistName.length > 0
                         width: Math.min(parent.width * 0.48, relArtistLbl.implicitWidth)
                         height: 16
                         anchors.verticalCenter: parent.verticalCenter
@@ -385,7 +461,7 @@ Item {
                             id: relArtistLbl
                             anchors.verticalCenter: parent.verticalCenter
                             width: parent.width
-                            text: root.fallbackArtistName
+                            text: root.displayArtistName
                             font.pixelSize: 12
                             font.weight: Font.Medium
                             font.underline: relArtistMouse.containsMouse
@@ -406,7 +482,7 @@ Item {
                     }
 
                     Label {
-                        visible: root.fallbackArtistName.length > 0 && root.metaLine.length > 0
+                        visible: root.displayArtistName.length > 0 && root.metaLine.length > 0
                         anchors.verticalCenter: parent.verticalCenter
                         text: "·"
                         font.pixelSize: 12
@@ -415,7 +491,7 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(0, parent.width - (root.fallbackArtistName.length > 0 ? Math.min(parent.width * 0.48, relArtistLbl.implicitWidth) + 18 : 0))
+                        width: Math.max(0, parent.width - (root.displayArtistName.length > 0 ? Math.min(parent.width * 0.48, relArtistLbl.implicitWidth) + 18 : 0))
                         text: root.metaLine
                         font.pixelSize: 12
                         font.weight: Font.Normal
@@ -428,56 +504,26 @@ Item {
                 Row {
                     spacing: 6
 
-                    // Primary CTA: Play All (optically balanced padding & 6px icon spacing)
-                    Rectangle {
-                        height: root.compact ? 26 : 29
-                        width: playRelRow.implicitWidth + 22
-                        radius: height / 2
-                        color: playRelMouse.pressed
-                            ? Qt.darker(Theme.accent, 1.15)
-                            : (playRelMouse.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
-                        scale: playRelMouse.pressed && !root.reducedMotion ? 0.97 : 1
-                        Behavior on scale { NumberAnimation { duration: 90 } }
-
-                        Row {
-                            id: playRelRow
-                            anchors.centerIn: parent
-                            spacing: 6
-
-                            Icon {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "play_arrow"
-                                font.pixelSize: 16
-                                color: Theme.bg
-                            }
-
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Play All"
-                                font.pixelSize: 11
-                                font.weight: Font.DemiBold
-                                color: Theme.bg
-                            }
-                        }
-
-                        MouseArea {
-                            id: playRelMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                Sfx.tap("click");
-                                root.playAll(false);
-                            }
-                        }
+                    // Primary CTA: Play All
+                    TmusHeroPill {
+                        primary: true
+                        icon: "play_arrow"
+                        label: "Play All"
+                        enabled: root.hasPlayableTracks
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        tooltip: "Play all tracks"
+                        onClicked: root.playAll(false)
                     }
 
                     // Shuffle pill
                     TmusHeroPill {
                         icon: "shuffle"
                         label: root.compact ? "" : "Shuffle"
+                        enabled: root.hasPlayableTracks
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Shuffle tracks"
                         onClicked: root.playAll(true)
                     }
 
@@ -485,8 +531,10 @@ Item {
                     TmusHeroPill {
                         icon: "radio"
                         label: root.compact ? "" : "Radio"
+                        enabled: root.hasPlayableTracks
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Start radio"
                         onClicked: root.startRadio()
                     }
 
@@ -497,6 +545,7 @@ Item {
                         active: root.localFilterOpen
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Filter tracks"
                         onClicked: root.filterToggleClicked()
                     }
 
@@ -506,6 +555,7 @@ Item {
                         label: ""
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Copy link"
                         onClicked: root.copyLinkClicked()
                     }
                 }
@@ -532,6 +582,9 @@ Item {
 
                 Label {
                     anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(implicitWidth, root.width - 36)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
                     text: root.errorText.length > 0
                         ? root.errorText
                         : (root.localFilterOpen && root.localFilterText.trim().length > 0 ? "No matching tracks" : "No tracks in this release")
@@ -545,9 +598,9 @@ Item {
                     width: relRetryLbl.implicitWidth + 22
                     height: 28
                     radius: 14
-                    color: Qt.alpha(Theme.accent, 0.16)
+                    color: Qt.alpha(Theme.accent, relRetryMouse.pressed ? 0.30 : (relRetryMouse.containsMouse ? 0.24 : 0.16))
                     border.width: 1
-                    border.color: Qt.alpha(Theme.accent, 0.35)
+                    border.color: Qt.alpha(Theme.accent, relRetryMouse.containsMouse ? 0.55 : 0.35)
 
                     Label {
                         id: relRetryLbl
@@ -559,9 +612,14 @@ Item {
                     }
 
                     MouseArea {
+                        id: relRetryMouse
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.retryRequested()
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.retryRequested();
+                        }
                     }
                 }
             }
@@ -574,7 +632,7 @@ Item {
                 z: 3
                 color: Qt.alpha(Theme.text, 0.10)
                 opacity: releaseList.count > 0 && !releaseList.atYBeginning ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 140 } }
+                Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
             }
             Rectangle {
                 anchors.bottom: parent.bottom
@@ -583,28 +641,35 @@ Item {
                 z: 3
                 color: Qt.alpha(Theme.text, 0.10)
                 opacity: releaseList.count > 0 && !releaseList.atYEnd ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 140 } }
+                Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
             }
 
             ListView {
                 id: releaseList
 
                 anchors.fill: parent
-                anchors.rightMargin: 8
+                anchors.rightMargin: relBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                 visible: root.displayedRows.length > 0
                 clip: true
                 spacing: 2
                 boundsBehavior: Flickable.StopAtBounds
                 model: root.displayedRows.length
-                onCountChanged: root.applyPendingScroll()
-                onHeightChanged: root.applyPendingScroll()
+                onVisibleChanged: if (visible) root.applyPendingScroll()
+                onCountChanged: {
+                    root.applyPendingScroll();
+                    root.maybeTriggerShortPageLoadMore();
+                }
+                onHeightChanged: {
+                    root.applyPendingScroll();
+                    root.maybeTriggerShortPageLoadMore();
+                }
+                onContentHeightChanged: {
+                    root.applyPendingScroll();
+                    root.maybeTriggerShortPageLoadMore();
+                }
                 onAtYEndChanged: {
-                    if (atYEnd && root.visible && count > 0 && !root.localFilterOpen && root.hasMore && !root.loading && !root.loadingMore) {
-                        Qt.callLater(() => {
-                            if (releaseList.atYEnd && root.visible && releaseList.count > 0 && !root.localFilterOpen && root.hasMore && !root.loading && !root.loadingMore)
-                                root.loadMore();
-                        });
-                    }
+                    if (atYEnd)
+                        root.maybeTriggerShortPageLoadMore();
                 }
 
                 QQC.ScrollBar.vertical: QQC.ScrollBar {
@@ -617,7 +682,7 @@ Item {
                     width: 6
                     policy: releaseList.contentHeight > releaseList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
                     opacity: hovered || pressed || releaseList.moving ? 0.72 : 0
-                    Behavior on opacity { NumberAnimation { duration: 150 } }
+                    Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
                     background: null
                     contentItem: Rectangle {
                         implicitWidth: 4
@@ -656,20 +721,53 @@ Item {
                     onLikeClicked: root.trackLike(tr)
                     onContextMenuRequested: (lx, ly) => {
                         const p = mapToItem(root, lx, ly);
-                        root.trackContextMenu(tr, rowObj.origIndex, p.x, p.y);
+                        root.trackContextMenu(tr, index, rowObj.origIndex, p.x, p.y);
                     }
                 }
 
                 footer: Item {
+                    readonly property bool showBtn: root.hasMore && !root.loadingMore && !root.localFilterOpen
                     width: releaseList.width
-                    height: root.loadingMore ? 34 : 0
-                    visible: root.loadingMore
+                    height: root.loadingMore || showBtn ? 36 : 0
+                    visible: root.loadingMore || showBtn
 
                     Label {
+                        visible: root.loadingMore
                         anchors.centerIn: parent
                         text: "Loading next tracks…"
                         font.pixelSize: 12
                         color: Theme.subtext
+                    }
+
+                    Rectangle {
+                        visible: parent.showBtn
+                        anchors.centerIn: parent
+                        height: 24
+                        width: relMoreLbl.implicitWidth + 18
+                        radius: 12
+                        color: Qt.alpha(Theme.text, relMoreMouse.containsMouse ? 0.14 : 0.07)
+                        border.width: 1
+                        border.color: Qt.alpha(Theme.text, 0.12)
+
+                        Label {
+                            id: relMoreLbl
+                            anchors.centerIn: parent
+                            text: "Load more tracks"
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                            color: Theme.subtext
+                        }
+
+                        MouseArea {
+                            id: relMoreMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                Sfx.tap("click");
+                                root.loadMore();
+                            }
+                        }
                     }
                 }
             }

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import qs.config
 import qs.components
 import qs.services
@@ -10,32 +11,64 @@ Rectangle {
     property string icon: ""
     property string label: ""
     property bool active: false
+    property bool primary: false
     property bool compact: false
     property bool reducedMotion: false
+    property string tooltip: ""
 
     signal clicked
 
+    activeFocusOnTab: enabled
     height: compact ? 26 : 29
-    width: label.length > 0 ? (row.implicitWidth + 18) : height
+    width: label.length > 0 ? (row.implicitWidth + (primary ? 22 : 18)) : height
     radius: height / 2
-    color: root.active
-        ? Qt.alpha(Theme.accent, 0.20)
-        : Qt.alpha(Theme.text, mouse.pressed ? 0.18 : mouse.containsMouse ? 0.14 : 0.08)
-    border.width: 1
-    border.color: root.active ? Qt.alpha(Theme.accent, 0.45) : Qt.alpha(Theme.text, 0.10)
-    scale: mouse.pressed && !root.reducedMotion ? 0.97 : 1
-    Behavior on scale { NumberAnimation { duration: 90 } }
+    opacity: enabled ? 1.0 : 0.42
+    color: root.primary
+        ? (mouse.pressed && root.enabled
+            ? Qt.darker(Theme.accent, 1.15)
+            : (mouse.containsMouse && root.enabled ? Qt.lighter(Theme.accent, 1.08) : Theme.accent))
+        : (root.active
+            ? Qt.alpha(Theme.accent, mouse.pressed && root.enabled ? 0.28 : (mouse.containsMouse && root.enabled ? 0.25 : 0.20))
+            : Qt.alpha(Theme.text, mouse.pressed && root.enabled ? 0.18 : (mouse.containsMouse && root.enabled ? 0.14 : 0.08)))
+    border.width: root.activeFocus ? 1.5 : (root.primary ? 0 : 1)
+    border.color: root.activeFocus
+        ? Theme.accent
+        : (root.active ? Qt.alpha(Theme.accent, 0.45) : Qt.alpha(Theme.text, 0.10))
+    scale: mouse.pressed && root.enabled && !root.reducedMotion ? 0.97 : 1
+
+    Behavior on opacity {
+        enabled: !root.reducedMotion
+        NumberAnimation { duration: 120 }
+    }
+    Behavior on color {
+        enabled: !root.reducedMotion
+        ColorAnimation { duration: 120 }
+    }
+    Behavior on scale {
+        enabled: !root.reducedMotion
+        NumberAnimation { duration: 90 }
+    }
+
+    Keys.onPressed: event => {
+        if (!root.enabled)
+            return;
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+            event.accepted = true;
+            Sfx.tap("click");
+            root.clicked();
+        }
+    }
 
     Row {
         id: row
         anchors.centerIn: parent
-        spacing: 5
+        spacing: root.primary ? 6 : 5
 
         Icon {
             anchors.verticalCenter: parent.verticalCenter
             text: root.icon
-            font.pixelSize: 15
-            color: root.active ? Theme.accent : Theme.text
+            font.pixelSize: root.primary ? 16 : 15
+            color: root.primary ? Theme.bg : (root.active ? Theme.accent : Theme.text)
         }
 
         Label {
@@ -43,19 +76,45 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             text: root.label
             font.pixelSize: 11
-            font.weight: Font.Medium
-            color: root.active ? Theme.accent : Theme.text
+            font.weight: root.primary ? Font.DemiBold : Font.Medium
+            color: root.primary ? Theme.bg : (root.active ? Theme.accent : Theme.text)
         }
     }
 
     MouseArea {
         id: mouse
         anchors.fill: parent
+        enabled: root.enabled
         hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
+        cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: {
             Sfx.tap("click");
             root.clicked();
+        }
+    }
+
+    QQC.ToolTip {
+        id: tip
+        visible: root.tooltip.length > 0 && root.enabled && mouse.containsMouse && !mouse.pressed
+        delay: 450
+        timeout: 3500
+        text: root.tooltip
+        leftPadding: 8
+        rightPadding: 8
+        topPadding: 4
+        bottomPadding: 4
+
+        contentItem: Label {
+            text: tip.text
+            font.pixelSize: 11
+            font.weight: Font.Medium
+            color: Theme.text
+        }
+        background: Rectangle {
+            radius: 6
+            color: Theme.bg
+            border.width: 1
+            border.color: Qt.alpha(Theme.text, 0.16)
         }
     }
 }

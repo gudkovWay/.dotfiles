@@ -12,7 +12,17 @@ Item {
     property var hints: [] // [{ key: "Enter", label: "play" }]
     property string statusNote: ""
 
-    visible: shown && (hints.length > 0 || statusNote.length > 0)
+    readonly property var visibleHints: {
+        const list = root.hints ?? [];
+        if (!root.compact || list.length <= 4)
+            return list;
+        const last = list[list.length - 1];
+        if (last && String(last.key || "").toLowerCase() === "esc")
+            return list.slice(0, 3).concat([last]);
+        return list.slice(0, 4);
+    }
+
+    visible: shown && (visibleHints.length > 0 || statusNote.length > 0)
     implicitHeight: visible ? 30 : 0
 
     Rectangle {
@@ -36,7 +46,7 @@ Item {
         spacing: root.compact ? 8 : 12
 
         Repeater {
-            model: root.compact ? root.hints.slice(0, 4) : root.hints
+            model: root.visibleHints
 
             Row {
                 required property var modelData

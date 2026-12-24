@@ -6,10 +6,10 @@ import qs.components
 import qs.services
 
 // Upgraded Artist Profile View:
-// - Cross-provider bridge pill ("On SC ↗" / "On YTM ↗") + Share Link button in Hero
+// - Cross-provider bridge pill ("On SC ↗" / "On YTM ↗") + Local Filter + Share Link in Hero
 // - Provider-adaptive sub-tabs: YTM (Top Tracks | Releases | Related) vs SC (Tracks | Reposts & Likes | Releases | Related)
-// - YTM Releases kind filter chips (All | Albums | Singles & EPs | Playlists)
-// - Local filter support on Top Tracks, reliable scroll restore, auto-hide idle scrollbars
+// - Dynamic YTM/SC Releases kind filter chips (only non-empty kinds with counts)
+// - Reliable scroll restore across all 4 sub-views, auto-hide scrollbars + edge hairlines on all tabs
 Item {
     id: root
 
@@ -34,11 +34,14 @@ Item {
     property bool scFeedLoading: false
     property string scFeedError: ""
 
-    // YTM Releases kind sub-filter: "all" | "album" | "single" | "playlist"
+    // Releases kind sub-filter: "all" | "album" | "single" | "playlist" (bound from TmusView frame state)
     property string releaseKindFilter: "all"
 
     signal subTabSelected(int tab)
     signal scFeedKindSelected(string kind)
+    signal scFeedRetryRequested()
+    signal releaseKindFilterSelected(string kind)
+    signal filterToggleClicked()
     signal playAll(bool shuffle)
     signal startRadio()
     signal crossProviderClicked()
@@ -50,19 +53,30 @@ Item {
     signal trackQueueNext(var track)
     signal trackRadio(var track)
     signal trackLike(var track)
-    signal trackContextMenu(var track, int index, real gx, real gy)
+    signal trackContextMenu(var track, int displayIndex, int origIndex, real gx, real gy)
     signal releaseActivated(var release)
     signal relatedActivated(var artist)
     signal loadMore()
     signal rowHovered(Item item, real x, real y, int index)
     signal retryRequested()
 
+    property string _lastProfileKey: ""
+
     readonly property string artistProvider: profile?.id?.provider ?? ""
     readonly property bool isSoundCloud: artistProvider === "soundcloud"
     readonly property string providerTag: artistProvider === "ytmusic" ? "YTM" : artistProvider === "soundcloud" ? "SC" : ""
-    readonly property color providerColor: artistProvider === "ytmusic" ? "#ff5c5c" : artistProvider === "soundcloud" ? "#ff8533" : Theme.subtext
-    readonly property string otherProviderTag: isSoundCloud ? "On YTM ↗" : "On SC ↗"
-    readonly property color otherProviderColor: isSoundCloud ? "#ff5c5c" : "#ff8533"
+    readonly property color providerColor: artistProvider === "ytmusic"
+        ? (Theme.light ? "#c92a2a" : "#ff5c5c")
+        : artistProvider === "soundcloud"
+            ? (Theme.light ? "#c2410c" : "#ff8533")
+            : Theme.subtext
+    readonly property bool narrowHero: compact || width < 520
+    readonly property string otherProviderTag: isSoundCloud
+        ? (narrowHero ? "YTM↗" : "On YTM ↗")
+        : (narrowHero ? "SC↗" : "On SC ↗")
+    readonly property color otherProviderColor: isSoundCloud
+        ? (Theme.light ? "#c92a2a" : "#ff5c5c")
+        : (Theme.light ? "#c2410c" : "#ff8533")
 
     // Tab semantic indices (adaptive: YTM has 3 tabs, SC has 4 tabs!)
     readonly property int tabCount: isSoundCloud ? 4 : 3
@@ -75,21 +89,38 @@ Item {
     readonly property var allReleases: profile?.releases ?? []
     readonly property var relatedArtists: profile?.related_artists ?? []
     readonly property bool hasMoreTracks: !!(profile?.tracks_next)
+    readonly property bool hasPlayableTracks: !loading && topTracks.length > 0
     readonly property int gridColumns: compact ? 1 : 2
     readonly property string avatarUrl: profile?.avatar_url ?? ""
     readonly property string bannerUrl: profile?.banner_url ?? ""
+    readonly property string descriptionText: String(profile?.description ?? "").replace(/\s+/g, " ").trim()
+    readonly property string subtitleText: {
+        const sub = String(profile?.subtitle ?? "").trim();
+        if (sub.length > 0) return sub;
+        return descriptionText;
+    }
     readonly property int numberWidth: Math.max(22, String(Math.max(1, topTracks.length)).length * 9 + 4)
+    readonly property int scFeedNumberWidth: Math.max(22, String(Math.max(1, scFeedTracks.length)).length * 9 + 4)
 
-    // Detect if Releases has mixed kinds & > 6 items -> show kind filter chips
-    readonly property bool showReleaseFilters: {
-        if (allReleases.length <= 6) return false;
-        const kinds = {};
+    // Dynamically build kind filter chips ONLY for non-empty kinds (with counts)
+    readonly property var releaseKindChips: {
+        const counts = { album: 0, single: 0, playlist: 0 };
         for (let i = 0; i < allReleases.length; ++i) {
             const k = (allReleases[i]?.kind ?? "album").toString().toLowerCase();
-            kinds[k === "ep" ? "single" : k] = true;
+            if (k === "single" || k === "ep") counts.single++;
+            else if (k === "playlist") counts.playlist++;
+            else counts.album++;
         }
-        return Object.keys(kinds).length >= 2;
+        const present = [];
+        if (counts.album > 0) present.push({ id: "album", label: "Albums", count: counts.album });
+        if (counts.single > 0) present.push({ id: "single", label: "Singles & EPs", count: counts.single });
+        if (counts.playlist > 0) present.push({ id: "playlist", label: "Playlists", count: counts.playlist });
+        if (present.length < 2)
+            return [];
+        return [{ id: "all", label: "All", count: allReleases.length }].concat(present);
     }
+
+    readonly property bool showReleaseFilters: allReleases.length > 6 && releaseKindChips.length >= 3
 
     readonly property var filteredReleases: {
         if (releaseKindFilter === "all" || !showReleaseFilters)
@@ -132,6 +163,21 @@ Item {
     }
 
     property real pendingScrollOffset: -1
+
+    function maybeTriggerShortPageLoadMore() {
+        if (!root.visible || root.subTab !== root.tabTracks || !tracksList.visible || tracksList.count <= 0 || tracksList.height <= 0)
+            return;
+        if (!root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore
+                && (tracksList.atYEnd || tracksList.contentHeight <= tracksList.height)) {
+            Qt.callLater(() => {
+                if (root.visible && root.subTab === root.tabTracks && tracksList.visible && tracksList.count > 0
+                        && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore
+                        && (tracksList.atYEnd || tracksList.contentHeight <= tracksList.height)) {
+                    root.loadMore();
+                }
+            });
+        }
+    }
 
     function itemCountForTab(t) {
         if (t === tabTracks) return displayedTopTracks.length;
@@ -176,6 +222,8 @@ Item {
     }
 
     function currentScrollOffset() {
+        if (pendingScrollOffset >= 0)
+            return pendingScrollOffset;
         if (subTab === tabTracks) return Math.max(0, tracksList.contentY - tracksList.originY);
         if (subTab === tabScFeed) return Math.max(0, scFeedList.contentY - scFeedList.originY);
         if (subTab === tabReleases) return Math.max(0, releasesGrid.contentY - releasesGrid.originY);
@@ -183,13 +231,23 @@ Item {
     }
 
     function applyPendingScroll() {
-        if (pendingScrollOffset < 0)
+        if (pendingScrollOffset < 0 || !root.visible)
             return;
+        const isList = (subTab === tabTracks || subTab === tabScFeed);
         const view = subTab === tabTracks ? tracksList
             : subTab === tabScFeed ? scFeedList
             : subTab === tabReleases ? releasesGrid
             : relatedGrid;
-        if (!view || view.count <= 0 || view.height <= 0)
+        if (!view || !view.visible || view.count <= 0 || view.height <= 0 || view.contentHeight <= 0)
+            return;
+        const estContentH = isList
+            ? Math.max(0, view.count * ((root.compact ? 46 : 52) + 2) - 2)
+            : (Math.ceil(view.count / Math.max(1, root.gridColumns)) * view.cellHeight);
+        const neededH = pendingScrollOffset > 0
+            ? Math.min(estContentH, pendingScrollOffset + view.height)
+            : 0;
+        if (pendingScrollOffset > 0 && ((view.contentHeight <= view.height && estContentH > view.height)
+                || view.contentHeight + 4 < neededH))
             return;
         const maxOff = Math.max(0, view.contentHeight - view.height);
         view.contentY = view.originY + Math.min(pendingScrollOffset, maxOff);
@@ -201,10 +259,20 @@ Item {
         Qt.callLater(applyPendingScroll);
     }
 
-    onProfileChanged: releaseKindFilter = "all"
+    onVisibleChanged: if (visible) Qt.callLater(applyPendingScroll)
+    onSubTabChanged: if (pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
+    onProfileChanged: {
+        const k = Tmus.keyOf(profile?.id);
+        if (k !== _lastProfileKey) {
+            _lastProfileKey = k;
+            if (releaseKindFilter !== "all")
+                releaseKindFilterSelected("all");
+        }
+    }
     onAvatarUrlChanged: if (avatarUrl) Art.fetch(avatarUrl)
     onBannerUrlChanged: if (bannerUrl) Art.fetch(bannerUrl)
     Component.onCompleted: {
+        _lastProfileKey = Tmus.keyOf(profile?.id);
         if (avatarUrl) Art.fetch(avatarUrl);
         if (bannerUrl) Art.fetch(bannerUrl);
     }
@@ -258,9 +326,9 @@ Item {
                     width: retryLbl.implicitWidth + 24
                     height: 30
                     radius: 15
-                    color: Qt.alpha(Theme.accent, retryMouse.containsMouse ? 0.25 : 0.16)
+                    color: Qt.alpha(Theme.accent, retryMouse.pressed ? 0.30 : (retryMouse.containsMouse ? 0.25 : 0.16))
                     border.width: 1
-                    border.color: Qt.alpha(Theme.accent, 0.4)
+                    border.color: Qt.alpha(Theme.accent, retryMouse.containsMouse ? 0.55 : 0.4)
 
                     Label {
                         id: retryLbl
@@ -276,7 +344,10 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.retryRequested()
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.retryRequested();
+                        }
                     }
                 }
             }
@@ -409,90 +480,116 @@ Item {
                     }
                 }
 
-                Label {
-                    visible: text.length > 0
+                Item {
+                    visible: root.subtitleText.length > 0
                     width: parent.width
-                    text: root.profile?.subtitle ?? ""
-                    font.pixelSize: 12
-                    font.weight: Font.Normal
-                    color: Theme.subtext
-                    elide: Text.ElideRight
+                    height: subMetaLbl.implicitHeight
+
+                    Label {
+                        id: subMetaLbl
+                        width: parent.width
+                        text: root.subtitleText
+                        font.pixelSize: 12
+                        font.weight: Font.Normal
+                        color: Theme.subtext
+                        elide: Text.ElideRight
+                    }
+
+                    MouseArea {
+                        id: bioHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                    }
+
+                    QQC.ToolTip {
+                        id: bioTip
+                        visible: root.descriptionText.length > 0 && bioHover.containsMouse
+                        delay: 450
+                        timeout: 6000
+                        text: root.descriptionText.length > 260
+                            ? (root.descriptionText.slice(0, 260) + "…")
+                            : root.descriptionText
+                        leftPadding: 10
+                        rightPadding: 10
+                        topPadding: 6
+                        bottomPadding: 6
+
+                        contentItem: Label {
+                            width: Math.min(implicitWidth, 340)
+                            wrapMode: Text.WordWrap
+                            text: bioTip.text
+                            font.pixelSize: 11
+                            font.weight: Font.Normal
+                            color: Theme.text
+                        }
+                        background: Rectangle {
+                            radius: 8
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.text, 0.16)
+                        }
+                    }
                 }
 
-                // Action Pills: Play All | Radio | Shuffle | On SC/YTM ↗ | Copy Link
+                // Action Pills: Play All | Radio | Shuffle | Filter | On SC/YTM ↗ | Copy Link
                 Row {
                     spacing: 6
 
-                    Rectangle {
-                        height: root.compact ? 26 : 29
-                        width: playAllRow.implicitWidth + 22
-                        radius: height / 2
-                        color: playAllMouse.pressed
-                            ? Qt.darker(Theme.accent, 1.15)
-                            : (playAllMouse.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
-                        scale: playAllMouse.pressed && !root.reducedMotion ? 0.97 : 1
-                        Behavior on scale { NumberAnimation { duration: 90 } }
-
-                        Row {
-                            id: playAllRow
-                            anchors.centerIn: parent
-                            spacing: 6
-
-                            Icon {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "play_arrow"
-                                font.pixelSize: 16
-                                color: Theme.bg
-                            }
-
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Play All"
-                                font.pixelSize: 11
-                                font.weight: Font.DemiBold
-                                color: Theme.bg
-                            }
-                        }
-
-                        MouseArea {
-                            id: playAllMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                Sfx.tap("click");
-                                root.playAll(false);
-                            }
-                        }
+                    TmusHeroPill {
+                        primary: true
+                        icon: "play_arrow"
+                        label: "Play All"
+                        enabled: root.hasPlayableTracks
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        tooltip: "Play top tracks"
+                        onClicked: root.playAll(false)
                     }
 
                     TmusHeroPill {
                         icon: "radio"
-                        label: "Radio"
+                        label: root.narrowHero ? "" : "Radio"
+                        enabled: root.hasPlayableTracks || !!(root.profile?.radio_seed)
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Start artist radio"
                         onClicked: root.startRadio()
                     }
 
                     TmusHeroPill {
                         icon: "shuffle"
-                        label: root.compact ? "" : "Shuffle"
+                        label: root.narrowHero ? "" : "Shuffle"
+                        enabled: root.hasPlayableTracks
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Shuffle top tracks"
                         onClicked: root.playAll(true)
                     }
 
-                    // Cross-provider Bridge Pill ("On SC ↗" / "On YTM ↗")
+                    // Local Filter toggle pill (Top Tracks tab)
+                    TmusHeroPill {
+                        visible: root.subTab === root.tabTracks
+                        icon: "filter_list"
+                        label: ""
+                        active: root.localFilterOpen
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        tooltip: "Filter top tracks"
+                        onClicked: root.filterToggleClicked()
+                    }
+
+                    // Cross-provider Bridge Pill ("On SC ↗" / "SC↗" / "On YTM ↗" / "YTM↗")
                     Rectangle {
-                        visible: root.artistProvider.length > 0 && !root.compact
-                        height: 29
-                        width: bridgeRow.implicitWidth + 18
+                        visible: root.artistProvider.length > 0
+                        height: root.compact ? 26 : 29
+                        width: bridgeRow.implicitWidth + (root.narrowHero ? 14 : 18)
                         radius: height / 2
-                        color: Qt.alpha(Theme.bg, bridgeMouse.containsMouse ? 0.80 : 0.56)
+                        color: Qt.alpha(Theme.bg, bridgeMouse.pressed ? 0.90 : (bridgeMouse.containsMouse ? 0.80 : 0.56))
                         border.width: 1
                         border.color: Qt.alpha(root.otherProviderColor, bridgeMouse.containsMouse ? 0.72 : 0.45)
                         scale: bridgeMouse.pressed && !root.reducedMotion ? 0.97 : 1
-                        Behavior on scale { NumberAnimation { duration: 90 } }
+                        Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 90 } }
 
                         Row {
                             id: bridgeRow
@@ -526,6 +623,17 @@ Item {
                                 root.crossProviderClicked();
                             }
                         }
+
+                        QQC.ToolTip {
+                            id: bridgeTip
+                            visible: bridgeMouse.containsMouse && !bridgeMouse.pressed
+                            delay: 450
+                            timeout: 3500
+                            text: "Open on " + (root.isSoundCloud ? "YouTube Music" : "SoundCloud")
+                            leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                            contentItem: Label { text: bridgeTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                            background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                        }
                     }
 
                     // Copy shareable YTM / SC link button
@@ -534,6 +642,7 @@ Item {
                         label: ""
                         compact: root.compact
                         reducedMotion: root.reducedMotion
+                        tooltip: "Copy artist link"
                         onClicked: root.copyLinkClicked()
                     }
                 }
@@ -671,7 +780,7 @@ Item {
                     z: 3
                     color: Qt.alpha(Theme.text, 0.10)
                     opacity: tracksList.count > 0 && !tracksList.atYBeginning ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 140 } }
+                    Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
                 }
                 Rectangle {
                     anchors.bottom: parent.bottom
@@ -680,27 +789,34 @@ Item {
                     z: 3
                     color: Qt.alpha(Theme.text, 0.10)
                     opacity: tracksList.count > 0 && !tracksList.atYEnd ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 140 } }
+                    Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
                 }
 
                 ListView {
                     id: tracksList
 
                     anchors.fill: parent
-                    anchors.rightMargin: 8
+                    anchors.rightMargin: trackBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                     clip: true
                     spacing: 2
                     boundsBehavior: Flickable.StopAtBounds
                     model: root.displayedTopTracks.length
-                    onCountChanged: root.applyPendingScroll()
-                    onHeightChanged: root.applyPendingScroll()
+                    onVisibleChanged: if (visible) root.applyPendingScroll()
+                    onCountChanged: {
+                        root.applyPendingScroll();
+                        root.maybeTriggerShortPageLoadMore();
+                    }
+                    onHeightChanged: {
+                        root.applyPendingScroll();
+                        root.maybeTriggerShortPageLoadMore();
+                    }
+                    onContentHeightChanged: {
+                        root.applyPendingScroll();
+                        root.maybeTriggerShortPageLoadMore();
+                    }
                     onAtYEndChanged: {
-                        if (atYEnd && root.visible && count > 0 && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore) {
-                            Qt.callLater(() => {
-                                if (tracksList.atYEnd && root.visible && tracksList.count > 0 && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore)
-                                    root.loadMore();
-                            });
-                        }
+                        if (atYEnd)
+                            root.maybeTriggerShortPageLoadMore();
                     }
 
                     QQC.ScrollBar.vertical: QQC.ScrollBar {
@@ -713,7 +829,7 @@ Item {
                         width: 6
                         policy: tracksList.contentHeight > tracksList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
                         opacity: hovered || pressed || tracksList.moving ? 0.72 : 0
-                        Behavior on opacity { NumberAnimation { duration: 150 } }
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -754,20 +870,53 @@ Item {
                         onLikeClicked: root.trackLike(tr)
                         onContextMenuRequested: (lx, ly) => {
                             const p = mapToItem(root, lx, ly);
-                            root.trackContextMenu(tr, rowObj.origIndex, p.x, p.y);
+                            root.trackContextMenu(tr, index, rowObj.origIndex, p.x, p.y);
                         }
                     }
 
                     footer: Item {
+                        readonly property bool showBtn: root.hasMoreTracks && !root.loadingMore && !root.localFilterOpen
                         width: tracksList.width
-                        height: root.loadingMore ? 34 : 0
-                        visible: root.loadingMore
+                        height: root.loadingMore || showBtn ? 36 : 0
+                        visible: root.loadingMore || showBtn
 
                         Label {
+                            visible: root.loadingMore
                             anchors.centerIn: parent
                             text: "Loading more tracks…"
                             font.pixelSize: 12
                             color: Theme.subtext
+                        }
+
+                        Rectangle {
+                            visible: parent.showBtn
+                            anchors.centerIn: parent
+                            height: 24
+                            width: moreTracksLbl.implicitWidth + 18
+                            radius: 12
+                            color: Qt.alpha(Theme.text, moreTracksMouse.containsMouse ? 0.14 : 0.07)
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.text, 0.12)
+
+                            Label {
+                                id: moreTracksLbl
+                                anchors.centerIn: parent
+                                text: "Load more tracks"
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                color: Theme.subtext
+                            }
+
+                            MouseArea {
+                                id: moreTracksMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.loadMore();
+                                }
+                            }
                         }
                     }
                 }
@@ -849,25 +998,105 @@ Item {
                         reducedMotion: root.reducedMotion
                     }
 
-                    Label {
+                    Column {
                         anchors.centerIn: parent
                         visible: !root.scFeedLoading && root.scFeedTracks.length === 0
-                        text: root.scFeedError.length > 0 ? root.scFeedError : ("No " + root.scFeedKind + " found")
-                        font.pixelSize: 13
-                        color: root.scFeedError.length > 0 ? Theme.urgent : Theme.subtext
+                        spacing: 8
+
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: Math.min(implicitWidth, root.width - 36)
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            text: root.scFeedError.length > 0 ? root.scFeedError : ("No " + root.scFeedKind + " found")
+                            font.pixelSize: 13
+                            color: root.scFeedError.length > 0 ? Theme.urgent : Theme.subtext
+                        }
+
+                        Rectangle {
+                            visible: root.scFeedError.length > 0
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: scRetryLbl.implicitWidth + 22
+                            height: 28
+                            radius: 14
+                            color: Qt.alpha(Theme.accent, scRetryMouse.pressed ? 0.30 : (scRetryMouse.containsMouse ? 0.24 : 0.16))
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.accent, scRetryMouse.containsMouse ? 0.55 : 0.35)
+
+                            Label {
+                                id: scRetryLbl
+                                anchors.centerIn: parent
+                                text: "Retry"
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                color: Theme.accent
+                            }
+
+                            MouseArea {
+                                id: scRetryMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.scFeedRetryRequested();
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.top: parent.top
+                        width: parent.width
+                        height: 1
+                        z: 3
+                        color: Qt.alpha(Theme.text, 0.10)
+                        opacity: scFeedList.count > 0 && !scFeedList.atYBeginning ? 1 : 0
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        z: 3
+                        color: Qt.alpha(Theme.text, 0.10)
+                        opacity: scFeedList.count > 0 && !scFeedList.atYEnd ? 1 : 0
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
                     }
 
                     ListView {
                         id: scFeedList
 
                         anchors.fill: parent
-                        anchors.rightMargin: 8
+                        anchors.rightMargin: scFeedBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                         visible: root.scFeedTracks.length > 0
                         clip: true
                         spacing: 2
                         boundsBehavior: Flickable.StopAtBounds
                         model: root.scFeedTracks.length
+                        onVisibleChanged: if (visible) root.applyPendingScroll()
                         onCountChanged: root.applyPendingScroll()
+                        onHeightChanged: root.applyPendingScroll()
+                        onContentHeightChanged: root.applyPendingScroll()
+
+                        QQC.ScrollBar.vertical: QQC.ScrollBar {
+                            id: scFeedBar
+                            parent: scFeedList.parent
+                            z: 2
+                            x: scFeedList.parent.width - width
+                            y: 4
+                            height: scFeedList.height - 8
+                            width: 6
+                            policy: scFeedList.contentHeight > scFeedList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+                            opacity: hovered || pressed || scFeedList.moving ? 0.72 : 0
+                            Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                            background: null
+                            contentItem: Rectangle {
+                                implicitWidth: 4
+                                radius: 2
+                                color: scFeedBar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, scFeedBar.hovered ? 0.75 : 0.48)
+                            }
+                        }
 
                         delegate: TmusTrackRow {
                             required property int index
@@ -876,7 +1105,7 @@ Item {
 
                             width: scFeedList.width
                             rowHeight: root.compact ? 46 : 52
-                            numberWidth: root.numberWidth
+                            numberWidth: root.scFeedNumberWidth
                             entry: tr
                             rowIndex: index
                             selected: root.subTab === root.tabScFeed && index === root.cursor
@@ -900,50 +1129,58 @@ Item {
                             onLikeClicked: root.trackLike(tr)
                             onContextMenuRequested: (lx, ly) => {
                                 const p = mapToItem(root, lx, ly);
-                                root.trackContextMenu(tr, index, p.x, p.y);
+                                root.trackContextMenu(tr, index, index, p.x, p.y);
                             }
                         }
                     }
                 }
             }
 
-            // TAB: Releases (Albums / Singles / EPs / Playlists) + Kind Filter Chips
+            // TAB: Releases (Albums / Singles / EPs / Playlists) + Dynamic Non-Empty Kind Filter Chips
             Column {
                 anchors.fill: parent
                 visible: root.subTab === root.tabReleases
                 spacing: 6
 
-                // Kind filter chips when >6 releases & mixed kinds
+                // Kind filter chips when >6 releases & >=2 non-empty kinds
                 Row {
                     visible: root.showReleaseFilters
                     spacing: 6
 
                     Repeater {
-                        model: [
-                            { id: "all", label: "All" },
-                            { id: "album", label: "Albums" },
-                            { id: "single", label: "Singles & EPs" },
-                            { id: "playlist", label: "Playlists" }
-                        ]
+                        model: root.releaseKindChips
 
                         Rectangle {
                             required property var modelData
                             readonly property bool active: root.releaseKindFilter === modelData.id
 
                             height: 22
-                            width: rfLbl.implicitWidth + 14
+                            width: rfRow.implicitWidth + 14
                             radius: 6
                             color: active ? Qt.alpha(Theme.accent, 0.18) : Qt.alpha(Theme.text, rfMouse.containsMouse ? 0.10 : 0.05)
                             border.width: 1
                             border.color: active ? Qt.alpha(Theme.accent, 0.42) : Qt.alpha(Theme.text, 0.07)
 
-                            Label {
-                                id: rfLbl
+                            Row {
+                                id: rfRow
                                 anchors.centerIn: parent
-                                text: modelData.label
-                                font.pixelSize: 10
-                                font.weight: active ? Font.DemiBold : Font.Medium
-                                color: active ? Theme.accent : Theme.subtext
+                                spacing: 4
+
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.label
+                                    font.pixelSize: 10
+                                    font.weight: active ? Font.DemiBold : Font.Medium
+                                    color: active ? Theme.accent : Theme.subtext
+                                }
+
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: String(modelData.count)
+                                    font.pixelSize: 9
+                                    font.weight: Font.DemiBold
+                                    color: active ? Qt.alpha(Theme.accent, 0.85) : Qt.alpha(Theme.subtext, 0.72)
+                                }
                             }
 
                             MouseArea {
@@ -953,7 +1190,7 @@ Item {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     Sfx.tap("click");
-                                    root.releaseKindFilter = modelData.id;
+                                    root.releaseKindFilterSelected(modelData.id);
                                 }
                             }
                         }
@@ -972,17 +1209,58 @@ Item {
                         color: Theme.subtext
                     }
 
+                    Rectangle {
+                        anchors.top: parent.top
+                        width: parent.width
+                        height: 1
+                        z: 3
+                        color: Qt.alpha(Theme.text, 0.10)
+                        opacity: releasesGrid.count > 0 && !releasesGrid.atYBeginning ? 1 : 0
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        z: 3
+                        color: Qt.alpha(Theme.text, 0.10)
+                        opacity: releasesGrid.count > 0 && !releasesGrid.atYEnd ? 1 : 0
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
+                    }
+
                     GridView {
                         id: releasesGrid
 
                         anchors.fill: parent
-                        anchors.rightMargin: 8
+                        anchors.rightMargin: releasesBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
                         cellWidth: Math.floor(width / root.gridColumns)
                         cellHeight: root.compact ? 66 : 74
                         model: root.filteredReleases.length
+                        onVisibleChanged: if (visible) root.applyPendingScroll()
                         onCountChanged: root.applyPendingScroll()
+                        onHeightChanged: root.applyPendingScroll()
+                        onContentHeightChanged: root.applyPendingScroll()
+
+                        QQC.ScrollBar.vertical: QQC.ScrollBar {
+                            id: releasesBar
+                            parent: releasesGrid.parent
+                            z: 2
+                            x: releasesGrid.parent.width - width
+                            y: 4
+                            height: releasesGrid.height - 8
+                            width: 6
+                            policy: releasesGrid.contentHeight > releasesGrid.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+                            opacity: hovered || pressed || releasesGrid.moving ? 0.72 : 0
+                            Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                            background: null
+                            contentItem: Rectangle {
+                                implicitWidth: 4
+                                radius: 2
+                                color: releasesBar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, releasesBar.hovered ? 0.75 : 0.48)
+                            }
+                        }
 
                         delegate: Item {
                             id: relCell
@@ -1022,8 +1300,8 @@ Item {
                                     ? Theme.accent
                                     : Qt.alpha(Theme.text, relMouse.containsMouse ? 0.14 : 0.07)
                                 scale: relMouse.pressed && !root.reducedMotion ? 0.985 : 1
-                                Behavior on scale { NumberAnimation { duration: 90 } }
-                                Behavior on color { ColorAnimation { duration: 140 } }
+                                Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 90 } }
+                                Behavior on color { enabled: !root.reducedMotion; ColorAnimation { duration: 140 } }
 
                                 ClippingRectangle {
                                     id: relArt
@@ -1132,17 +1410,58 @@ Item {
                     color: Theme.subtext
                 }
 
+                Rectangle {
+                    anchors.top: parent.top
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: relatedGrid.count > 0 && !relatedGrid.atYBeginning ? 1 : 0
+                    Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1
+                    z: 3
+                    color: Qt.alpha(Theme.text, 0.10)
+                    opacity: relatedGrid.count > 0 && !relatedGrid.atYEnd ? 1 : 0
+                    Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 140 } }
+                }
+
                 GridView {
                     id: relatedGrid
 
                     anchors.fill: parent
-                    anchors.rightMargin: 8
+                    anchors.rightMargin: relatedBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
                     cellWidth: Math.floor(width / root.gridColumns)
                     cellHeight: root.compact ? 58 : 64
                     model: root.relatedArtists.length
+                    onVisibleChanged: if (visible) root.applyPendingScroll()
                     onCountChanged: root.applyPendingScroll()
+                    onHeightChanged: root.applyPendingScroll()
+                    onContentHeightChanged: root.applyPendingScroll()
+
+                    QQC.ScrollBar.vertical: QQC.ScrollBar {
+                        id: relatedBar
+                        parent: relatedGrid.parent
+                        z: 2
+                        x: relatedGrid.parent.width - width
+                        y: 4
+                        height: relatedGrid.height - 8
+                        width: 6
+                        policy: relatedGrid.contentHeight > relatedGrid.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+                        opacity: hovered || pressed || relatedGrid.moving ? 0.72 : 0
+                        Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                        background: null
+                        contentItem: Rectangle {
+                            implicitWidth: 4
+                            radius: 2
+                            color: relatedBar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, relatedBar.hovered ? 0.75 : 0.48)
+                        }
+                    }
 
                     delegate: Item {
                         id: simCell
@@ -1170,7 +1489,7 @@ Item {
                                 ? Theme.accent
                                 : Qt.alpha(Theme.text, simMouse.containsMouse ? 0.14 : 0.07)
                             scale: simMouse.pressed && !root.reducedMotion ? 0.985 : 1
-                            Behavior on scale { NumberAnimation { duration: 90 } }
+                            Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 90 } }
 
                             ClippingRectangle {
                                 id: simAv

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell.Widgets
 import qs.config
 import qs.components
@@ -46,7 +47,11 @@ Item {
         return typeof id === "string" ? id.split(":")[0] : (id.provider ?? "");
     }
     readonly property string providerTag: providerId === "ytmusic" ? "YTM" : providerId === "soundcloud" ? "SC" : providerId === "local" ? "LOC" : ""
-    readonly property color providerColor: providerId === "ytmusic" ? "#ff5c5c" : providerId === "soundcloud" ? "#ff8533" : Theme.subtext
+    readonly property color providerColor: providerId === "ytmusic"
+        ? (Theme.light ? "#c92a2a" : "#ff5c5c")
+        : providerId === "soundcloud"
+            ? (Theme.light ? "#c2410c" : "#ff8533")
+            : Theme.subtext
 
     readonly property var artistRefs: {
         const refs = track ? track.artist_refs : null;
@@ -110,23 +115,41 @@ Item {
         return h > 0 ? (h + ":" + String(m).padStart(2, "0") + ":" + s) : (m + ":" + s);
     }
 
-    readonly property bool isHovered: rowMouse.containsMouse || artistMouse.containsMouse || actionsHover.hovered
-    readonly property bool showHoverActions: selected || isHovered
+    // Root-level HoverHandler covers collabRow, artistMouse, and rightCluster uniformly.
+    // Action cluster visibility is driven strictly by `selected` so two rows NEVER show
+    // duplicate action clusters simultaneously; non-selected hover gets a subtle bg tint only.
+    readonly property bool isHovered: rootHover.hovered
+    readonly property bool showHoverActions: root.selected
 
     height: rowHeight
 
     Component.onCompleted: if (artUrl) Art.fetch(artUrl)
     onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
 
-    // 4-state background surface: idle | selected | playing | playing+selected
+    HoverHandler {
+        id: rootHover
+        onPointChanged: {
+            if (hovered)
+                root.hovered(root, point.position.x, point.position.y);
+        }
+    }
+
+    // Right-click anywhere on the row (including over artist links & action buttons) opens context menu
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        gesturePolicy: TapHandler.WithinBounds
+        onTapped: eventPoint => root.contextMenuRequested(eventPoint.position.x, eventPoint.position.y)
+    }
+
+    // 5-state background surface: idle | hover-only | selected | playing | playing+selected
     Rectangle {
         id: bg
 
         anchors.fill: parent
         radius: 10
         color: root.playing
-            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.22 : 0.12))
-            : Qt.alpha(Theme.text, rowMouse.pressed ? 0.13 : (root.selected ? 0.08 : 0.0))
+            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.22 : (root.isHovered ? 0.17 : 0.12)))
+            : Qt.alpha(Theme.text, rowMouse.pressed ? 0.13 : (root.selected ? 0.08 : (root.isHovered ? 0.04 : 0.0)))
         border.width: root.selected ? 1 : 0
         border.color: root.playing
             ? Qt.alpha(Theme.accent, 0.48)
@@ -162,24 +185,26 @@ Item {
         }
     }
 
-    // Base row MouseArea
+    // Base row MouseArea (left-click activates; clicking already-playing row toggles play/pause)
     MouseArea {
         id: rowMouse
 
         anchors.fill: parent
         hoverEnabled: true
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        acceptedButtons: Qt.LeftButton
         cursorShape: Qt.PointingHandCursor
         onPositionChanged: mouse => root.hovered(rowMouse, mouse.x, mouse.y)
-        onClicked: mouse => {
-            if (mouse.button === Qt.RightButton)
-                root.contextMenuRequested(mouse.x, mouse.y);
-            else
+        onClicked: {
+            if (root.playing) {
+                Sfx.tap("click");
+                Tmus.send(["toggle"]);
+            } else {
                 root.activated();
+            }
         }
     }
 
-    // Left slot: track index | play_arrow | animated 3-bar equalizer
+    // Left slot: track index | play_arrow | animated 3-bar equalizer (uniformly centered)
     Item {
         id: indexSlot
 
@@ -189,7 +214,7 @@ Item {
 
         Label {
             anchors.fill: parent
-            horizontalAlignment: Text.AlignRight
+            horizontalAlignment: Text.AlignHCenter
             visible: !root.playing && !root.selected
             text: root.rowIndex + 1
             font.pixelSize: 12
@@ -207,7 +232,7 @@ Item {
         Icon {
             anchors.centerIn: parent
             visible: root.playing && root.reducedMotion
-            text: "graphic_eq"
+            text: root.isPlayingAudio ? "graphic_eq" : "pause"
             font.pixelSize: 17
             color: Theme.accent
         }
@@ -222,9 +247,9 @@ Item {
 
             Repeater {
                 model: [
-                    { minH: 4, maxH: 13, dur: 460 },
-                    { minH: 5, maxH: 14, dur: 360 },
-                    { minH: 3, maxH: 11, dur: 520 }
+                    { minH: 4, maxH: 13, pausedH: 5, dur: 460 },
+                    { minH: 5, maxH: 14, pausedH: 9, dur: 360 },
+                    { minH: 3, maxH: 11, pausedH: 6, dur: 520 }
                 ]
 
                 Rectangle {
@@ -234,10 +259,10 @@ Item {
                     required property int index
 
                     width: 2.5
-                    height: root.isPlayingAudio ? modelData.minH : 3
+                    height: root.isPlayingAudio ? modelData.minH : modelData.pausedH
                     radius: 1.25
-                    anchors.bottom: parent.bottom
-                    color: Theme.accent
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.isPlayingAudio ? Theme.accent : Qt.alpha(Theme.accent, 0.72)
 
                     SequentialAnimation on height {
                         running: root.playing && root.isPlayingAudio && !root.reducedMotion && root.visible
@@ -325,6 +350,16 @@ Item {
 
         Row {
             id: subRow
+
+            readonly property real prefixW: (glyphMark.visible ? glyphMark.width + 6 : 0) + (provBadge.visible ? provBadge.width + 6 : 0)
+            readonly property real availW: Math.max(0, width - prefixW)
+            readonly property real artistBudget: metaSuffixLbl.visible
+                ? Math.max(Math.min(availW, 96), availW - Math.min(availW * 0.44, metaSuffixLbl.implicitWidth + 6))
+                : availW
+            readonly property real artistUsedW: collabWrap.visible
+                ? (collabWrap.width + 6)
+                : (singleArtistWrap.visible ? (singleArtistWrap.width + 6) : 0)
+
             width: parent.width
             spacing: 6
             clip: true
@@ -339,7 +374,7 @@ Item {
                 color: root.badgeGlyphColor
             }
 
-            // Dark-backed micro provider badge
+            // Contrast-backed micro provider badge
             Rectangle {
                 id: provBadge
 
@@ -348,9 +383,9 @@ Item {
                 width: badgeLabel.implicitWidth + 8
                 height: 15
                 radius: 4
-                color: Qt.alpha(Theme.bg, 0.78)
+                color: Qt.alpha(Theme.bg, 0.82)
                 border.width: 1
-                border.color: Qt.alpha(root.providerColor, root.providerId === "local" ? 0.22 : 0.40)
+                border.color: Qt.alpha(root.providerColor, root.providerId === "local" ? 0.22 : 0.42)
 
                 Label {
                     id: badgeLabel
@@ -362,58 +397,74 @@ Item {
                 }
             }
 
-            // Individually clickable collaborator links when artist_refs.length > 1 (and no override)
-            Row {
-                id: collabRow
+            // Individually clickable collaborator links with combined width budget
+            Item {
+                id: collabWrap
+
+                readonly property real perCollabMax: {
+                    const n = Math.max(1, root.artistRefs.length);
+                    const sepSpace = Math.max(0, n - 1) * 14;
+                    return Math.max(44, Math.min(130, Math.floor((subRow.artistBudget - sepSpace) / n)));
+                }
+
                 visible: root.showArtistAction && root.subtitleOverride.length === 0 && root.artistRefs.length > 1
+                width: Math.min(subRow.artistBudget, collabRow.implicitWidth)
+                height: 16
+                clip: true
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 0
 
-                Repeater {
-                    model: root.artistRefs.length
+                Row {
+                    id: collabRow
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 0
 
-                    Row {
-                        required property int index
-                        readonly property var refObj: root.artistRefs[index] ?? ({})
+                    Repeater {
+                        model: root.artistRefs.length
 
-                        anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            required property int index
+                            readonly property var refObj: root.artistRefs[index] ?? ({})
 
-                        Label {
-                            visible: index > 0
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: ", "
-                            font.pixelSize: 12
-                            font.weight: Font.Normal
-                            color: Theme.subtext
-                        }
-
-                        Item {
-                            width: Math.min(130, collabLbl.implicitWidth)
-                            height: 16
                             anchors.verticalCenter: parent.verticalCenter
 
                             Label {
-                                id: collabLbl
+                                visible: index > 0
                                 anchors.verticalCenter: parent.verticalCenter
-                                width: parent.width
-                                text: refObj.name ?? ""
+                                text: ", "
                                 font.pixelSize: 12
                                 font.weight: Font.Normal
-                                font.underline: collabMouse.containsMouse
-                                color: collabMouse.containsMouse ? Theme.text : Theme.subtext
-                                elide: Text.ElideRight
+                                color: Theme.subtext
                             }
 
-                            MouseArea {
-                                id: collabMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onPositionChanged: mouse => root.hovered(collabMouse, mouse.x, mouse.y)
-                                onClicked: mouse => {
-                                    mouse.accepted = true;
-                                    Sfx.tap("click");
-                                    root.artistRefClicked(refObj);
+                            Item {
+                                width: Math.min(collabWrap.perCollabMax, collabLbl.implicitWidth)
+                                height: 16
+                                anchors.verticalCenter: parent.verticalCenter
+
+                                Label {
+                                    id: collabLbl
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width
+                                    text: refObj.name ?? ""
+                                    font.pixelSize: 12
+                                    font.weight: Font.Normal
+                                    font.underline: collabMouse.containsMouse
+                                    color: collabMouse.containsMouse ? Theme.text : Theme.subtext
+                                    elide: Text.ElideRight
+                                }
+
+                                MouseArea {
+                                    id: collabMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    acceptedButtons: Qt.LeftButton
+                                    cursorShape: Qt.PointingHandCursor
+                                    onPositionChanged: mouse => root.hovered(collabMouse, mouse.x, mouse.y)
+                                    onClicked: mouse => {
+                                        mouse.accepted = true;
+                                        Sfx.tap("click");
+                                        root.artistRefClicked(refObj);
+                                    }
                                 }
                             }
                         }
@@ -424,11 +475,9 @@ Item {
             // Standard single clickable Artist Subtitle
             Item {
                 id: singleArtistWrap
-                visible: !collabRow.visible && root.baseSubtitle.length > 0
-                readonly property real usedBefore: (glyphMark.visible ? glyphMark.width + 6 : 0) + (provBadge.visible ? provBadge.width + 6 : 0)
-                readonly property real maxW: Math.max(0, subRow.width - usedBefore - (metaSuffixLbl.visible ? Math.min(180, metaSuffixLbl.implicitWidth + 14) : 0))
 
-                width: Math.min(maxW, subLabel.implicitWidth)
+                visible: !collabWrap.visible && root.baseSubtitle.length > 0
+                width: Math.min(subRow.artistBudget, subLabel.implicitWidth)
                 height: 16
                 anchors.verticalCenter: parent.verticalCenter
 
@@ -443,7 +492,10 @@ Item {
                     font.underline: root.showArtistAction && artistMouse.containsMouse
                     color: root.showArtistAction && artistMouse.containsMouse ? Theme.text : Theme.subtext
                     elide: Text.ElideRight
-                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Behavior on color {
+                        enabled: !root.reducedMotion
+                        ColorAnimation { duration: 120 }
+                    }
                 }
 
                 MouseArea {
@@ -452,6 +504,7 @@ Item {
                     anchors.fill: parent
                     enabled: root.showArtistAction && root.baseSubtitle.length > 0
                     hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton
                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onPositionChanged: mouse => root.hovered(artistMouse, mouse.x, mouse.y)
                     onClicked: mouse => {
@@ -462,21 +515,22 @@ Item {
                 }
             }
 
-            // Quiet stats / reason tag suffix (e.g. "· 142K plays · 2024" or "· Because you replay daryana")
+            // Quiet stats / reason tag suffix with explicit width so ElideRight works cleanly
             Label {
                 id: metaSuffixLbl
-                visible: root.metaSuffix.length > 0 && !root.compact
+                visible: root.metaSuffix.length > 0 && !root.compact && subRow.availW - subRow.artistUsedW > 24
+                width: Math.max(0, subRow.availW - subRow.artistUsedW)
                 anchors.verticalCenter: parent.verticalCenter
-                text: (singleArtistWrap.visible || collabRow.visible ? "· " : "") + root.metaSuffix
+                text: (singleArtistWrap.visible || collabWrap.visible ? "· " : "") + root.metaSuffix
                 font.pixelSize: 11
                 font.weight: Font.Normal
-                color: Qt.alpha(Theme.subtext, 0.72)
+                color: Qt.alpha(Theme.subtext, 0.84)
                 elide: Text.ElideRight
             }
         }
     }
 
-    // Right cluster: Hover Quick Actions (Play Next / Artist / Radio / Remove) + Like Heart + Duration
+    // Right cluster: Collapsible Hover Quick Actions + Like Heart + Tabular Duration
     Row {
         id: rightCluster
 
@@ -485,150 +539,209 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 2
 
-        HoverHandler { id: actionsHover }
+        // Collapsible quick actions container (reclaims ~114px width on idle rows)
+        Item {
+            id: hoverActionsWrap
 
-        // Play Next quick icon (non-queue rateable tracks)
-        Rectangle {
-            visible: root.rateable && !root.removable && !root.compact
-            width: 26
+            width: root.showHoverActions ? hoverActionsRow.implicitWidth : 0
             height: 26
-            radius: 7
-            anchors.verticalCenter: parent.verticalCenter
-            color: Qt.alpha(Theme.text, nextMouse.containsMouse ? 0.14 : 0)
+            clip: true
             opacity: root.showHoverActions ? 1 : 0
+            anchors.verticalCenter: parent.verticalCenter
+
+            Behavior on width {
+                enabled: !root.reducedMotion
+                NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
+            }
             Behavior on opacity {
                 enabled: !root.reducedMotion
-                NumberAnimation { duration: 140 }
+                NumberAnimation { duration: 120 }
             }
 
-            Icon {
-                anchors.centerIn: parent
-                text: "queue_play_next"
-                font.pixelSize: 16
-                color: nextMouse.containsMouse ? Theme.accent : Theme.subtext
-            }
+            Row {
+                id: hoverActionsRow
+                spacing: 2
 
-            MouseArea {
-                id: nextMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                enabled: root.showHoverActions
-                cursorShape: Qt.PointingHandCursor
-                onPositionChanged: mouse => root.hovered(nextMouse, mouse.x, mouse.y)
-                onClicked: {
-                    Sfx.tap("click");
-                    root.queueNextClicked();
+                // Play Next quick icon (non-queue rateable tracks)
+                Rectangle {
+                    visible: root.rateable && !root.removable && !root.compact
+                    width: 26
+                    height: 26
+                    radius: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.alpha(Theme.text, nextMouse.pressed ? 0.20 : (nextMouse.containsMouse ? 0.14 : 0))
+                    scale: nextMouse.pressed && !root.reducedMotion ? 0.92 : 1
+                    Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 80 } }
+
+                    Icon {
+                        anchors.centerIn: parent
+                        text: "queue_play_next"
+                        font.pixelSize: 16
+                        color: nextMouse.containsMouse ? Theme.accent : Theme.subtext
+                    }
+
+                    MouseArea {
+                        id: nextMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        enabled: root.showHoverActions
+                        cursorShape: Qt.PointingHandCursor
+                        onPositionChanged: mouse => root.hovered(nextMouse, mouse.x, mouse.y)
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.queueNextClicked();
+                        }
+                    }
+
+                    QQC.ToolTip {
+                        id: nextTip
+                        visible: nextMouse.containsMouse && !nextMouse.pressed && root.showHoverActions
+                        delay: 450
+                        timeout: 3000
+                        text: "Play next"
+                        leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                        contentItem: Label { text: nextTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                        background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                    }
+                }
+
+                // Go to Artist quick icon
+                Rectangle {
+                    visible: root.showArtistAction && !root.compact
+                    width: 26
+                    height: 26
+                    radius: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.alpha(Theme.text, goArtistMouse.pressed ? 0.20 : (goArtistMouse.containsMouse ? 0.14 : 0))
+                    scale: goArtistMouse.pressed && !root.reducedMotion ? 0.92 : 1
+                    Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 80 } }
+
+                    Icon {
+                        anchors.centerIn: parent
+                        text: "person"
+                        font.pixelSize: 16
+                        fill: goArtistMouse.containsMouse ? 1 : 0
+                        color: goArtistMouse.containsMouse ? Theme.accent : Theme.subtext
+                    }
+
+                    MouseArea {
+                        id: goArtistMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        enabled: root.showHoverActions
+                        cursorShape: Qt.PointingHandCursor
+                        onPositionChanged: mouse => root.hovered(goArtistMouse, mouse.x, mouse.y)
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.artistClicked();
+                        }
+                    }
+
+                    QQC.ToolTip {
+                        id: artistTip
+                        visible: goArtistMouse.containsMouse && !goArtistMouse.pressed && root.showHoverActions
+                        delay: 450
+                        timeout: 3000
+                        text: "Go to artist"
+                        leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                        contentItem: Label { text: artistTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                        background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                    }
+                }
+
+                // Start Radio quick icon
+                Rectangle {
+                    visible: root.rateable && !root.compact
+                    width: 26
+                    height: 26
+                    radius: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.alpha(Theme.text, radioMouse.pressed ? 0.20 : (radioMouse.containsMouse ? 0.14 : 0))
+                    scale: radioMouse.pressed && !root.reducedMotion ? 0.92 : 1
+                    Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 80 } }
+
+                    Icon {
+                        anchors.centerIn: parent
+                        text: "radio"
+                        font.pixelSize: 16
+                        color: radioMouse.containsMouse ? Theme.accent : Theme.subtext
+                    }
+
+                    MouseArea {
+                        id: radioMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        enabled: root.showHoverActions
+                        cursorShape: Qt.PointingHandCursor
+                        onPositionChanged: mouse => root.hovered(radioMouse, mouse.x, mouse.y)
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.radioClicked();
+                        }
+                    }
+
+                    QQC.ToolTip {
+                        id: radioTip
+                        visible: radioMouse.containsMouse && !radioMouse.pressed && root.showHoverActions
+                        delay: 450
+                        timeout: 3000
+                        text: "Start radio"
+                        leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                        contentItem: Label { text: radioTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                        background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                    }
+                }
+
+                // Remove from Queue quick icon (Queue tab)
+                Rectangle {
+                    visible: root.removable
+                    width: 26
+                    height: 26
+                    radius: 7
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Qt.alpha(Theme.urgent, rmMouse.pressed ? 0.24 : (rmMouse.containsMouse ? 0.18 : 0))
+                    scale: rmMouse.pressed && !root.reducedMotion ? 0.92 : 1
+                    Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 80 } }
+
+                    Icon {
+                        anchors.centerIn: parent
+                        text: "close"
+                        font.pixelSize: 15
+                        color: rmMouse.containsMouse ? Theme.urgent : Theme.subtext
+                    }
+
+                    MouseArea {
+                        id: rmMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        enabled: root.showHoverActions
+                        cursorShape: Qt.PointingHandCursor
+                        onPositionChanged: mouse => root.hovered(rmMouse, mouse.x, mouse.y)
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.removeClicked();
+                        }
+                    }
+
+                    QQC.ToolTip {
+                        id: rmTip
+                        visible: rmMouse.containsMouse && !rmMouse.pressed && root.showHoverActions
+                        delay: 450
+                        timeout: 3000
+                        text: "Remove from queue"
+                        leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                        contentItem: Label { text: rmTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                        background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                    }
                 }
             }
         }
 
-        // Go to Artist quick icon
-        Rectangle {
-            visible: root.showArtistAction && !root.compact
-            width: 26
-            height: 26
-            radius: 7
-            anchors.verticalCenter: parent.verticalCenter
-            color: Qt.alpha(Theme.text, goArtistMouse.containsMouse ? 0.14 : 0)
-            opacity: root.showHoverActions ? 1 : 0
-            Behavior on opacity {
-                enabled: !root.reducedMotion
-                NumberAnimation { duration: 140 }
-            }
-
-            Icon {
-                anchors.centerIn: parent
-                text: "person"
-                font.pixelSize: 16
-                fill: goArtistMouse.containsMouse ? 1 : 0
-                color: goArtistMouse.containsMouse ? Theme.accent : Theme.subtext
-            }
-
-            MouseArea {
-                id: goArtistMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                enabled: root.showHoverActions
-                cursorShape: Qt.PointingHandCursor
-                onPositionChanged: mouse => root.hovered(goArtistMouse, mouse.x, mouse.y)
-                onClicked: {
-                    Sfx.tap("click");
-                    root.artistClicked();
-                }
-            }
-        }
-
-        // Start Radio quick icon
-        Rectangle {
-            visible: root.rateable && !root.compact
-            width: 26
-            height: 26
-            radius: 7
-            anchors.verticalCenter: parent.verticalCenter
-            color: Qt.alpha(Theme.text, radioMouse.containsMouse ? 0.14 : 0)
-            opacity: root.showHoverActions ? 1 : 0
-            Behavior on opacity {
-                enabled: !root.reducedMotion
-                NumberAnimation { duration: 140 }
-            }
-
-            Icon {
-                anchors.centerIn: parent
-                text: "radio"
-                font.pixelSize: 16
-                color: radioMouse.containsMouse ? Theme.accent : Theme.subtext
-            }
-
-            MouseArea {
-                id: radioMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                enabled: root.showHoverActions
-                cursorShape: Qt.PointingHandCursor
-                onPositionChanged: mouse => root.hovered(radioMouse, mouse.x, mouse.y)
-                onClicked: {
-                    Sfx.tap("click");
-                    root.radioClicked();
-                }
-            }
-        }
-
-        // Remove from Queue quick icon (Queue tab)
-        Rectangle {
-            visible: root.removable
-            width: 26
-            height: 26
-            radius: 7
-            anchors.verticalCenter: parent.verticalCenter
-            color: Qt.alpha(Theme.urgent, rmMouse.containsMouse ? 0.18 : 0)
-            opacity: root.showHoverActions ? 1 : 0
-            Behavior on opacity {
-                enabled: !root.reducedMotion
-                NumberAnimation { duration: 140 }
-            }
-
-            Icon {
-                anchors.centerIn: parent
-                text: "close"
-                font.pixelSize: 15
-                color: rmMouse.containsMouse ? Theme.urgent : Theme.subtext
-            }
-
-            MouseArea {
-                id: rmMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                enabled: root.showHoverActions
-                cursorShape: Qt.PointingHandCursor
-                onPositionChanged: mouse => root.hovered(rmMouse, mouse.x, mouse.y)
-                onClicked: {
-                    Sfx.tap("click");
-                    root.removeClicked();
-                }
-            }
-        }
-
-        // Like / Dislike Heart
+        // Like / Dislike Heart (collapses when unliked on idle row; click-guarded on shown)
         Rectangle {
             id: heartBtn
 
@@ -639,11 +752,22 @@ Item {
             Component.onCompleted: readyForPop = true
 
             visible: root.rateable
-            width: 28
+            width: shown ? 28 : 0
             height: 28
+            clip: true
             radius: 7
             anchors.verticalCenter: parent.verticalCenter
-            color: Qt.alpha(Theme.text, heartMouse.containsMouse ? 0.12 : 0)
+            color: Qt.alpha(Theme.text, heartMouse.pressed && shown ? 0.18 : (heartMouse.containsMouse && shown ? 0.12 : 0))
+            scale: heartMouse.pressed && shown && !root.reducedMotion ? 0.92 : 1
+
+            Behavior on width {
+                enabled: !root.reducedMotion
+                NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
+            }
+            Behavior on scale {
+                enabled: !root.reducedMotion
+                NumberAnimation { duration: 80 }
+            }
 
             Icon {
                 id: heartIcon
@@ -680,20 +804,33 @@ Item {
             MouseArea {
                 id: heartMouse
                 anchors.fill: parent
+                enabled: heartBtn.shown
                 hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                acceptedButtons: Qt.LeftButton
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onPositionChanged: mouse => root.hovered(heartMouse, mouse.x, mouse.y)
                 onClicked: {
                     Sfx.tap("click");
                     root.likeClicked();
                 }
             }
+
+            QQC.ToolTip {
+                id: heartTip
+                visible: heartMouse.containsMouse && !heartMouse.pressed && heartBtn.shown
+                delay: 450
+                timeout: 3000
+                text: root.rating === "liked" ? "Unlike" : (root.rating === "disliked" ? "Clear dislike" : "Like")
+                leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                contentItem: Label { text: heartTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+            }
         }
 
-        // Tabular-nums Duration
+        // Tabular-nums Duration (never clips H:MM:SS tracks)
         Label {
             visible: root.durationText.length > 0
-            width: 40
+            width: Math.max(40, implicitWidth)
             horizontalAlignment: Text.AlignRight
             anchors.verticalCenter: parent.verticalCenter
             text: root.durationText

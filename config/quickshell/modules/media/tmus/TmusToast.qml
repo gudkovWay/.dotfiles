@@ -2,7 +2,7 @@ import QtQuick
 import qs.config
 import qs.components
 
-// Non-interactive micro-toast pill anchored above the key footer
+// Non-interactive micro-toast pill anchored above the footer & mini-player
 Rectangle {
     id: root
 
@@ -10,12 +10,17 @@ Rectangle {
     property string iconName: ""
     property bool showing: false
     property bool reducedMotion: false
+    property real maxWidth: 420
+
+    readonly property bool isErrorIcon: iconName === "error" || iconName === "warning" || iconName === "error_outline"
 
     function show(text, icon) {
         if (!text || !text.length)
             return;
         message = text;
         iconName = icon || "check_circle";
+        const err = iconName === "error" || iconName === "warning" || iconName === "error_outline";
+        dismissTimer.interval = err ? 3200 : 1700;
         showing = true;
         dismissTimer.restart();
     }
@@ -25,12 +30,12 @@ Rectangle {
         showing = false;
     }
 
-    implicitWidth: row.implicitWidth + 22
+    implicitWidth: Math.min(Math.max(160, root.maxWidth), row.implicitWidth + 22)
     implicitHeight: 28
     radius: 14
     color: Qt.alpha(Theme.surface, 0.96)
     border.width: 1
-    border.color: Qt.alpha(Theme.accent, 0.42)
+    border.color: root.isErrorIcon ? Qt.alpha(Theme.urgent, 0.52) : Qt.alpha(Theme.accent, 0.42)
 
     visible: opacity > 0.01
     opacity: showing ? 1 : 0
@@ -55,7 +60,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             text: root.iconName
             font.pixelSize: 15
-            color: Theme.accent
+            color: root.isErrorIcon ? Theme.urgent : Theme.accent
         }
 
         Label {
@@ -65,7 +70,7 @@ Rectangle {
             font.weight: Font.Medium
             color: Theme.text
             elide: Text.ElideRight
-            width: Math.min(implicitWidth, 420)
+            width: Math.min(implicitWidth, Math.max(120, root.maxWidth - 44))
         }
     }
 
