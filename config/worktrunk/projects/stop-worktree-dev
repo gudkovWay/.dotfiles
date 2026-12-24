@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Safe disposable dev-server classifier and stopper for linked worktrees.
+
+Scans /proc for UID-owned processes whose cwd is inside `--worktree <path>` AND
+matches disposable dev-server signatures:
+  - dev-session / dev-server / ui-session
+  - npm/pnpm/yarn/bun dev runners, nuxt, vite, esbuild, nitro
+  - node/dev runtimes inside `omp-heavy-job-*.scope`
+  - processes holding `/run/user/$UID/wt-*-localhost/*.lock`
+
+NEVER touches interactive shells (fish/bash/zsh/...), editors (nvim/vim/emacs/code/...),
+or agents (omp/agy/claude/codex/gemini).
+
+Output contract:
+  - Default hook mode (no --json, no --dry-run): emits ZERO stdout so `wt remove --format json`
+    is never corrupted, and exits 0 even when 0 dev servers are found.
+  - `--json`: prints structured JSON classification and teardown results to stdout.
+  - `--dry-run`: classifies without sending signals or stopping systemd scopes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+PROTECTED_NAMES = frozenset(
+    {
+        "fish",
+        "bash",
+        "zsh",
+        "tcsh",
+        "csh",
+        "ksh",
+        "nu",
+        "nushell",
+        "tmux",
+        "screen",
+        "nvim",
+        "vim",
+        "vi",
+        "nano",
+        "emacs",
+        "emacsclient",
+        "hx",
+        "helix",
+        "code",
+        "cursor",
+        "omp",
+        "agy",
+        "claude",
+        "codex",
+        "gemini",
+        "git",
+        "wt",
+        "ssh",
+        "sshd",
+    }
+)
+
+AGENT_CMDLINE_TOKENS = frozenset({"omp", "agy", "claude", "codex", "gemini"})
+
+HEAVY_JOB_SCOPE_RE = re.compile(r"(omp-heavy-job-[^/\s]+\.scope)")
+
+DEV_SCOPE_RUNTIMES = frozenset(
+    {
+        "node",
+        "npm",
+        "npx",
+        "pnpm",
+        "yarn",
+        "bun",
+        "nuxt",
+        "nuxi",
+        "vite",
+        "esbuild",
+        "nitro",
+        "tsx",
+        "ts-node",
+        "next",
+        "webpack",
+        "python",
+        "python3",
+        "sh",
+        "dash",
+    }
+)
+
+LOCALHOST_LOCK_RE = re.compile(r"/wt-[^/]+-localhost/[^/]+\.lock$")
+
+
+def own_ancestors(proc_root: Path) -> set[int]:
+    if proc_root != Path("/proc"):
+        return set()
+    own: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in own:
+        own.add(pid)
+        try:
+            fields = (proc_root / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+            pid = int(fields[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return own
+
+
+def is_session_manager(process: Path, proc_root: Path) -> bool:
+    try:
+        args = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        parent = (process / "stat").read_text().rsplit(")", 1)[1].split()[1]
+    except (OSError, IndexError):
+        return False
+    manager_args = args[:2] == [b"/usr/lib/systemd/systemd", b"--user"] and (
+        len(args) == 2
+        or (len(args) == 3 and re.fullmatch(rb"--deserialize=\d+", args[2]) is not None)
+    )
+    if manager_args and parent == "1":
+        return True
+    if args == [b"(sd-pam)"]:
+        return is_session_manager(proc_root / parent, proc_root)
+    return False
+
+
+def is_uninspectable_helper(process: Path) -> bool:
+    try:
+        args = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        status = (process / "status").read_text()
+    except OSError:
+        return False
+    if not args or args[0] != b"/opt/1Password/1Password-BrowserSupport":
+        return False
+    for line in status.splitlines():
+        if line.startswith("Gid:"):
+            gids = line.split()[1:]
+            return len(gids) >= 2 and gids[0] != gids[1]
+    return False
+
+
+def read_cmdline(process: Path) -> list[str]:
+    try:
+        raw = (process / "cmdline").read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    return [part.decode("utf-8", errors="replace") for part in raw.rstrip(b"\0").split(b"\0") if part]
+
+
+def read_comm(process: Path) -> str:
+    try:
+        return (process / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def read_pgid(process: Path) -> int | None:
+    try:
+        fields = (process / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+        return int(fields[2])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def read_heavy_scope(process: Path) -> str | None:
+    try:
+        text = (process / "cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = HEAVY_JOB_SCOPE_RE.search(text)
+    return m.group(1) if m else None
+
+
+def read_localhost_locks(process: Path, runtime_dir: Path) -> list[str]:
+    fd_dir = process / "fd"
+    locks: list[str] = []
+    prefix = str(runtime_dir).rstrip("/") + "/"
+    try:
+        for entry in fd_dir.iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if target.startswith(prefix) and LOCALHOST_LOCK_RE.search(target):
+                locks.append(target)
+    except OSError:
+        pass
+    return locks
+
+
+def is_protected_process(comm: str, argv: list[str]) -> bool:
+    c_low = comm.lower()
+    if c_low in PROTECTED_NAMES:
+        return True
+    if argv:
+        exe_base = os.path.basename(argv[0]).lstrip("-").lower()
+        if exe_base in PROTECTED_NAMES:
+            return True
+        # Guard Node/Python-hosted AI agents (e.g. `node /path/to/claude` or `omp`)
+        for tok in argv[1:4]:
+            if tok.startswith("-"):
+                continue
+            base = os.path.basename(tok).lower()
+            if base in AGENT_CMDLINE_TOKENS:
+                return True
+            if any(f"/{agent}/" in tok.lower() for agent in AGENT_CMDLINE_TOKENS):
+                return True
+    return False
+
+
+def classify_dev_reason(
+    comm: str,
+    argv: list[str],
+    scope: str | None,
+    locks: list[str],
+) -> str | None:
+    """Return match reason string if process is a disposable dev server, else None."""
+    if is_protected_process(comm, argv):
+        return None
+
+    if locks:
+        return "localhost_lock"
+
+    c_low = comm.lower()
+    exe_base = os.path.basename(argv[0]).lower() if argv else ""
+    joined = " ".join(argv).lower()
+
+    # Explicit dev-session / dev-server / ui-session scripts
+    for arg in argv:
+        base = os.path.basename(arg).lower()
+        if base in {"dev-session", "dev-server", "ui-session"}:
+            return f"script:{base}"
+
+    # Package-manager dev runners
+    if re.search(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?dev\b", joined):
+        return "pkg_dev_runner"
+
+    # Nuxt / Vite / Esbuild / Nitro signatures
+    if c_low in {"nuxt", "nuxi", "vite", "esbuild"} or exe_base in {"nuxt", "nuxi", "vite", "esbuild"}:
+        return f"tool:{c_low or exe_base}"
+    if any(
+        marker in joined
+        for marker in (
+            "/.bin/nuxt",
+            "/.bin/nuxi",
+            "nuxt dev",
+            "nuxi dev",
+            "/.bin/vite",
+            "/vite/bin/vite.js",
+            "vite dev",
+            "@esbuild/",
+            "/.nuxt/dev/",
+        )
+    ):
+        return "web_dev_server"
+    if "esbuild" in joined and "--service" in joined:
+        return "esbuild_service"
+
+    # Processes inside guarded-run `omp-heavy-job-*.scope`
+    if scope:
+        if c_low in DEV_SCOPE_RUNTIMES or exe_base in DEV_SCOPE_RUNTIMES:
+            return "heavy_job_scope"
+
+    return None
+
+
+def scan_worktree(
+    worktree: Path,
+    *,
+    proc_root: Path = Path("/proc"),
+    target_uid: int | None = None,
+    runtime_dir: Path | None = None,
+) -> dict[str, Any]:
+    root = worktree.resolve()
+    uid = os.getuid() if target_uid is None else target_uid
+    rt_dir = runtime_dir if runtime_dir is not None else Path(f"/run/user/{uid}")
+    anc = own_ancestors(proc_root)
+
+    matched: list[dict[str, Any]] = []
+    non_dev: list[dict[str, Any]] = []
+    uninspectable: list[dict[str, Any]] = []
+
+    if not proc_root.is_dir():
+        return {"matched": matched, "non_dev": non_dev, "uninspectable": uninspectable}
+
+    for process in sorted(proc_root.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 0):
+        if not process.name.isdigit():
+            continue
+        pid = int(process.name)
+        if pid in anc:
+            continue
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            if is_session_manager(process, proc_root):
+                continue
+            cwd = (process / "cwd").resolve(strict=True)
+            if cwd != root and root not in cwd.parents:
+                continue
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            if is_uninspectable_helper(process):
+                continue
+            uninspectable.append({"pid": pid, "reason": "permission_denied"})
+            continue
+
+        comm = read_comm(process)
+        argv = read_cmdline(process)
+        pgid = read_pgid(process)
+        scope = read_heavy_scope(process)
+        locks = read_localhost_locks(process, rt_dir)
+
+        reason = classify_dev_reason(comm, argv, scope, locks)
+        rec: dict[str, Any] = {
+            "pid": pid,
+            "pgid": pgid,
+            "comm": comm,
+            "cmdline": " ".join(argv)[:240],
+            "scope": scope,
+        }
+        if reason is not None:
+            rec["reason"] = reason
+            if locks:
+                rec["locks"] = locks
+            matched.append(rec)
+        else:
+            non_dev.append(rec)
+
+    return {"matched": matched, "non_dev": non_dev, "uninspectable": uninspectable}
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_pids_exit(pids: list[int], timeout_s: float) -> list[int]:
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    remaining = [p for p in pids if pid_alive(p)]
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.05)
+        remaining = [p for p in remaining if pid_alive(p)]
+    return remaining
+
+
+def stop_matched(
+    matched: list[dict[str, Any]],
+    non_dev: list[dict[str, Any]],
+    *,
+    proc_root: Path = Path("/proc"),
+    timeout_s: float = 3.0,
+) -> list[dict[str, Any]]:
+    if not matched:
+        return []
+
+    anc = own_ancestors(proc_root)
+    protected_scopes = {p["scope"] for p in non_dev if p.get("scope")}
+    protected_pgids = {p["pgid"] for p in non_dev if p.get("pgid") is not None}
+    for apid in anc:
+        apgid = read_pgid(proc_root / str(apid))
+        if apgid is not None:
+            protected_pgids.add(apgid)
+
+    stopped: list[dict[str, Any]] = []
+    handled_pids: set[int] = set()
+
+    # 1. Stop clean systemd user scopes first
+    systemctl = shutil.which("systemctl")
+    scopes_to_pids: dict[str, list[int]] = {}
+    for rec in matched:
+        sc = rec.get("scope")
+        if sc and sc not in protected_scopes:
+            scopes_to_pids.setdefault(sc, []).append(rec["pid"])
+
+    if systemctl and scopes_to_pids:
+        for scope, spids in sorted(scopes_to_pids.items()):
+            res = subprocess.run(
+                [systemctl, "--user", "stop", scope],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                still_alive = wait_pids_exit(spids, timeout_s)
+                if not still_alive:
+                    handled_pids.update(spids)
+                    stopped.append({"target": scope, "method": "systemctl", "pids": spids})
+
+    # 2. Fallback: SIGTERM -> wait -> SIGKILL on remaining matched PIDs / safe process groups
+    remaining_recs = [r for r in matched if r["pid"] not in handled_pids and pid_alive(r["pid"])]
+    if not remaining_recs:
+        return stopped
+
+    # Group by safe pgid vs individual pid
+    safe_pgids: dict[int, list[int]] = {}
+    solo_pids: list[int] = []
+    for rec in remaining_recs:
+        pgid = rec.get("pgid")
+        if pgid is not None and pgid > 1 and pgid not in protected_pgids:
+            safe_pgids.setdefault(pgid, []).append(rec["pid"])
+        else:
+            solo_pids.append(rec["pid"])
+
+    def send_signal(sig: signal.Signals) -> None:
+        for pgid in safe_pgids:
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                for pid in safe_pgids[pgid]:
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        pass
+        for pid in solo_pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+
+    all_rem_pids = [r["pid"] for r in remaining_recs]
+    send_signal(signal.SIGTERM)
+    survivors = wait_pids_exit(all_rem_pids, timeout_s)
+    method = "SIGTERM"
+    if survivors:
+        send_signal(signal.SIGKILL)
+        wait_pids_exit(survivors, 1.0)
+        method = "SIGTERM+SIGKILL"
+
+    for pgid, pids in sorted(safe_pgids.items()):
+        stopped.append({"target": f"pgid:{pgid}", "method": method, "pids": pids})
+    for pid in solo_pids:
+        stopped.append({"target": f"pid:{pid}", "method": method, "pids": [pid]})
+
+    return stopped
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="stop-worktree-dev",
+        description="Classify and stop disposable dev servers inside a linked worktree.",
+    )
+    p.add_argument("--worktree", required=True, help="Path to the linked worktree")
+    p.add_argument("--dry-run", action="store_true", help="Report matches without stopping processes")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.add_argument("--timeout", type=float, default=3.0, help="Seconds between SIGTERM and SIGKILL (default: 3.0)")
+    p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
+    p.add_argument("--uid", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--runtime-dir", default=None, help=argparse.SUPPRESS)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    worktree = Path(os.path.expanduser(args.worktree))
+    if not worktree.exists():
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "worktree": str(worktree),
+                        "dry_run": args.dry_run,
+                        "matched": [],
+                        "non_dev": [],
+                        "uninspectable": [],
+                        "stopped": [],
+                    }
+                )
+            )
+        return 0
+
+    proc_root = Path(args.proc_root)
+    rt_dir = Path(args.runtime_dir) if args.runtime_dir else None
+    scan = scan_worktree(
+        worktree,
+        proc_root=proc_root,
+        target_uid=args.uid,
+        runtime_dir=rt_dir,
+    )
+
+    stopped: list[dict[str, Any]] = []
+    if not args.dry_run and scan["matched"]:
+        stopped = stop_matched(
+            scan["matched"],
+            scan["non_dev"],
+            proc_root=proc_root,
+            timeout_s=args.timeout,
+        )
+
+    payload = {
+        "worktree": str(worktree.resolve()),
+        "dry_run": args.dry_run,
+        "matched": scan["matched"],
+        "non_dev": scan["non_dev"],
+        "uninspectable": scan["uninspectable"],
+        "stopped": stopped,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif args.dry_run:
+        print(
+            f"[stop-worktree-dev:dry-run] matched={len(scan['matched'])} "
+            f"non_dev={len(scan['non_dev'])} worktree={payload['worktree']}"
+        )
+    # Default hook mode: ZERO stdout so `wt remove --format json` is never corrupted.
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
