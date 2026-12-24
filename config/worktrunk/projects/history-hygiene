@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+"""Branch commit-history hygiene auditor and safe atomic squasher (`wt squash`).
+
+Modes:
+  --audit [--base <ref>] [--gate] [--json]
+      Read-only branch history analysis (commit count, churn ratio, noise commits,
+      topic buckets, verdict: clean | warn | bloat, and suggested regrouping plan).
+      With --gate: exits 0 on clean/warn, exits 2 on bloat.
+
+  --auto [--message <msg>] [--base <ref>] [--dry-run] [--force-single] [--allow-pushed]
+      Deterministic 1-commit squash for single-topic branches (or --force-single).
+      Never auto-squashes an already-pushed remote branch without --allow-pushed.
+
+  --plan <plan.json> [--base <ref>] [--allow-autofix] [--dry-run]
+      Semantic 1..N atomic regrouping validated against git diff --name-only.
+
+  --restore [--ref <ref>] [--dry-run]
+      Restore HEAD from the latest (or specified) refs/wt-backup/squash/<branch>/* ref.
+
+Fail-closed safety invariants:
+  - Refuses primary checkout, detached HEAD, protected branches (main/master/dev/release*),
+    dirty worktree/index, or active rebase/merge/cherry-pick/revert/bisect.
+  - Refuses already-merged or shared commits (merge_base == HEAD or commit reachable from
+    another remote branch).
+  - Verifies remote ancestry lease via `git ls-remote` before rewrite and prints exact
+    `--force-with-lease=refs/heads/<branch>:<old-sha>` when origin/<branch> exists.
+  - Creates durable backup ref `refs/wt-backup/squash/<sanitized-branch>/<epoch>` before reset.
+  - Enforces 0-byte tree-diff proof (`old^{tree} == new^{tree}`) with automatic rollback
+    (`git reset --hard <backup-ref>`) on any mismatch (unless --allow-autofix).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+AGENTS_CFG_DIR = Path.home() / ".config/agents"
+if str(AGENTS_CFG_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENTS_CFG_DIR))
+
+HOOKS_BASE = Path(__file__).resolve().parent
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_GATE_REFUSED = 2
+
+PROTECTED_EXACT = frozenset({"main", "master", "dev"})
+CONVENTIONAL_RE = re.compile(
+    r"^(feat|fix|refactor|docs|style|test|chore|perf|build|ci|revert)"
+    r"(\([a-zA-Z0-9_./-]+\))?!?: .+"
+)
+NOISE_SUBJECT_RE = re.compile(
+    r"^(?:style(?:\([^)]+\))?!?:|wip\b|fixup!|squash!|amend!)", re.IGNORECASE
+)
+FOLLOWUP_SUBJECT_RE = re.compile(
+    r"^(?:fix|refactor|chore)(?:\([^)]+\))?!?: ", re.IGNORECASE
+)
+PRIMARY_SUBJECT_RE = re.compile(
+    r"^(?:feat|fix)(?:\([^)]+\))?!?: ", re.IGNORECASE
+)
+SECONDARY_SUBJECT_RE = re.compile(
+    r"^(?:refactor|docs|perf|test|chore|build|ci)(?:\([^)]+\))?!?: ", re.IGNORECASE
+)
+ACTIVE_GIT_OPS = (
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+)
+
+
+class HygieneRefused(Exception):
+    """Fail-closed policy or safety refusal (exit code 2)."""
+
+
+class HygieneError(Exception):
+    """Operational error (exit code 1)."""
+
+
+def run(
+    args: list[str],
+    *,
+    cwd: Path | str | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def git(cwd: Path, *args: str) -> str:
+    res = run(["git", "-C", str(cwd), *args], check=False)
+    if res.returncode != 0:
+        raise HygieneError(
+            f"git {' '.join(args)} failed ({res.returncode}): {res.stderr.strip()}"
+        )
+    return res.stdout.strip()
+
+
+def git_lines(cwd: Path, *args: str) -> list[str]:
+    out = git(cwd, *args)
+    if not out:
+        return []
+    return [line for line in out.splitlines() if line]
+
+
+def canonical_path(path: Path | str) -> Path:
+    return Path(os.path.realpath(os.path.abspath(os.path.expanduser(str(path)))))
+
+
+def git_roots(cwd: Path) -> tuple[Path, Path, Path]:
+    """Return (worktree_top, primary_root, git_dir)."""
+    top_res = run(
+        ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--show-toplevel"],
+        check=False,
+    )
+    if top_res.returncode != 0 or not top_res.stdout.strip():
+        raise HygieneError(f"{cwd} is not inside a git repository")
+    top = canonical_path(top_res.stdout.strip())
+    common_res = run(
+        ["git", "-C", str(top), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        check=False,
+    )
+    git_dir_res = run(
+        ["git", "-C", str(top), "rev-parse", "--path-format=absolute", "--git-dir"],
+        check=False,
+    )
+    common = canonical_path(common_res.stdout.strip()) if common_res.returncode == 0 else top / ".git"
+    git_dir = canonical_path(git_dir_res.stdout.strip()) if git_dir_res.returncode == 0 else common
+    primary = common.parent if common.name == ".git" else common
+    return top, primary, git_dir
+
+
+def protected_branch(branch: str) -> bool:
+    return branch in PROTECTED_EXACT or branch.startswith("release")
+
+
+def sanitize_branch(branch: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-.")
+    return cleaned or "branch"
+
+
+def current_branch(repo_dir: Path) -> str:
+    res = run(["git", "-C", str(repo_dir), "symbolic-ref", "--short", "HEAD"], check=False)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def has_origin(repo_dir: Path) -> bool:
+    return (
+        run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"], check=False).returncode
+        == 0
+    )
+
+
+def ref_exists(repo_dir: Path, ref: str) -> bool:
+    return (
+        run(["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], check=False).returncode
+        == 0
+    )
+
+
+def resolve_base_ref(worktree: Path, primary: Path, explicit: str | None) -> str:
+    if explicit:
+        if ref_exists(worktree, explicit):
+            return explicit
+        if not explicit.startswith("origin/") and ref_exists(worktree, f"origin/{explicit}"):
+            return f"origin/{explicit}"
+        raise HygieneError(f"base ref {explicit!r} not found")
+
+    cfg = run(
+        ["git", "-C", str(primary), "config", "--local", "worktrunk.default-branch"],
+        check=False,
+    )
+    candidates: list[str] = []
+    if cfg.returncode == 0 and cfg.stdout.strip():
+        br = cfg.stdout.strip()
+        candidates.extend([f"origin/{br}", br])
+
+    head_sym = run(
+        ["git", "-C", str(primary), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        check=False,
+    )
+    if head_sym.returncode == 0 and head_sym.stdout.strip():
+        sym = head_sym.stdout.strip()
+        candidates.append(sym)
+        if sym.startswith("origin/"):
+            candidates.append(sym[len("origin/") :])
+
+    candidates.extend(["origin/dev", "origin/main", "origin/master", "dev", "main", "master"])
+    for cand in candidates:
+        if ref_exists(worktree, cand):
+            return cand
+    raise HygieneError("cannot determine base branch; pass --base <ref>")
+
+
+def topic_bucket_for_path(path: str) -> str:
+    parts = PurePosixPath(path).parts
+    if not parts:
+        return "root"
+    if len(parts) >= 2 and parts[0] == "lib" and parts[1].endswith("-layer"):
+        return f"lib/{parts[1]}"
+    if len(parts) >= 2 and parts[0] in {"apps", "packages", "config"}:
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) >= 2:
+        return parts[0]
+    return "root"
+
+
+def layer_for_path(path: str) -> str | None:
+    parts = PurePosixPath(path).parts
+    if len(parts) >= 2 and parts[0] == "lib" and parts[1].endswith("-layer"):
+        return f"lib/{parts[1]}"
+    return None
+
+
+def is_forbidden_path(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    if not parts:
+        return True
+    if any(p == ".superpowers" for p in parts):
+        return True
+    name = parts[-1]
+    if name == ".env":
+        return True
+    if name.startswith(".env.") and not name.endswith(".example"):
+        return True
+    return False
+
+
+def load_thresholds() -> tuple[int, float]:
+    raw_commits = os.environ.get("WT_HYGIENE_MAX_COMMITS", "7").strip()
+    raw_churn = os.environ.get("WT_HYGIENE_MAX_CHURN", "2.2").strip()
+    try:
+        max_commits = max(2, int(raw_commits))
+    except ValueError as exc:
+        raise HygieneError(f"Invalid WT_HYGIENE_MAX_COMMITS={raw_commits!r}") from exc
+    try:
+        max_churn = max(1.0, float(raw_churn))
+    except ValueError as exc:
+        raise HygieneError(f"Invalid WT_HYGIENE_MAX_CHURN={raw_churn!r}") from exc
+    return max_commits, max_churn
+
+
+def choose_auto_message(commits: list[dict[str, Any]]) -> str | None:
+    """Pick earliest feat:/fix: subject, else earliest non-noise conventional subject."""
+    for c in commits:
+        subj = c["subject"].strip()
+        if NOISE_SUBJECT_RE.match(subj):
+            continue
+        if PRIMARY_SUBJECT_RE.match(subj):
+            return subj
+    for c in commits:
+        subj = c["subject"].strip()
+        if NOISE_SUBJECT_RE.match(subj):
+            continue
+        if SECONDARY_SUBJECT_RE.match(subj):
+            return subj
+    return None
+
+
+def _script_command(path: Path, prefix: list[str]) -> list[str]:
+    if os.access(path, os.X_OK):
+        return [*prefix, str(path)]
+    try:
+        first_line = path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+    except (OSError, IndexError):
+        first_line = ""
+    interp = sys.executable if "python" in first_line.lower() else "sh"
+    return [*prefix, interp, str(path)]
+
+
+def resolve_batch_tools(primary: Path, *, force_use: bool, force_disable: bool) -> dict[str, Any]:
+    """Generically detect repo-scoped batch/commit wrappers via work-repos.yaml hook_dir."""
+    if force_disable:
+        return {"enabled": False}
+    meta: dict[str, Any] | None = None
+    try:
+        from work_repos import find_repo_for_path  # type: ignore
+
+        meta = find_repo_for_path(str(primary))
+    except Exception:
+        meta = None
+
+    hook_dir: Path | None = None
+    env_dir = os.environ.get("WORKTRUNK_POST_MERGE_HOOK_DIR")
+    if env_dir and Path(env_dir).expanduser().is_dir():
+        hook_dir = Path(env_dir).expanduser()
+    elif meta and meta.get("hook_dir"):
+        cand = Path(str(meta["hook_dir"])).expanduser()
+        if cand.is_dir():
+            hook_dir = cand
+    elif meta and meta.get("id"):
+        cand = HOOKS_BASE / str(meta["id"])
+        if cand.is_dir():
+            hook_dir = cand
+
+    if hook_dir is not None:
+        batch_bin = hook_dir / "batch"
+        commit_bin = hook_dir / "commit"
+        if batch_bin.is_file() and commit_bin.is_file():
+            toolchain_bin = hook_dir / "toolchain"
+            prefix = (
+                [str(toolchain_bin)]
+                if toolchain_bin.is_file() and os.access(toolchain_bin, os.X_OK)
+                else []
+            )
+            return {
+                "enabled": True,
+                "mode": "hook-dir",
+                "batch_cmd": _script_command(batch_bin, prefix),
+                "commit_cmd": _script_command(commit_bin, prefix),
+            }
+
+    if force_use:
+        return {
+            "enabled": True,
+            "mode": "wt-cli",
+            "batch_cmd": ["wt", "batch", "--"],
+            "commit_cmd": ["wt", "commit", "--"],
+        }
+    return {"enabled": False}
+
+
+def local_remote_tracking_sha(repo_dir: Path, branch: str) -> str | None:
+    if not branch:
+        return None
+    res = run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+        check=False,
+    )
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def query_remote_branch_sha(repo_dir: Path, branch: str) -> str | None:
+    """Authoritative remote branch tip via `git ls-remote`."""
+    if not has_origin(repo_dir):
+        return None
+    ref = f"refs/heads/{branch}"
+    res = run(["git", "-C", str(repo_dir), "ls-remote", "--heads", "origin", ref], check=False)
+    if res.returncode != 0:
+        raise HygieneRefused(
+            f"Fail-closed: unable to query origin for {ref} via git ls-remote: {res.stderr.strip()}"
+        )
+    out = res.stdout.strip()
+    if not out:
+        return None
+    return out.splitlines()[0].split()[0]
+
+
+def is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    return (
+        run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", ancestor, descendant],
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def compute_audit(worktree: Path, primary: Path, base_ref: str) -> dict[str, Any]:
+    branch = current_branch(worktree)
+    head = git(worktree, "rev-parse", "HEAD")
+    merge_base = git(worktree, "merge-base", base_ref, "HEAD")
+    shas = git_lines(worktree, "rev-list", "--reverse", f"{merge_base}..HEAD")
+
+    commits: list[dict[str, Any]] = []
+    all_touched: set[str] = set()
+    total_file_touches = 0
+    seen_files: set[str] = set()
+    noise_details: list[dict[str, Any]] = []
+
+    for sha in shas:
+        subject = git(worktree, "log", "-1", "--format=%s", sha)
+        files = git_lines(
+            worktree, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha
+        )
+        file_set = set(files)
+        total_file_touches += len(file_set)
+        all_touched.update(file_set)
+
+        noise_reason: str | None = None
+        if NOISE_SUBJECT_RE.match(subject.strip()):
+            noise_reason = "noise-subject"
+        elif file_set and seen_files and FOLLOWUP_SUBJECT_RE.match(subject.strip()):
+            overlap = len(file_set & seen_files) / len(file_set)
+            if overlap >= 0.70:
+                noise_reason = f"followup-overlap({overlap:.0%})"
+
+        if noise_reason:
+            noise_details.append({"sha": sha[:10], "subject": subject, "reason": noise_reason})
+
+        commits.append({"sha": sha, "subject": subject, "files": files, "noise": noise_reason})
+        seen_files.update(file_set)
+
+    branch_files = git_lines(worktree, "diff", "--name-only", f"{merge_base}..HEAD")
+    unique_files = len(all_touched)
+    churn_ratio = round(total_file_touches / unique_files, 2) if unique_files > 0 else 0.0
+    commit_count = len(commits)
+    noise_commits = len(noise_details)
+
+    topic_buckets: dict[str, list[str]] = {}
+    for path in branch_files:
+        bucket = topic_bucket_for_path(path)
+        topic_buckets.setdefault(bucket, []).append(path)
+    for bucket in topic_buckets:
+        topic_buckets[bucket].sort()
+
+    max_commits, max_churn = load_thresholds()
+    if commit_count <= 1:
+        verdict = "clean"
+    elif commit_count >= max_commits or (
+        commit_count >= 4 and (churn_ratio >= max_churn or noise_commits >= 2)
+    ):
+        verdict = "bloat"
+    elif commit_count <= 3 or (
+        commit_count <= 4 and churn_ratio < min(1.8, max_churn) and noise_commits == 0
+    ):
+        verdict = "clean"
+    else:
+        verdict = "warn"
+
+    auto_msg = choose_auto_message(commits)
+    suggested_commits: list[dict[str, Any]] = []
+    if len(topic_buckets) == 1:
+        bucket, paths = next(iter(topic_buckets.items()))
+        scope = bucket.split("/", 1)[-1] if "/" in bucket else bucket
+        msg = auto_msg or f"feat({scope}): <summarize change>"
+        suggested_commits.append({"message": msg, "paths": paths})
+    else:
+        for bucket, paths in sorted(topic_buckets.items()):
+            scope = bucket.split("/", 1)[-1] if "/" in bucket else bucket
+            suggested_commits.append(
+                {"message": f"feat({scope}): <summarize {scope} change>", "paths": paths}
+            )
+
+    remote_sha = local_remote_tracking_sha(worktree, branch)
+    target_commits = 0 if commit_count == 0 else (1 if len(topic_buckets) <= 1 else len(topic_buckets))
+
+    return {
+        "mode": "audit",
+        "worktree": str(worktree),
+        "primary": str(primary),
+        "branch": branch or None,
+        "base_ref": base_ref,
+        "merge_base": merge_base,
+        "head": head,
+        "commit_count": commit_count,
+        "unique_files": unique_files,
+        "net_files": len(branch_files),
+        "churn_ratio": churn_ratio,
+        "noise_commits": noise_commits,
+        "noise_details": noise_details,
+        "topic_buckets": topic_buckets,
+        "verdict": verdict,
+        "target_commits": target_commits,
+        "remote_branch_exists": remote_sha is not None,
+        "remote_sha": remote_sha,
+        "thresholds": {"max_commits": max_commits, "max_churn": max_churn},
+        "suggested_plan": {"commits": suggested_commits},
+        "_commits": commits,
+        "_branch_files": branch_files,
+    }
+
+
+def guard_rewrite_safety(
+    worktree: Path,
+    primary: Path,
+    git_dir: Path,
+    base_ref: str,
+    *,
+    require_commits: bool = True,
+) -> tuple[str, str, str, str | None]:
+    """Enforce all fail-closed pre-rewrite invariants. Returns (branch, head, merge_base, remote_sha)."""
+    if worktree == primary:
+        raise HygieneRefused(
+            f"Refusing rewrite in primary checkout ({primary}); run inside a linked worktree."
+        )
+    branch = current_branch(worktree)
+    if not branch:
+        raise HygieneRefused("Refusing rewrite on detached HEAD.")
+    if protected_branch(branch):
+        raise HygieneRefused(f"Refusing rewrite on protected branch {branch!r}.")
+
+    for marker in ACTIVE_GIT_OPS:
+        if (git_dir / marker).exists():
+            raise HygieneRefused(
+                f"Refusing rewrite while git operation ({marker}) is in progress."
+            )
+
+    status_lines = [
+        line
+        for line in git_lines(worktree, "status", "--porcelain")
+        if line not in ("?? .worktrees/", "?? .worktrees")
+    ]
+    if status_lines:
+        raise HygieneRefused(
+            f"Refusing rewrite on dirty worktree/index ({len(status_lines)} entries); commit or stash first."
+        )
+
+    head = git(worktree, "rev-parse", "HEAD")
+    merge_base = git(worktree, "merge-base", base_ref, "HEAD")
+    if require_commits and merge_base == head:
+        raise HygieneRefused(f"Refusing rewrite: HEAD ({head[:10]}) has no commits ahead of {base_ref}.")
+
+    # Never rewrite commits already reachable from another remote branch
+    shas = git_lines(worktree, "rev-list", f"{merge_base}..HEAD")
+    if shas:
+        remote_refs = git_lines(worktree, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
+        own_remote = f"refs/remotes/origin/{branch}"
+        for rref in remote_refs:
+            if rref in (own_remote, "refs/remotes/origin/HEAD"):
+                continue
+            for sha in shas:
+                if is_ancestor(worktree, sha, rref):
+                    raise HygieneRefused(
+                        f"Refusing rewrite: commit {sha[:10]} is already merged/present on {rref}."
+                    )
+
+    # Remote ancestry lease check via authoritative `git ls-remote`
+    remote_sha = query_remote_branch_sha(worktree, branch)
+    if remote_sha is not None and not is_ancestor(worktree, remote_sha, head):
+        raise HygieneRefused(
+            f"Refusing rewrite: origin/{branch} ({remote_sha[:10]}) is not an ancestor of local HEAD ({head[:10]}). "
+            "Pull/reconcile unseen remote commits first."
+        )
+
+    return branch, head, merge_base, remote_sha
+
+
+def create_backup_ref(worktree: Path, branch: str, old_head: str) -> str:
+    sanitized = sanitize_branch(branch)
+    epoch = int(time.time())
+    prefix = f"refs/wt-backup/squash/{sanitized}/{epoch}"
+    ref = prefix
+    suffix = 1
+    while ref_exists(worktree, ref):
+        ref = f"{prefix}-{suffix}"
+        suffix += 1
+    git(worktree, "update-ref", ref, old_head)
+    return ref
+
+
+def validate_plan(plan_data: Any, branch_files: list[str]) -> list[dict[str, Any]]:
+    if not isinstance(plan_data, dict) or not isinstance(plan_data.get("commits"), list):
+        raise HygieneRefused("Invalid plan JSON: expected object with 'commits' list.")
+    raw_commits = plan_data["commits"]
+    if not raw_commits:
+        raise HygieneRefused("Invalid plan JSON: 'commits' list must not be empty.")
+    if not branch_files:
+        raise HygieneRefused("Net diff against base is empty; nothing to regroup.")
+
+    expected = set(branch_files)
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(raw_commits, 1):
+        if not isinstance(entry, dict):
+            raise HygieneRefused(f"Plan commit #{idx} must be an object.")
+        msg = entry.get("message")
+        paths = entry.get("paths")
+        if not isinstance(msg, str) or not msg.strip():
+            raise HygieneRefused(f"Plan commit #{idx} missing non-empty 'message'.")
+        subject = msg.splitlines()[0].strip()
+        if len(subject) > 72:
+            raise HygieneRefused(
+                f"Plan commit #{idx} subject exceeds 72 chars ({len(subject)}): {subject!r}"
+            )
+        if not CONVENTIONAL_RE.match(subject):
+            raise HygieneRefused(
+                f"Plan commit #{idx} subject is not a valid Conventional Commit: {subject!r}"
+            )
+        if not isinstance(paths, list) or not paths:
+            raise HygieneRefused(f"Plan commit #{idx} must specify a non-empty 'paths' list.")
+
+        norm_paths: list[str] = []
+        layers_in_commit: set[str] = set()
+        for raw_p in paths:
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                raise HygieneRefused(f"Plan commit #{idx} contains invalid path {raw_p!r}.")
+            p = raw_p.strip()
+            posix = PurePosixPath(p)
+            if posix.is_absolute() or ".." in posix.parts:
+                raise HygieneRefused(f"Plan commit #{idx} contains unsafe path {p!r}.")
+            norm = str(posix)
+            if is_forbidden_path(norm):
+                raise HygieneRefused(f"Plan commit #{idx} includes forbidden path {norm!r}.")
+            if norm in seen:
+                raise HygieneRefused(f"Plan path {norm!r} appears in more than one commit.")
+            if norm not in expected:
+                raise HygieneRefused(
+                    f"Plan path {norm!r} is not in git diff --name-only <merge-base>..HEAD."
+                )
+            seen.add(norm)
+            norm_paths.append(norm)
+            layer = layer_for_path(norm)
+            if layer:
+                layers_in_commit.add(layer)
+
+        if len(layers_in_commit) > 1:
+            raise HygieneRefused(
+                f"Plan commit #{idx} mixes multiple lib/*-layer directories: "
+                + ", ".join(sorted(layers_in_commit))
+            )
+        validated.append({"message": msg.strip(), "paths": norm_paths})
+
+    missing = sorted(expected - seen)
+    if missing:
+        sample = ", ".join(missing[:10])
+        more = f" (+{len(missing) - 10} more)" if len(missing) > 10 else ""
+        raise HygieneRefused(f"Plan is missing changed path(s): {sample}{more}")
+
+    return validated
+
+
+def format_force_with_lease(branch: str, remote_sha: str, *, use_batch: bool) -> str:
+    if use_batch:
+        return f"wt push -- --force-with-lease=refs/heads/{branch}:{remote_sha} origin {branch}"
+    return f"git push --force-with-lease=refs/heads/{branch}:{remote_sha} origin {branch}"
+
+
+def execute_rewrite(
+    worktree: Path,
+    primary: Path,
+    branch: str,
+    old_head: str,
+    base_ref: str,
+    merge_base: str,
+    remote_sha: str | None,
+    plan_commits: list[dict[str, Any]],
+    *,
+    batch_tools: dict[str, Any],
+    allow_autofix: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    use_batch = bool(batch_tools.get("enabled"))
+    lease_cmd = (
+        format_force_with_lease(branch, remote_sha, use_batch=use_batch)
+        if remote_sha
+        else None
+    )
+    if dry_run:
+        return {
+            "status": "dry-run",
+            "branch": branch,
+            "old_head": old_head,
+            "base_ref": base_ref,
+            "merge_base": merge_base,
+            "planned_commits": len(plan_commits),
+            "commits": plan_commits,
+            "use_batch": use_batch,
+            "remote_sha": remote_sha,
+            "force_with_lease_cmd": lease_cmd,
+        }
+
+    old_tree = git(worktree, "rev-parse", f"{old_head}^{{tree}}")
+    backup_ref = create_backup_ref(worktree, branch, old_head)
+
+    def rollback() -> None:
+        run(["git", "-C", str(worktree), "reset", "--hard", backup_ref], check=False)
+
+    autofix_applied = False
+    try:
+        if use_batch:
+            # Retire any pre-existing active batch marker cleanly before reset + begin
+            run([*batch_tools["batch_cmd"], "retire", "--branch", branch], cwd=worktree, check=False)
+
+        git(worktree, "reset", "--soft", merge_base)
+        git(worktree, "reset", "HEAD")
+
+        if use_batch:
+            begin_res = run(
+                [*batch_tools["batch_cmd"], "begin", "--base", base_ref, "--allow-dirty"],
+                cwd=worktree,
+                check=False,
+            )
+            if begin_res.returncode != 0:
+                raise HygieneError(
+                    f"batch begin failed ({begin_res.returncode}): {begin_res.stderr.strip() or begin_res.stdout.strip()}"
+                )
+
+        new_shas: list[str] = []
+        for entry in plan_commits:
+            git(worktree, "add", "-A", "--", *entry["paths"])
+            if use_batch:
+                c_res = run(
+                    [*batch_tools["commit_cmd"], "-m", entry["message"]],
+                    cwd=worktree,
+                    check=False,
+                )
+                if c_res.returncode != 0:
+                    raise HygieneError(
+                        f"batch commit failed ({c_res.returncode}): {c_res.stderr.strip() or c_res.stdout.strip()}"
+                    )
+            else:
+                c_res = run(
+                    ["git", "-C", str(worktree), "commit", "-m", entry["message"]],
+                    check=False,
+                )
+                if c_res.returncode != 0:
+                    raise HygieneError(
+                        f"git commit failed ({c_res.returncode}): {c_res.stderr.strip() or c_res.stdout.strip()}"
+                    )
+            new_shas.append(git(worktree, "rev-parse", "HEAD"))
+
+        if use_batch:
+            v_res = run([*batch_tools["batch_cmd"], "verify"], cwd=worktree, check=False)
+            dirty_after = git_lines(worktree, "status", "--porcelain")
+            if dirty_after:
+                if not allow_autofix:
+                    raise HygieneError(
+                        "batch verify produced working-tree edits without --allow-autofix; rolling back."
+                    )
+                git(worktree, "add", "-A")
+                amend_res = run(
+                    [*batch_tools["commit_cmd"], "--amend", "--no-edit"],
+                    cwd=worktree,
+                    check=False,
+                )
+                if amend_res.returncode != 0:
+                    raise HygieneError(
+                        f"batch commit --amend failed ({amend_res.returncode}): "
+                        f"{amend_res.stderr.strip() or amend_res.stdout.strip()}"
+                    )
+                new_shas[-1] = git(worktree, "rev-parse", "HEAD")
+                autofix_applied = True
+                # Re-verify so the batch receipt binds the final amended HEAD cleanly
+                v2_res = run([*batch_tools["batch_cmd"], "verify"], cwd=worktree, check=False)
+                dirty_after_v2 = git_lines(worktree, "status", "--porcelain")
+                if v2_res.returncode != 0 or dirty_after_v2:
+                    raise HygieneError(
+                        f"batch re-verify after autofix failed (rc={v2_res.returncode}, dirty={len(dirty_after_v2)}): "
+                        f"{v2_res.stderr.strip() or v2_res.stdout.strip()}"
+                    )
+            elif v_res.returncode != 0:
+                raise HygieneError(
+                    f"batch verify failed ({v_res.returncode}): {v_res.stderr.strip() or v_res.stdout.strip()}"
+                )
+
+        # Zero-byte tree-diff proof (strict unless --allow-autofix applied edits)
+        new_head = git(worktree, "rev-parse", "HEAD")
+        new_tree = git(worktree, "rev-parse", "HEAD^{tree}")
+        dirty_final = [
+            l
+            for l in git_lines(worktree, "status", "--porcelain")
+            if l not in ("?? .worktrees/", "?? .worktrees")
+        ]
+        diff_check = run(["git", "-C", str(worktree), "diff", "--quiet", old_head, new_head], check=False)
+        tree_match = (new_tree == old_tree) and (diff_check.returncode == 0) and (not dirty_final)
+
+        if not tree_match:
+            if allow_autofix and autofix_applied and not dirty_final:
+                pass
+            else:
+                raise HygieneError(
+                    f"Zero-byte tree-diff proof failed (old_tree={old_tree[:10]}, new_tree={new_tree[:10]}, "
+                    f"dirty={len(dirty_final)}); rolled back to {backup_ref}."
+                )
+    except Exception:
+        rollback()
+        raise
+
+    return {
+        "status": "squashed",
+        "branch": branch,
+        "old_head": old_head,
+        "new_head": git(worktree, "rev-parse", "HEAD"),
+        "merge_base": merge_base,
+        "backup_ref": backup_ref,
+        "tree_match": tree_match,
+        "autofix_applied": autofix_applied,
+        "commits_created": new_shas,
+        "use_batch": use_batch,
+        "remote_sha": remote_sha,
+        "force_with_lease_cmd": lease_cmd,
+    }
+
+
+def run_restore(worktree: Path, primary: Path, git_dir: Path, explicit_ref: str | None, dry_run: bool) -> dict[str, Any]:
+    if worktree == primary:
+        raise HygieneRefused(f"Refusing restore in primary checkout ({primary}); run inside a linked worktree.")
+    branch = current_branch(worktree)
+    if not branch:
+        raise HygieneRefused("Refusing restore on detached HEAD.")
+    if protected_branch(branch):
+        raise HygieneRefused(f"Refusing restore on protected branch {branch!r}.")
+    for marker in ACTIVE_GIT_OPS:
+        if (git_dir / marker).exists():
+            raise HygieneRefused(f"Refusing restore while git operation ({marker}) is in progress.")
+    dirty = [
+        l
+        for l in git_lines(worktree, "status", "--porcelain")
+        if l not in ("?? .worktrees/", "?? .worktrees")
+    ]
+    if dirty:
+        raise HygieneRefused(f"Refusing restore on dirty worktree ({len(dirty)} entries).")
+
+    if explicit_ref:
+        if not ref_exists(worktree, explicit_ref):
+            raise HygieneError(f"Backup ref not found: {explicit_ref}")
+        backup_ref = explicit_ref
+    else:
+        sanitized = sanitize_branch(branch)
+        prefix = f"refs/wt-backup/squash/{sanitized}/"
+        refs = git_lines(worktree, "for-each-ref", "--sort=-refname", "--format=%(refname)", prefix)
+        if not refs:
+            raise HygieneError(f"No backup refs found under {prefix}")
+        # Sort by numeric epoch suffix descending (fallback refname)
+        def sort_key(r: str) -> tuple[int, int, str]:
+            tail = r.rsplit("/", 1)[-1]
+            m = re.match(r"^(\d+)(?:-(\d+))?$", tail)
+            if m:
+                return (int(m.group(1)), int(m.group(2) or 0), r)
+            return (0, 0, r)
+
+        refs.sort(key=sort_key, reverse=True)
+        backup_ref = refs[0]
+
+    target_sha = git(worktree, "rev-parse", f"{backup_ref}^{{commit}}")
+    old_head = git(worktree, "rev-parse", "HEAD")
+    if dry_run:
+        return {
+            "status": "dry-run-restore",
+            "branch": branch,
+            "current_head": old_head,
+            "backup_ref": backup_ref,
+            "target_sha": target_sha,
+        }
+    git(worktree, "reset", "--hard", backup_ref)
+    return {
+        "status": "restored",
+        "branch": branch,
+        "previous_head": old_head,
+        "backup_ref": backup_ref,
+        "restored_head": git(worktree, "rev-parse", "HEAD"),
+    }
+
+
+def strip_private_fields(audit: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in audit.items() if not k.startswith("_")}
+
+
+def print_audit_human(audit: dict[str, Any], *, gate: bool) -> None:
+    verdict = audit["verdict"]
+    line = (
+        f"[history-hygiene:{verdict}] branch={audit['branch'] or 'DETACHED'} "
+        f"base={audit['base_ref']} commits={audit['commit_count']} "
+        f"unique_files={audit['unique_files']} churn={audit['churn_ratio']} "
+        f"noise={audit['noise_commits']} topics={len(audit['topic_buckets'])} "
+        f"target={audit['target_commits']}"
+    )
+    stream = sys.stderr if (verdict == "bloat" and gate) or verdict == "warn" else sys.stdout
+    print(line, file=stream)
+    if verdict == "bloat":
+        print("Suggested regrouping plan skeleton:", file=stream)
+        print(json.dumps(audit["suggested_plan"], indent=2), file=stream)
+        if audit["remote_branch_exists"]:
+            print(
+                f"Note: origin/{audit['branch']} exists ({audit['remote_sha'][:10]}); "
+                "use explicit `wt squash -- --plan <plan.json>` then push with `--force-with-lease`.",
+                file=stream,
+            )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="history-hygiene",
+        description="Audit branch commit sprawl and perform fail-closed atomic squashing (`wt squash`).",
+    )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--audit", action="store_true", help="Read-only branch history hygiene audit (default)")
+    mode.add_argument("--auto", action="store_true", help="Deterministic 1-commit squash (single-topic or --force-single)")
+    mode.add_argument("--plan", metavar="PLAN_JSON", help="Semantic 1..N atomic regrouping from JSON plan file")
+    mode.add_argument("--restore", action="store_true", help="Restore HEAD from refs/wt-backup/squash/<branch>/*")
+
+    p.add_argument("--cwd", default=None, help="Working directory (defaults to current directory)")
+    p.add_argument("--base", default=None, help="Base branch/ref (defaults to repo default branch)")
+    p.add_argument("--gate", action="store_true", help="With --audit: exit 2 on bloat, 0 on clean/warn")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.add_argument("--message", "-m", default=None, help="Commit message for --auto")
+    p.add_argument("--force-single", action="store_true", help="Allow --auto even with multiple topic buckets")
+    p.add_argument("--allow-pushed", action="store_true", help="Allow --auto when origin/<branch> already exists")
+    p.add_argument("--allow-autofix", action="store_true", help="Allow --plan when verify hook autofixes files")
+    p.add_argument("--ref", default=None, help="Explicit backup ref for --restore")
+    p.add_argument("--dry-run", action="store_true", help="Validate and print plan without mutating git state")
+    batch_grp = p.add_mutually_exclusive_group()
+    batch_grp.add_argument("--use-batch", action="store_true", help="Use wt batch begin/commit/verify flow")
+    batch_grp.add_argument("--no-batch", action="store_true", help="Use plain git commit flow")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cwd = canonical_path(args.cwd or os.getcwd())
+
+    try:
+        worktree, primary, git_dir = git_roots(cwd)
+
+        if args.restore:
+            res = run_restore(worktree, primary, git_dir, args.ref, dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"[{res['status']}] {res['branch']} -> {res['backup_ref']}")
+            return EXIT_OK
+
+        base_ref = resolve_base_ref(worktree, primary, args.base)
+
+        if args.auto:
+            branch, old_head, merge_base, remote_sha = guard_rewrite_safety(
+                worktree, primary, git_dir, base_ref, require_commits=True
+            )
+            audit = compute_audit(worktree, primary, base_ref)
+            if audit["commit_count"] <= 1:
+                out = {
+                    "status": "noop",
+                    "reason": "branch already has <= 1 commit",
+                    "branch": branch,
+                    "head": old_head,
+                }
+                print(json.dumps(out, indent=2) if args.json else f"[noop] {branch}: already 1 commit")
+                return EXIT_OK
+
+            batch_tools = resolve_batch_tools(
+                primary, force_use=args.use_batch, force_disable=args.no_batch
+            )
+            if remote_sha is not None and not args.allow_pushed:
+                lease = format_force_with_lease(
+                    branch, remote_sha, use_batch=bool(batch_tools.get("enabled"))
+                )
+                raise HygieneRefused(
+                    f"Refusing automatic squash: origin/{branch} already exists ({remote_sha[:10]}). "
+                    f"Run explicit `wt squash -- --plan <plan.json>` or `wt squash -- --auto --allow-pushed`, "
+                    f"then push with: {lease}"
+                )
+
+            buckets = audit["topic_buckets"]
+            if len(buckets) > 1 and not args.force_single:
+                raise HygieneRefused(
+                    f"Refusing --auto across {len(buckets)} topic buckets ({', '.join(sorted(buckets))}). "
+                    "Use `--plan <plan.json>` for semantic 1..N commits or pass `--force-single`."
+                )
+
+            branch_files = audit["_branch_files"]
+            if not branch_files:
+                raise HygieneRefused("Net diff against base is empty; nothing to squash.")
+            for p in branch_files:
+                if is_forbidden_path(p):
+                    raise HygieneRefused(f"Refusing squash: diff contains forbidden path {p!r}.")
+
+            msg = args.message.strip() if args.message else choose_auto_message(audit["_commits"])
+            if not msg:
+                raise HygieneRefused(
+                    "Unable to derive a clean commit subject automatically (only noise/WIP commits found); "
+                    "pass `--message \"<type>(<scope>): <summary>\"`."
+                )
+            if NOISE_SUBJECT_RE.match(msg):
+                raise HygieneRefused(f"Refusing noise/WIP commit subject for --auto: {msg!r}")
+
+            res = execute_rewrite(
+                worktree,
+                primary,
+                branch,
+                old_head,
+                base_ref,
+                merge_base,
+                remote_sha,
+                [{"message": msg, "paths": branch_files}],
+                batch_tools=batch_tools,
+                allow_autofix=False,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"[{res['status']}] {branch}: {audit['commit_count']} -> 1 commit "
+                    f"({res.get('new_head', old_head)[:10]})"
+                )
+                if res.get("force_with_lease_cmd"):
+                    print(f"Push with: {res['force_with_lease_cmd']}")
+            return EXIT_OK
+
+        if args.plan:
+            branch, old_head, merge_base, remote_sha = guard_rewrite_safety(
+                worktree, primary, git_dir, base_ref, require_commits=True
+            )
+            plan_path = Path(args.plan).expanduser()
+            if not plan_path.is_file():
+                raise HygieneError(f"Plan file not found: {plan_path}")
+            try:
+                plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise HygieneRefused(f"Invalid JSON in {plan_path}: {exc}") from exc
+
+            branch_files = git_lines(worktree, "diff", "--name-only", f"{merge_base}..HEAD")
+            validated = validate_plan(plan_data, branch_files)
+            batch_tools = resolve_batch_tools(
+                primary, force_use=args.use_batch, force_disable=args.no_batch
+            )
+            res = execute_rewrite(
+                worktree,
+                primary,
+                branch,
+                old_head,
+                base_ref,
+                merge_base,
+                remote_sha,
+                validated,
+                batch_tools=batch_tools,
+                allow_autofix=args.allow_autofix,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"[{res['status']}] {branch}: regrouped into {len(validated)} commit(s) "
+                    f"({res.get('new_head', old_head)[:10]})"
+                )
+                if res.get("force_with_lease_cmd"):
+                    print(f"Push with: {res['force_with_lease_cmd']}")
+            return EXIT_OK
+
+        # Default / --audit
+        audit = compute_audit(worktree, primary, base_ref)
+        public_audit = strip_private_fields(audit)
+        if args.json:
+            print(json.dumps(public_audit, indent=2))
+        else:
+            print_audit_human(public_audit, gate=args.gate)
+        if args.gate and public_audit["verdict"] == "bloat":
+            return EXIT_GATE_REFUSED
+        return EXIT_OK
+
+    except HygieneRefused as exc:
+        if args.json:
+            print(json.dumps({"status": "refused", "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR [hygiene]: {exc}", file=sys.stderr)
+        return EXIT_GATE_REFUSED
+    except HygieneError as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
