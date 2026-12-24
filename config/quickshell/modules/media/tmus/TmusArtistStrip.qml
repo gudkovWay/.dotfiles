@@ -62,7 +62,7 @@ Item {
 
             Label {
                 visible: root.focusedZone && !root.compact
-                text: "←/→ select · Enter / Ctrl+L profile"
+                text: "h/l · ←/→ select · Enter / Ctrl+L profile"
                 font.pixelSize: 10
                 font.weight: Font.Normal
                 color: Qt.alpha(Theme.subtext, 0.72)

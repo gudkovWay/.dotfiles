@@ -886,6 +886,21 @@ Item {
         }
     }
 
+    function isHorizontalItemZone() {
+        if (stackDepth === 0) {
+            if (!searching && rootTab === "foryou" && forYouSubTab === 0 && forYouZone === "artists")
+                return true;
+            if (searching && searchScope === "all" && searchZone === "artists")
+                return true;
+            if (searching && (searchScope === "artists" || searchScope === "albums"))
+                return true;
+            return false;
+        }
+        if (activeViewType === "artist" && (frameSubTab === artistView.tabReleases || frameSubTab === artistView.tabRelated))
+            return true;
+        return false;
+    }
+
     function moveHorizontal(delta, isAutoRepeat) {
         noteKeyboardNav();
         if (stackDepth === 0) {
@@ -1579,13 +1594,13 @@ Item {
             return;
         }
 
-        // Horizontal navigation (plain only, Bug R1): Left / Right
-        if (event.key === Qt.Key_Left && plain) {
+        // Horizontal navigation (plain only, Bug R1): Left / Right, plus h/l (scans 43/46, RU р/д) on horizontal strips & 2-col grids
+        if (plain && (event.key === Qt.Key_Left || (isHorizontalItemZone() && (event.key === Qt.Key_H || scan === 43 || ch === "р")))) {
             moveHorizontal(-1, event.isAutoRepeat);
             event.accepted = true;
             return;
         }
-        if (event.key === Qt.Key_Right && plain) {
+        if (plain && (event.key === Qt.Key_Right || (isHorizontalItemZone() && (event.key === Qt.Key_L || scan === 46 || ch === "д")))) {
             moveHorizontal(1, event.isAutoRepeat);
             event.accepted = true;
             return;
