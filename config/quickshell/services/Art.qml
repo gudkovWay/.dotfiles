@@ -14,6 +14,9 @@ Singleton {
     // Remote url -> local file url, once downloaded
     property var files: ({})
     property var pending: ({})
+    // Negative cache for failed fetches (url -> timestamp ms), avoiding retry storms when offline
+    property var failed: ({})
+    readonly property int failTtlMs: 60000
 
     // What an Image should load: the cached copy, the url itself if it's already local, or nothing yet
     function local(url) {
@@ -24,6 +27,8 @@ Singleton {
 
     function fetch(url) {
         if (!/^https?:/.test(url) || url in files || url in pending)
+            return;
+        if (url in failed && (Date.now() - failed[url]) < failTtlMs)
             return;
         pending[url] = true;
         job.createObject(root, { url: url, path: dir + "/" + Qt.md5(url) });
@@ -60,8 +65,12 @@ Singleton {
 
             onExited: code => {
                 delete root.pending[url];
-                if (code === 0)
+                if (code === 0) {
+                    delete root.failed[url];
                     root.files = Object.assign({}, root.files, { [url]: "file://" + path });
+                } else {
+                    root.failed[url] = Date.now();
+                }
                 proc.destroy();
             }
         }

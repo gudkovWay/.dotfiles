@@ -60,6 +60,7 @@ Scope {
     Behavior on gray { NumberAnimation { duration: 600; easing.type: Easing.InOutQuad } }
 
     property bool wantOpen: false
+    property bool pendingOpen: false
     property bool dropVisible: false
     readonly property bool dropOpen: dropLoader.item?.open ?? false
     readonly property bool dropLanded: dropLoader.item?.landed ?? false
@@ -105,25 +106,64 @@ Scope {
         const d = dropLoader.item;
         if (!d || !d.open)
             return;
-        if (root.queue)
-            d.tmusView.forceActiveFocus();
-        else
+        if (root.queue) {
+            if (!d.tmusView.inSearchMode)
+                d.tmusView.forceActiveFocus();
+        } else {
             d.keysItem.forceActiveFocus();
+        }
+    }
+
+    function openShade() {
+        root.wantOpen = true;
+        if (dropLoader.item) {
+            root.pendingOpen = false;
+            if (!dropLoader.item.open)
+                dropLoader.item.show();
+        } else {
+            root.pendingOpen = true;
+        }
+    }
+
+    function hasPreservedSession() {
+        return (Tmus.savedSearchText && Tmus.savedSearchText.trim().length > 0)
+            || (Tmus.savedViewStack && Tmus.savedViewStack.length > 0);
     }
 
     function openListTab(tabName) {
-        if (root.dropOpen && root.queue && Tmus.tab === tabName) {
-            dropLoader.item?.toggle();
+        if (tabName === "queue" && root.dropOpen && root.queue) {
+            dropLoader.item?.hide();
             return;
         }
-        Tmus.tab = tabName;
+        if (tabName !== "queue" && root.dropOpen && root.queue && Tmus.tab === tabName && !root.hasPreservedSession()) {
+            dropLoader.item?.hide();
+            return;
+        }
+        if (tabName !== "queue" || !root.hasPreservedSession())
+            Tmus.tab = tabName;
         root.sync();
         root.queue = true;
-        if (!root.dropOpen) {
-            root.wantOpen = true;
-            dropLoader.item?.toggle();
-        }
+        if (!root.dropOpen)
+            root.openShade();
         Qt.callLater(root.focusActiveSurface);
+    }
+
+    function openSearchView() {
+        root.sync();
+        root.queue = true;
+        if (!root.dropOpen)
+            root.openShade();
+        Qt.callLater(() => dropLoader.item?.tmusView?.openSearchMode?.());
+    }
+
+    function openCurrentArtistView() {
+        if (!root.isTmus || (!Tmus.track && !Tmus.trackId))
+            return;
+        root.sync();
+        root.queue = true;
+        if (!root.dropOpen)
+            root.openShade();
+        Qt.callLater(() => dropLoader.item?.tmusView?.openCurrentTrackArtist?.());
     }
 
     onQueueChanged: Qt.callLater(root.focusActiveSurface)
@@ -133,9 +173,11 @@ Scope {
 
         function toggle(): void {
             root.sync();
-            if (!root.dropOpen)
-                root.wantOpen = true;
-            dropLoader.item?.toggle();
+            if (root.dropOpen) {
+                dropLoader.item?.hide();
+            } else {
+                root.openShade();
+            }
         }
         // Super+Alt+M: тот же экран, сразу со списком tmus (повторное нажатие закрывает)
         function queue(): void {
@@ -150,6 +192,9 @@ Scope {
             return JSON.stringify({
                 open: root.dropOpen, queue: root.queue, hasTrack: root.hasTrack,
                 title: root.player?.trackTitle ?? "", tab: Tmus.tab,
+                query: Tmus.query, savedSearchText: Tmus.savedSearchText,
+                searchLoading: Tmus.searchLoading,
+                viewDepth: Tmus.savedViewStack ? Tmus.savedViewStack.length : 0,
                 queueIndex: Tmus.queueIndex,
                 queueRows: Tmus.queue.length, libraryRows: Tmus.library.length,
                 tracks: Tmus.playlistTracks.length,
@@ -193,6 +238,14 @@ Scope {
     LazyLoader {
         id: dropLoader
         active: root.wantOpen || root.dropVisible || root.keepLoaded
+        onItemChanged: {
+            if (item && root.pendingOpen) {
+                root.pendingOpen = false;
+                if (!item.open)
+                    item.show();
+                Qt.callLater(root.focusActiveSurface);
+            }
+        }
 
         DropShade {
             id: drop
@@ -291,31 +344,57 @@ Scope {
             z: root.queue ? 5 : 0
             focus: true
 
-            // Key codes, not text, so both EN and RU layouts work
+            // Key codes + physical XKB scancodes (evdev+8) so both EN and RU layouts work
             Keys.onPressed: event => {
                 const p = root.player;
-                const shift = event.modifiers & Qt.ShiftModifier;
-                const ctrl = event.modifiers & Qt.ControlModifier;
-                if (root.canSetVolume && ctrl && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+                const shift = !!(event.modifiers & Qt.ShiftModifier);
+                const ctrl = !!(event.modifiers & Qt.ControlModifier);
+                const alt = !!(event.modifiers & Qt.AltModifier);
+                const meta = !!(event.modifiers & Qt.MetaModifier);
+                const bare = !ctrl && !alt && !meta && !shift;
+                const scan = event.nativeScanCode;
+                if (root.canSetVolume && ctrl && !alt && !meta && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
                     const step = event.key === Qt.Key_Up ? 1 : -1;
                     volumeControl.reveal();
                     root.setVolume((Math.round(root.volume * 100) + step) / 100);
-                } else if (event.key === Qt.Key_Escape && root.queue && root.hasTrack)
-                    root.queue = false;
-                else if (event.key === Qt.Key_Escape)
-                    drop.hide();
-                else if (root.queue)
+                } else if (event.key === Qt.Key_Escape) {
+                    if (!event.isAutoRepeat) {
+                        if (root.queue && root.hasTrack)
+                            root.queue = false;
+                        else
+                            drop.hide();
+                    }
+                } else if (root.queue) {
                     return;
-                else if (event.key === Qt.Key_Space && p?.canTogglePlaying)
-                    p.togglePlaying();
-                else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && shift && root.seekable)
+                } else if (event.key === Qt.Key_Space && bare && p?.canTogglePlaying) {
+                    if (!event.isAutoRepeat)
+                        p.togglePlaying();
+                } else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && shift && !ctrl && !alt && !meta && root.seekable) {
                     root.seekTo((root.position + (event.key === Qt.Key_Left ? -5 : 5)) / root.length);
-                else if (event.key === Qt.Key_Left && p?.canGoPrevious)
+                } else if (event.key === Qt.Key_Left && bare && p?.canGoPrevious) {
                     p.previous();
-                else if (event.key === Qt.Key_Right && p?.canGoNext)
+                } else if (event.key === Qt.Key_Right && bare && p?.canGoNext) {
                     p.next();
-                else
+                } else if ((!ctrl && !alt && !meta && (event.key === Qt.Key_Slash || scan === 61))
+                        || (ctrl && !alt && !meta && (event.key === Qt.Key_F || scan === 41))) {
+                    if (!event.isAutoRepeat)
+                        root.openSearchView();
+                } else if (bare && (event.key === Qt.Key_Q || scan === 24 || event.key === Qt.Key_Tab)) {
+                    if (!event.isAutoRepeat)
+                        root.queue = true;
+                } else if (bare && (event.key === Qt.Key_A || scan === 38) && root.isTmus && (Tmus.track || Tmus.trackId)) {
+                    if (!event.isAutoRepeat)
+                        root.openCurrentArtistView();
+                } else if (bare && (event.key === Qt.Key_L || scan === 46) && (root.canLikeTmus || root.canLikeSpotify)) {
+                    if (!event.isAutoRepeat) {
+                        if (root.canLikeTmus)
+                            Tmus.toggleLike(Tmus.trackId);
+                        else if (root.canLikeSpotify)
+                            SpotifyLike.toggle();
+                    }
+                } else {
                     return;
+                }
                 event.accepted = true;
             }
         }
@@ -429,12 +508,25 @@ Scope {
                     }
 
                     Label {
+                        id: shadeArtistLabel
+                        readonly property bool clickable: root.isTmus && !!(Tmus.track || Tmus.trackId)
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.min(implicitWidth, shadeProvBadge.visible ? 710 : 760)
                         text: root.player?.trackArtist ?? ""
                         font.pixelSize: 18
+                        font.underline: clickable && shadeArtistMouse.containsMouse
                         elide: Text.ElideRight
-                        color: Theme.subtext
+                        color: clickable && shadeArtistMouse.containsMouse ? Theme.text : Theme.subtext
+                        Behavior on color { ColorAnimation { duration: Theme.anim } }
+
+                        MouseArea {
+                            id: shadeArtistMouse
+                            anchors.fill: parent
+                            enabled: shadeArtistLabel.clickable
+                            hoverEnabled: true
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: root.openCurrentArtistView()
+                        }
                     }
                 }
             }
@@ -793,7 +885,7 @@ Scope {
             parent: keys
             anchors.centerIn: parent
             anchors.verticalCenterOffset: Theme.barHeight / 2
-            width: Math.min(720, Math.max(420, drop.width - 80))
+            width: Math.min(760, Math.max(540, drop.width - 80))
             active: root.queue && drop.open
             enabled: root.queue
             opacity: root.queue ? 1 : 0
@@ -831,6 +923,46 @@ Scope {
                 text: "Nothing playing"
                 font.pixelSize: 20
                 color: Theme.subtext
+            }
+
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: emptyBrowseRow.implicitWidth + 28
+                height: 38
+                radius: 19
+                color: Qt.alpha(Theme.accent, emptyBrowseMouse.containsMouse ? 0.24 : 0.14)
+                border.width: 1
+                border.color: Qt.alpha(Theme.accent, emptyBrowseMouse.containsMouse ? 0.5 : 0.28)
+                Behavior on color { ColorAnimation { duration: Theme.anim } }
+
+                Row {
+                    id: emptyBrowseRow
+                    anchors.centerIn: parent
+                    spacing: 8
+
+                    Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "search"
+                        font.pixelSize: 18
+                        color: Theme.accent
+                    }
+
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Search & Browse tmus"
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        color: Theme.text
+                    }
+                }
+
+                MouseArea {
+                    id: emptyBrowseMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.openSearchView()
+                }
             }
         }
         }

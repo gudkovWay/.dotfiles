@@ -90,7 +90,11 @@ Item {
         lyrics = false;
         popouts.fx = false;
         if (keyboard)
-            Qt.callLater(() => queueLoader.item?.forceActiveFocus());
+            Qt.callLater(() => {
+                const item = queueLoader.item;
+                if (item && !item.inSearchMode)
+                    item.forceActiveFocus();
+            });
     } else if (keyboard && !lyrics) {
         forceActiveFocus();
     }
@@ -115,17 +119,27 @@ Item {
         if (!keyboard || lyrics)
             return;
         if (queue)
-            Qt.callLater(() => queueLoader.item?.forceActiveFocus());
+            Qt.callLater(() => {
+                const item = queueLoader.item;
+                if (item && !item.inSearchMode)
+                    item.forceActiveFocus();
+            });
         else
             forceActiveFocus();
     }
 
     Keys.onPressed: event => {
-        if (event.key === Qt.Key_Escape)
-            popouts.close();
-        else if (event.key === Qt.Key_Space && player?.canTogglePlaying)
-            player.togglePlaying();
-        else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && (event.modifiers & Qt.ShiftModifier) && seekable)
+        if (event.key === Qt.Key_Escape) {
+            if (!event.isAutoRepeat) {
+                if (typeof popouts.back === "function")
+                    popouts.back();
+                else
+                    popouts.close();
+            }
+        } else if (event.key === Qt.Key_Space && player?.canTogglePlaying) {
+            if (!event.isAutoRepeat)
+                player.togglePlaying();
+        } else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && (event.modifiers & Qt.ShiftModifier) && seekable)
             seekTo(Math.max(0, Math.min(length, position + (event.key === Qt.Key_Left ? -5 : 5))) / length);
         else if (event.key === Qt.Key_Left && (event.modifiers & Qt.ControlModifier) && player?.canGoPrevious)
             player.previous();
