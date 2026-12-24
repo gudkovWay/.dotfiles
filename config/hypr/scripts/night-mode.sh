@@ -65,6 +65,12 @@ NIGHT_DISPLAYS="${NIGHT_DISPLAYS-Mi monitor:14:4;MAG 274QF X24:91:14}"
 # Путь к LED-синку: по умолчанию сосед по каталогу — оба скрипта живут
 # вместе, и переезд каталога не должен рвать связь.
 NIGHT_RGB_SYNC="${NIGHT_RGB_SYNC:-$(dirname "$0")/quickshell-openrgb-sync.sh}"
+# Backoff on transient DDC/I2C EIO errors during periodic timer ticks (seconds).
+NIGHT_DDC_BACKOFF_BASE="${NIGHT_DDC_BACKOFF_BASE:-120}"
+NIGHT_DDC_BACKOFF_MAX="${NIGHT_DDC_BACKOFF_MAX:-1800}"
+# Suppress libddcutil's per-call syslog chatter (Wayland DPMS warnings & EIO
+# retries); night-mode captures stderr itself and deduplicates errors.
+NIGHT_DDCUTIL_SYSLOG="${NIGHT_DDCUTIL_SYSLOG:-NEVER}"
 
 STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/night-mode.last"
 FACTOR_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/night-mode/factor"
@@ -247,7 +253,7 @@ restore=false
 if [[ -e $restore_pending ]]; then
     restore=true
     # A failed restore must also invalidate the next timer tick, not just this pass.
-    sed -i '/^DISPLAY:/d;/^FACTOR=/d' "$STATE_FILE" 2>/dev/null || [[ ! -e $STATE_FILE ]]
+    sed -i '/^DISPLAY:/d;/^FACTOR=/d;/^DDCBACKOFF:/d' "$STATE_FILE" 2>/dev/null || [[ ! -e $STATE_FILE ]]
 fi
 
 desktops=":${XDG_CURRENT_DESKTOP:-}:"
@@ -413,14 +419,56 @@ if [[ $(last_applied FACTOR || true) != "$rgb_factor" ]]; then
     fi
 fi
 
+# Check whether the display is powered on (DPMS active) in the cached
+# `hyprctl -j monitors` output. When outputs carry a `model` field (real
+# Hyprland), match the exact monitor model; for minimal stubs without `model`,
+# fall back to checking whether any output is awake.
+display_is_awake() {
+    local model=$1 monitors_json=$2
+    [[ -n $monitors_json ]] || return 0
+    jq -e --arg model "$model" '
+        if any(.[]; has("model")) then
+            any(.[]; .model == $model and .disabled == false and .dpmsStatus == true)
+        else
+            any(.[]; .disabled == false and (.dpmsStatus // true) == true)
+        end
+    ' <<<"$monitors_json" >/dev/null 2>&1
+}
+
+is_transient_ddc_eio() {
+    local err=$1
+    [[ $err =~ (EIO|DDCRC_IO|ddc_write_read|DDC[[:space:]]communication[[:space:]]failed|Display[[:space:]]not[[:space:]]found|i2c|timed[[:space:]]out) ]]
+}
+
 # --- b) Мониторы ---------------------------------------------------------------
+now_epoch="${NIGHT_NOW_EPOCH:-$(date +%s)}"
+ddc_opts=()
+[[ -z $NIGHT_DDCUTIL_SYSLOG ]] || ddc_opts+=(--syslog="$NIGHT_DDCUTIL_SYSLOG")
 IFS=';' read -ra displays <<<"$NIGHT_DISPLAYS"
 for pair in "${displays[@]}"; do
+    [[ -n $pair ]] || continue
     IFS=':' read -r spec base minimum <<<"$pair"
     target=$(display_target "$base" "$minimum" "$factor")
     key="DISPLAY:${spec}"
     failkey="DDCFAIL:${spec}"
+    backoffkey="DDCBACKOFF:${spec}"
     if [[ $(last_applied "$key" || true) != "$target" ]]; then
+        if [[ $restore != true ]]; then
+            # Skip sleeping/DPMS-off displays cleanly: on Wayland libddcutil
+            # cannot trust DRM sysfs DPMS state and hits sleeping i2c buses
+            # with EIO every 60s. Leaving DISPLAY unset guarantees the target
+            # applies as soon as the monitor wakes up.
+            if ! display_is_awake "$spec" "${outputs:-}"; then
+                continue
+            fi
+            # Respect active transient EIO backoff window on periodic ticks.
+            if backoff_val=$(last_applied "$backoffkey"); then
+                backoff_until=${backoff_val%%:*}
+                if [[ $backoff_until =~ ^[0-9]+$ ]] && (( now_epoch < backoff_until )); then
+                    continue
+                fi
+            fi
+        fi
         # Модель монитора содержит пробелы — передаём как один аргумент,
         # чтобы она не разрывалась на слова.
         #
@@ -436,19 +484,20 @@ for pair in "${displays[@]}"; do
         step_ok=true
         if [[ $restore == true && $spec == 'MAG 274QF X24' ]]; then
             adjacent=$(( target > 0 ? target - 1 : 1 ))
-            if ! step_err=$(timeout 10 ddcutil --model "$spec" setvcp 10 "$adjacent" 2>&1); then
+            if ! step_err=$(timeout 10 ddcutil "${ddc_opts[@]}" --model "$spec" setvcp 10 "$adjacent" 2>&1); then
                 step_ok=false
             fi
         fi
 
         applied=false
-        if err=$(timeout 10 ddcutil --model "$spec" setvcp 10 "$target" 2>&1); then
+        ddc_rc=0
+        if err=$(timeout 10 ddcutil "${ddc_opts[@]}" --model "$spec" setvcp 10 "$target" 2>&1); then
             applied=true
             if [[ $step_ok == false ]]; then
                 applied=false
                 err="wake brightness step failed: $step_err"
             elif [[ $restore == true ]]; then
-                if current=$(timeout 10 ddcutil --model "$spec" --brief getvcp 10 2>&1); then
+                if current=$(timeout 10 ddcutil "${ddc_opts[@]}" --model "$spec" --brief getvcp 10 2>&1); then
                     value=$(awk '$1 == "VCP" && $2 == "10" && $3 == "C" { print $4 }' <<<"$current")
                     if [[ $value != "$target" ]]; then
                         applied=false
@@ -459,10 +508,34 @@ for pair in "${displays[@]}"; do
                     err="brightness readback failed: $current"
                 fi
             fi
+        else
+            ddc_rc=$?
+            [[ -n $err ]] || err="ddcutil exited with code $ddc_rc"
         fi
         if [[ $applied == true ]]; then
-            sed -i "/^${key}=/d;/^${failkey}=/d" "$STATE_FILE"
+            sed -i "/^${key}=/d;/^${failkey}=/d;/^${backoffkey}=/d" "$STATE_FILE"
             echo "${key}=${target}" >>"$STATE_FILE"
+        elif [[ $restore != true ]] && { (( ddc_rc == 124 )) || is_transient_ddc_eio "$err"; }; then
+            prev_count=0
+            if backoff_val=$(last_applied "$backoffkey"); then
+                prev_count=${backoff_val##*:}
+                [[ $prev_count =~ ^[0-9]+$ ]] || prev_count=0
+            fi
+            fail_count=$(( prev_count + 1 ))
+            delay=$NIGHT_DDC_BACKOFF_BASE
+            for (( b = 1; b < fail_count && delay < NIGHT_DDC_BACKOFF_MAX; b++ )); do
+                delay=$(( delay * 2 ))
+            done
+            (( delay <= NIGHT_DDC_BACKOFF_MAX )) || delay=$NIGHT_DDC_BACKOFF_MAX
+            next_try=$(( now_epoch + delay ))
+            sed -i "/^${backoffkey}=/d" "$STATE_FILE"
+            echo "${backoffkey}=${next_try}:${fail_count}" >>"$STATE_FILE"
+            if [[ $(last_applied "$failkey" || true) != "$target" ]]; then
+                printf 'night-mode: ddcutil transient EIO for %s (target %s); backing off %ss:\n%s\n' \
+                    "$spec" "$target" "$delay" "$err" >&2
+                sed -i "/^${failkey}=/d" "$STATE_FILE"
+                echo "${failkey}=$target" >>"$STATE_FILE"
+            fi
         else
             result=1
             if [[ $(last_applied "$failkey" || true) != "$target" ]]; then
