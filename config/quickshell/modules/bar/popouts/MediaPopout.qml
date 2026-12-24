@@ -72,21 +72,33 @@ Item {
         return h ? h + ":" + String(m).padStart(2, "0") + ":" + sec : m + ":" + sec;
     }
 
+    Timer {
+        id: queueLeaveCool
+        interval: 800
+        onTriggered: {
+            if (!root.here && !root.popouts.pinned)
+                root.queue = false;
+        }
+    }
+
     onPlayerChanged: sync()
     onHereChanged: {
         sync();
         if (here) {
+            queueLeaveCool.stop();
             if (isTmus)
                 Tmus.refreshRatings();
         } else {
             volume.open = false;
             lyrics = false;
-            queue = false;
+            if (queue)
+                queueLeaveCool.restart();
         }
     }
     onHasTrackChanged: if (!hasTrack) lyrics = false
     onCanQueueChanged: if (!canQueue) queue = false
     onQueueChanged: if (queue) {
+        queueLeaveCool.stop();
         lyrics = false;
         popouts.fx = false;
         if (keyboard)
@@ -95,8 +107,10 @@ Item {
                 if (item && !item.inSearchMode)
                     item.forceActiveFocus();
             });
-    } else if (keyboard && !lyrics) {
-        forceActiveFocus();
+    } else {
+        queueLeaveCool.stop();
+        if (keyboard && !lyrics)
+            forceActiveFocus();
     }
 
     // Typing and tapping need the keyboard, and the panel must stay while the pointer is away
@@ -131,7 +145,9 @@ Item {
     Keys.onPressed: event => {
         if (event.key === Qt.Key_Escape) {
             if (!event.isAutoRepeat) {
-                if (typeof popouts.back === "function")
+                if (root.fx)
+                    root.popouts.fx = false;
+                else if (typeof popouts.back === "function")
                     popouts.back();
                 else
                     popouts.close();
@@ -845,6 +861,7 @@ Item {
         TmusView {
             width: queueLoader.width
             compact: true
+            persistSession: false
             active: root.queue && root.here
             onBack: {
                 root.queue = false;

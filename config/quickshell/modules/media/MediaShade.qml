@@ -61,6 +61,7 @@ Scope {
 
     property bool wantOpen: false
     property bool pendingOpen: false
+    property string pendingAction: ""
     property bool dropVisible: false
     readonly property bool dropOpen: dropLoader.item?.open ?? false
     readonly property bool dropLanded: dropLoader.item?.landed ?? false
@@ -126,8 +127,40 @@ Scope {
     }
 
     function hasPreservedSession() {
-        return (Tmus.savedSearchText && Tmus.savedSearchText.trim().length > 0)
-            || (Tmus.savedViewStack && Tmus.savedViewStack.length > 0);
+        const sess = Tmus.savedSession;
+        const savedSearch = (sess?.searchText ?? Tmus.savedSearchText ?? "").trim();
+        const savedStack = sess?.viewStack ?? Tmus.savedViewStack ?? [];
+        return savedSearch.length > 0 || (Array.isArray(savedStack) && savedStack.length > 0);
+    }
+
+    function clearPreservedSessionForTab(tabName) {
+        Tmus.savedViewStack = [];
+        Tmus.savedSearchText = "";
+        if (Tmus.savedSession && typeof Tmus.savedSession === "object") {
+            Tmus.savedSession = Object.assign({}, Tmus.savedSession, {
+                rootTab: tabName,
+                viewStack: [],
+                searchText: ""
+            });
+        }
+        Tmus.tab = tabName;
+    }
+
+    function runPendingAction() {
+        const act = root.pendingAction;
+        const tv = dropLoader.item?.tmusView;
+        if (!act || !tv)
+            return;
+        root.pendingAction = "";
+        if (act === "search") {
+            tv.openSearchMode();
+        } else if (act === "artist") {
+            tv.openCurrentTrackArtist();
+        } else if (act.startsWith("tab:")) {
+            const tabName = act.slice(4);
+            if (tabName !== "queue")
+                tv.switchRootTab(tabName);
+        }
     }
 
     function openListTab(tabName) {
@@ -139,13 +172,22 @@ Scope {
             dropLoader.item?.hide();
             return;
         }
-        if (tabName !== "queue") {
-            Tmus.tab = tabName;
-        } else if (!root.hasPreservedSession() && Tmus.tab !== "foryou" && Tmus.tab !== "library" && Tmus.tab !== "queue") {
-            Tmus.tab = "queue";
-        }
         root.sync();
         root.queue = true;
+        if (tabName !== "queue") {
+            if (dropLoader.item?.tmusView) {
+                root.pendingAction = "";
+                dropLoader.item.tmusView.switchRootTab(tabName);
+            } else {
+                root.clearPreservedSessionForTab(tabName);
+                root.pendingAction = "tab:" + tabName;
+            }
+        } else {
+            if (!root.hasPreservedSession() && Tmus.tab !== "foryou" && Tmus.tab !== "library" && Tmus.tab !== "queue")
+                Tmus.tab = "queue";
+            if (root.pendingAction.startsWith("tab:"))
+                root.pendingAction = "";
+        }
         if (!root.dropOpen)
             root.openShade();
         Qt.callLater(root.focusActiveSurface);
@@ -154,9 +196,16 @@ Scope {
     function openSearchView() {
         root.sync();
         root.queue = true;
-        if (!root.dropOpen)
-            root.openShade();
-        Qt.callLater(() => dropLoader.item?.tmusView?.openSearchMode?.());
+        if (dropLoader.item?.tmusView) {
+            root.pendingAction = "";
+            if (!root.dropOpen)
+                root.openShade();
+            Qt.callLater(() => dropLoader.item?.tmusView?.openSearchMode?.());
+        } else {
+            root.pendingAction = "search";
+            if (!root.dropOpen)
+                root.openShade();
+        }
     }
 
     function openCurrentArtistView() {
@@ -164,9 +213,16 @@ Scope {
             return;
         root.sync();
         root.queue = true;
-        if (!root.dropOpen)
-            root.openShade();
-        Qt.callLater(() => dropLoader.item?.tmusView?.openCurrentTrackArtist?.());
+        if (dropLoader.item?.tmusView) {
+            root.pendingAction = "";
+            if (!root.dropOpen)
+                root.openShade();
+            Qt.callLater(() => dropLoader.item?.tmusView?.openCurrentTrackArtist?.());
+        } else {
+            root.pendingAction = "artist";
+            if (!root.dropOpen)
+                root.openShade();
+        }
     }
 
     onQueueChanged: Qt.callLater(root.focusActiveSurface)
@@ -179,6 +235,7 @@ Scope {
             if (root.dropOpen) {
                 dropLoader.item?.hide();
             } else {
+                root.queue = false;
                 root.openShade();
             }
         }
@@ -195,6 +252,7 @@ Scope {
         // Диагностика без визуального осмотра
         function state(): string {
             const tv = dropLoader.item?.tmusView;
+            const sess = Tmus.savedSession;
             return JSON.stringify({
                 open: root.dropOpen, queue: root.queue, hasTrack: root.hasTrack,
                 title: root.player?.trackTitle ?? "", tab: Tmus.tab,
@@ -210,6 +268,9 @@ Scope {
                 scrollOffset: Math.round(tv?.scrollOffset ?? 0),
                 queueScrollManual: tv?.queueScrollManual ?? false,
                 playingInView: tv?.playingInView ?? false,
+                forYouSubTab: tv ? (tv.forYouSubTab ?? 0) : (sess?.forYouSubTab ?? 0),
+                forYouDiscover: tv ? (tv.forYouDiscover ?? false) : (sess?.forYouDiscover ?? false),
+                forYouScroll: tv ? (tv.forYouScrollMemory ?? ({})) : (sess?.forYouScroll ?? ({})),
                 error: Tmus.lastError
             });
         }
@@ -240,7 +301,7 @@ Scope {
     }
     Timer {
         id: shadeCool
-        interval: 2000
+        interval: 10000
         onTriggered: if (!root.wantOpen && !root.dropVisible) root.keepLoaded = false
     }
 
@@ -252,7 +313,12 @@ Scope {
                 root.pendingOpen = false;
                 if (!item.open)
                     item.show();
-                Qt.callLater(root.focusActiveSurface);
+                Qt.callLater(() => {
+                    root.runPendingAction();
+                    root.focusActiveSurface();
+                });
+            } else if (item && root.pendingAction.length > 0) {
+                Qt.callLater(root.runPendingAction);
             }
         }
 
@@ -264,14 +330,18 @@ Scope {
 
             namespace: "mediashade"
             followMotion: true
+            closeOnBackdropClick: false
+            onBackdropClicked: {
+                if (root.queue && typeof tmusView.dismissTransientOverlay === "function" && tmusView.dismissTransientOverlay())
+                    return;
+                drop.hide();
+            }
             onOpenChanged: {
                 Sfx.play(open ? "open" : "close");
                 if (open) {
                     if (root.isTmus)
                         Tmus.refreshRatings();
                     Qt.callLater(root.focusActiveSurface);
-                } else {
-                    root.queue = false;
                 }
             }
             onVisibleChanged: {
@@ -281,6 +351,8 @@ Scope {
                 } else {
                     shadeCool.restart();
                     root.wantOpen = false;
+                    root.queue = false;
+                    root.pendingAction = "";
                 }
                 root.dropVisible = visible;
             }
@@ -897,9 +969,9 @@ Scope {
             parent: keys
             anchors.centerIn: parent
             anchors.verticalCenterOffset: Theme.barHeight / 2
-            width: Math.min(760, Math.max(540, drop.width - 80))
+            width: Math.min(760, Math.max(540, (drop.width > 0 ? drop.width : (drop.screen?.width ?? 1920)) - 80))
             active: root.queue && drop.open
-            enabled: root.queue
+            enabled: root.queue && drop.open
             opacity: root.queue ? 1 : 0
             visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }

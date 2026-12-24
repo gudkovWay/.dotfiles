@@ -20,6 +20,9 @@ PanelWindow {
     default property alias content: shade.data
     readonly property Item shade: shade
     property bool followMotion: false
+    property bool closeOnBackdropClick: true
+    property var latchedScreen: null
+    signal backdropClicked()
     // "fall" (free fall with bounces), "slide" (eased drop) or one of the in-place styles
     readonly property string style: !followMotion ? "fall"
         : Theme.motionStyle !== "slide" ? Theme.motionStyle
@@ -27,6 +30,7 @@ PanelWindow {
     readonly property bool inPlace: style !== "fall" && style !== "slide"
 
     function show() {
+        latchedScreen = Quickshell.screens.find(s => s.name === Hyprland.focusedMonitor?.name) ?? Quickshell.screens[0] ?? null;
         landed = false;
         stopAll();
         open = true;
@@ -79,7 +83,8 @@ PanelWindow {
     }
 
     visible: open || slideAnim.running || revealAnim.running
-    screen: Quickshell.screens.find(s => s.name === Hyprland.focusedMonitor?.name) ?? Quickshell.screens[0]
+    onVisibleChanged: if (!visible) latchedScreen = null
+    screen: latchedScreen ?? Quickshell.screens.find(s => s.name === Hyprland.focusedMonitor?.name) ?? Quickshell.screens[0]
 
     WlrLayershell.namespace: namespace
     WlrLayershell.layer: WlrLayer.Overlay
@@ -147,7 +152,11 @@ PanelWindow {
 
         MouseArea {
             anchors.fill: parent
-            onClicked: win.hide()
+            onClicked: {
+                win.backdropClicked();
+                if (win.closeOnBackdropClick)
+                    win.hide();
+            }
         }
     }
 }
