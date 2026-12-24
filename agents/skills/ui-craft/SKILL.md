@@ -1,6 +1,6 @@
 ---
 name: ui-craft
-description: Use for UI/UX architecture, visual redesigns, motion & micro-interactions across Web, Desktop (Tern/stencil_ui/WGSL) and Android APK, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы и прошлые проекты"). Enforces DS-Strict defaults in work repos, consults the personal Design & Motion Wiki + on-demand Refero CLI, and closes the approved-cases loop.
+description: Use for UI/UX architecture, visual redesigns, multi-state concept packs, motion & micro-interactions across Web, Desktop (Tern/stencil_ui/WGSL) and Android APK, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы и прошлые проекты"). Enforces DS-Strict defaults in work repos, interactive multi-state concept packs, workspace/media craft invariants, Design & Motion Wiki + on-demand Refero CLI, and the approved-cases loop.
 ---
 
 # UI Craft · Design & Motion System
@@ -41,7 +41,30 @@ For any non-trivial UI or motion change:
    - **Web:** compositor-only CSS/WAAPI (`transform`, `opacity`, `clip-path`, View Transitions); follow `frontend-design-flow.md` when in OMP.
    - **Tern Desktop (`stencil_ui`):** prefer existing `lib/effects` GPU shaders (`perimeter-gradient()`, `flux()`, `color-field()`, `omp-intro()`, `-stencil-text-effect`, `-stencil-follow`, `-stencil-island`) over ad-hoc hacks.
    - **Android APK:** respect API 31+ blur with fail-closed opaque fallback, `ACTION_SCREEN_OFF`/biometric teardown invariants, and battery-safe animator lifecycles.
-5. **Visual Proof:** Verify actual rendered states (desktop + narrow/mobile widths, dark/light if applicable) rather than trusting code inspection alone.
+5. **Visual Proof:** Verify actual rendered states (desktop + narrow/mobile widths, dark/light if applicable) and visually inspect every captured PNG/GIF before sharing rather than trusting code inspection alone.
+
+---
+
+## Concept Pack Contract (Redesign Concepts)
+
+When asked for redesign concepts of an application interface:
+
+1. **Interactive HTML prototypes, never AI image mockups for dense UI:** Build real interactive HTML prototypes using the product's actual typography, dark/light palette, and tokens — never hallucinated text-garbled image-gen renders for dense app screens.
+2. **Full multi-state coverage (never one static frame):** Capture every meaningful state for each concept: default, expanded/collapsed panels, clean/empty or matched (`delta = 0`) vs anomaly/mismatch, tabs, modals/drawers, long-string overflow stress tests, and target responsive breakpoints (`1440`, `1280`, `1024`, `390`).
+3. **Motion & comparison proof:** Record animated GIFs (headless browser + `ffmpeg` with visible cursor and click ripple) demonstrating transitions/micro-interactions, plus side-by-side N-up comparison strips so variants can be evaluated in a single glance.
+4. **Explicit viewport labels & mandatory self-QA:** State exact CSS viewport dimensions on every capture. Visually inspect **every** rendered PNG/GIF yourself before showing the owner — catch header collisions, overlay/drawer occlusion of active controls, text clipping, and unintended scrollbars beforehand.
+5. **Real API fields only — zero hardcoded business alerts:** Never invent or hardcode entity-specific warnings, routing callouts, or highlight heuristics on the frontend (in concepts or production code); render strictly real API fields.
+6. **Break visual loops early:** If a redesign direction misses twice, stop shuffling the same boxes — run a structured multi-angle critique (operator task flow + visual craft + IA challenger) against real production code and screenshots before drawing the next round.
+
+---
+
+## Workspace, Identity & Media Craft Invariants
+
+1. **Preserve signature product identity before minimalizing:** Inspect real production CSS and existing visual anchors first. Never blindly delete beloved product-signature anchor cards (e.g., styled cover cards with tilted method, brand, or file plates) during a cleanup pass — preserve or tastefully adapt their authentic styling while decluttering surrounding noise.
+2. **Split-workspace proportion & surface discipline:** Keep inspector/secondary sidebars balanced (`~28–32%` / `360–400px` ceiling on `1440px` desktop — never bloated to `37–54%`) with `0px` vertical scroll for primary verification data above the fold. Kill card-soup and cramped 2-up micro-cages inside narrow panels; prefer one unified focus surface + recessed hairline ledger (or at most two clean full-width bands).
+3. **Equal-width paired peer tiles:** Side-by-side peer entity/route link cards MUST use equal-width grids (`minmax(0, 1fr) minmax(0, 1fr)`) regardless of label or value length, with unmistakable link affordance, clean ellipsis, and full-value tooltip.
+4. **Zero-ambiguity compact / collapsed controls:** Never hide core secondary actions behind double-click when collapsing a sidebar or rail (e.g., previewing an item vs selecting items for a batch action). Give each action an explicit 1-click hit target (such as a split-slot rail with preview thumbnail + dedicated toggle/order slot) and verify expanded drawers never occlude active media or toolbar controls.
+5. **Media / video trim timeline craft:** Use edge-to-edge `object-cover` filmstrips (never `object-contain` black letterbox bars), keep active selected frames 100% crisp and untinted (dim **only** trimmed-out outer regions), use full-height solid tactile trim brackets with accessible hit targets (not hollow floating outlines), render a high-contrast playhead needle, and drop intermediate ruler ticks on mobile so labels never collide.
 
 ---
 

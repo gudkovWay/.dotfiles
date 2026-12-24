@@ -52,10 +52,14 @@ preserved behavior / after evidence / status`.
 Cover every requested region. For tables, enumerate each column's real
 contents, primary/secondary hierarchy, grouping/order, widths/alignment,
 formatters, statuses, links/copy/actions, tooltips, overflow and mobile detail.
-Keep required information and API/permission/money semantics; legacy spacing,
-old cell composition and incomplete rollout are not preservation invariants.
-Name justified unchanged regions. Do not invent/remove domain columns simply
-to make the diff bigger or copy another screen's unrelated business fields.
+Keep required information and API/permission/money semantics; inspect existing
+production CSS so beloved product-signature visual anchors (e.g., styled cover
+cards with method/brand/file plates) are preserved or tastefully adapted rather
+than stripped during cleanup. Legacy spacing, old cell composition and
+incomplete rollout are not preservation invariants. Name justified unchanged
+regions. Do not invent/remove domain columns simply to make the diff bigger,
+copy another screen's unrelated business fields, or hardcode entity-specific
+business alerts/warnings on the frontend — render strictly real API fields.
 
 Commit to a concrete visual/interaction delta for the requested scope before
 implementation. `TheTable` → `TheTableNext`, changing imports, token plumbing
@@ -77,6 +81,23 @@ Missing runtime/reference access stays explicitly blocked/unverified; do not
 replace it with a static-review score. Fix mismatches before declaring redesign
 complete. Review-only requests still stop at findings.
 
+### Redesign concept packs (dense app UIs)
+
+When asked for redesign concepts of a dense web-app screen, follow
+`skill://ui-craft` (Concept Pack Contract & Workspace/Media Craft Invariants):
+build real interactive HTML prototypes using project tokens/fonts (never
+AI-generated static image mockups), capture all meaningful states (default,
+expanded/collapsed, clean/empty or `delta=0` vs anomaly, tabs, modals/drawers,
+long-string stress tests, and responsive breakpoints with explicit CSS viewport
+sizes), include animated GIFs for transitions/micro-interactions and
+side-by-side N-up comparison strips, and visually inspect every rendered frame
+before presenting. Keep split-workspace inspectors balanced (~28–32% desktop
+ceiling, equal-width `minmax(0, 1fr)` paired peer tiles, explicit 1-click
+collapsed-rail targets without double-click ambiguity). If a concept direction
+misses twice, stop shuffling boxes and run a structured multi-angle critique
+(operator flow, visual craft, IA challenger) against real code/screenshots
+before redrawing.
+
 ## 2. Quality pass during implementation
 
 During implementation, filter unmotivated template sections, irrelevant decoration, generic copy and dead controls. Preserve the recorded design direction and useful code-comment context. Check states, keyboard/focus, responsive reflow and truthful content as part of implementation, not as optional polishing.
@@ -87,7 +108,7 @@ Within this flow, current owner requirements and the settled design direction ov
 
 No automatic minimum of four images, eight animated elements, video, a novel interactive feature or a theme toggle. Add these only when the brief or recorded purpose calls for them. A quiet design is valid; removing ornament must not remove required content or hierarchy. Do not add dependencies or features to satisfy a style meter.
 
-Taste's invitation to invent plausible sample prices, names, product details or data does not authorize publishing them as facts. Use real content, or visibly label sample content in an explicitly requested concept/prototype. A report-only disclaimer does not make fabricated production content acceptable.
+Taste's invitation to invent plausible sample prices, names, product details or data does not authorize publishing them as facts. Use real content, or visibly label sample content in an explicitly requested concept/prototype; never hardcode domain/entity-specific alerts or routing warnings on the frontend instead of rendering real API fields. A report-only disclaimer does not make fabricated production content acceptable.
 
 Use WCAG's actual large-text threshold: 18pt (24 CSS px), or 14pt bold (about 18.7 CSS px), before applying the 3:1 text exception; ordinary 18px text still needs 4.5:1. Neither skill's self-report nor Taste's `0 FAIL` proves accessibility.
 
