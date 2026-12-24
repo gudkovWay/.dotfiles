@@ -17,16 +17,23 @@ Item {
     property bool compact: false
     property bool reducedMotion: false
     property bool rateable: true
+    property bool removable: false
     property bool showProviderBadge: true
     property bool showArtistAction: true
     property string subtitleOverride: ""
+    property string reasonTag: ""
+    property string badgeGlyph: ""
+    property color badgeGlyphColor: "#ff8533"
     property string rating: "none" // "none" | "liked" | "disliked"
 
     signal hovered(Item item, real x, real y)
     signal activated()
     signal artistClicked()
+    signal artistRefClicked(var refObj)
+    signal queueNextClicked()
     signal radioClicked()
     signal likeClicked()
+    signal removeClicked()
     signal contextMenuRequested(real localX, real localY)
 
     readonly property var track: entry && entry.track ? entry.track : (entry ?? ({}))
@@ -40,6 +47,13 @@ Item {
     }
     readonly property string providerTag: providerId === "ytmusic" ? "YTM" : providerId === "soundcloud" ? "SC" : providerId === "local" ? "LOC" : ""
     readonly property color providerColor: providerId === "ytmusic" ? "#ff5c5c" : providerId === "soundcloud" ? "#ff8533" : Theme.subtext
+
+    readonly property var artistRefs: {
+        const refs = track ? track.artist_refs : null;
+        if (refs && refs.length > 0)
+            return refs;
+        return [];
+    }
 
     readonly property string artistDisplay: {
         const value = track ? track.artists : null;
@@ -58,7 +72,24 @@ Item {
         return names.join(", ");
     }
 
-    readonly property string subtitleText: subtitleOverride.length > 0 ? subtitleOverride : artistDisplay
+    readonly property string statsSuffix: {
+        const parts = [];
+        const p = track ? track.plays : null;
+        if (typeof p === "number" && p > 0) {
+            if (p >= 1000000)
+                parts.push((p / 1000000).toFixed(p >= 10000000 ? 0 : 1) + "M plays");
+            else if (p >= 1000)
+                parts.push((p / 1000).toFixed(p >= 10000 ? 0 : 1) + "K plays");
+            else
+                parts.push(String(p) + " plays");
+        }
+        if (track && track.year && String(track.year).length > 0)
+            parts.push(String(track.year));
+        return parts.join(" · ");
+    }
+
+    readonly property string baseSubtitle: subtitleOverride.length > 0 ? subtitleOverride : artistDisplay
+    readonly property string metaSuffix: reasonTag.length > 0 ? reasonTag : statsSuffix
 
     readonly property string durationText: {
         const d = track ? track.duration : null;
@@ -111,7 +142,7 @@ Item {
         }
     }
 
-    // Crisp left accent rail for keyboard-selected row (unmistakable over bright covers)
+    // Crisp left accent rail for keyboard-selected row
     Rectangle {
         x: 3
         width: 3
@@ -131,7 +162,7 @@ Item {
         }
     }
 
-    // Base row MouseArea (right-click context menu + left-click activate)
+    // Base row MouseArea
     MouseArea {
         id: rowMouse
 
@@ -148,7 +179,7 @@ Item {
         }
     }
 
-    // Left slot: track index (tabular-nums) | play_arrow (selected) | animated 3-bar equalizer (playing)
+    // Left slot: track index | play_arrow | animated 3-bar equalizer
     Item {
         id: indexSlot
 
@@ -173,7 +204,6 @@ Item {
             color: Theme.text
         }
 
-        // Reduced-motion static equalizer fallback
         Icon {
             anchors.centerIn: parent
             visible: root.playing && root.reducedMotion
@@ -182,7 +212,6 @@ Item {
             color: Theme.accent
         }
 
-        // Live 3-bar animated equalizer
         Row {
             id: eqBars
 
@@ -230,7 +259,7 @@ Item {
         }
     }
 
-    // Artwork with concentric radius + optical hairline + fallback glyph
+    // Artwork with explicit art.radius hairline + fallback
     ClippingRectangle {
         id: art
 
@@ -267,7 +296,6 @@ Item {
             }
         }
 
-        // Subtle 1px optical hairline so dark covers don't dissolve into dark rows
         Rectangle {
             anchors.fill: parent
             radius: art.radius
@@ -277,7 +305,7 @@ Item {
         }
     }
 
-    // Title + Smart Provider Badge + Clickable Artist Subtitle
+    // Title + Provider/Repost badge + Clickable Artist(s) + Stats/Reason suffix
     Column {
         anchors.left: art.right
         anchors.leftMargin: 11
@@ -296,10 +324,22 @@ Item {
         }
 
         Row {
+            id: subRow
             width: parent.width
             spacing: 6
+            clip: true
 
-            // Dark-backed micro provider badge (only when mixed-provider context)
+            // Optional SC repost/like micro-glyph
+            Icon {
+                id: glyphMark
+                visible: root.badgeGlyph.length > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.badgeGlyph
+                font.pixelSize: 13
+                color: root.badgeGlyphColor
+            }
+
+            // Dark-backed micro provider badge
             Rectangle {
                 id: provBadge
 
@@ -322,9 +362,71 @@ Item {
                 }
             }
 
-            // Clickable Artist Subtitle (hover underline, does not trigger row play!)
+            // Individually clickable collaborator links when artist_refs.length > 1 (and no override)
+            Row {
+                id: collabRow
+                visible: root.showArtistAction && root.subtitleOverride.length === 0 && root.artistRefs.length > 1
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 0
+
+                Repeater {
+                    model: root.artistRefs.length
+
+                    Row {
+                        required property int index
+                        readonly property var refObj: root.artistRefs[index] ?? ({})
+
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Label {
+                            visible: index > 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: ", "
+                            font.pixelSize: 12
+                            font.weight: Font.Normal
+                            color: Theme.subtext
+                        }
+
+                        Item {
+                            width: Math.min(130, collabLbl.implicitWidth)
+                            height: 16
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Label {
+                                id: collabLbl
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                text: refObj.name ?? ""
+                                font.pixelSize: 12
+                                font.weight: Font.Normal
+                                font.underline: collabMouse.containsMouse
+                                color: collabMouse.containsMouse ? Theme.text : Theme.subtext
+                                elide: Text.ElideRight
+                            }
+
+                            MouseArea {
+                                id: collabMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onPositionChanged: mouse => root.hovered(collabMouse, mouse.x, mouse.y)
+                                onClicked: mouse => {
+                                    mouse.accepted = true;
+                                    Sfx.tap("click");
+                                    root.artistRefClicked(refObj);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Standard single clickable Artist Subtitle
             Item {
-                readonly property real maxW: Math.max(0, parent.width - (provBadge.visible ? provBadge.width + parent.spacing : 0))
+                id: singleArtistWrap
+                visible: !collabRow.visible && root.baseSubtitle.length > 0
+                readonly property real usedBefore: (glyphMark.visible ? glyphMark.width + 6 : 0) + (provBadge.visible ? provBadge.width + 6 : 0)
+                readonly property real maxW: Math.max(0, subRow.width - usedBefore - (metaSuffixLbl.visible ? Math.min(180, metaSuffixLbl.implicitWidth + 14) : 0))
 
                 width: Math.min(maxW, subLabel.implicitWidth)
                 height: 16
@@ -335,7 +437,7 @@ Item {
 
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width
-                    text: root.subtitleText
+                    text: root.baseSubtitle
                     font.pixelSize: 12
                     font.weight: Font.Normal
                     font.underline: root.showArtistAction && artistMouse.containsMouse
@@ -348,7 +450,7 @@ Item {
                     id: artistMouse
 
                     anchors.fill: parent
-                    enabled: root.showArtistAction && root.subtitleText.length > 0
+                    enabled: root.showArtistAction && root.baseSubtitle.length > 0
                     hoverEnabled: true
                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onPositionChanged: mouse => root.hovered(artistMouse, mouse.x, mouse.y)
@@ -359,10 +461,22 @@ Item {
                     }
                 }
             }
+
+            // Quiet stats / reason tag suffix (e.g. "· 142K plays · 2024" or "· Because you replay daryana")
+            Label {
+                id: metaSuffixLbl
+                visible: root.metaSuffix.length > 0 && !root.compact
+                anchors.verticalCenter: parent.verticalCenter
+                text: (singleArtistWrap.visible || collabRow.visible ? "· " : "") + root.metaSuffix
+                font.pixelSize: 11
+                font.weight: Font.Normal
+                color: Qt.alpha(Theme.subtext, 0.72)
+                elide: Text.ElideRight
+            }
         }
     }
 
-    // Right cluster: Hover Quick Actions (Artist, Radio) + Like Heart + Tabular Duration
+    // Right cluster: Hover Quick Actions (Play Next / Artist / Radio / Remove) + Like Heart + Duration
     Row {
         id: rightCluster
 
@@ -372,6 +486,41 @@ Item {
         spacing: 2
 
         HoverHandler { id: actionsHover }
+
+        // Play Next quick icon (non-queue rateable tracks)
+        Rectangle {
+            visible: root.rateable && !root.removable && !root.compact
+            width: 26
+            height: 26
+            radius: 7
+            anchors.verticalCenter: parent.verticalCenter
+            color: Qt.alpha(Theme.text, nextMouse.containsMouse ? 0.14 : 0)
+            opacity: root.showHoverActions ? 1 : 0
+            Behavior on opacity {
+                enabled: !root.reducedMotion
+                NumberAnimation { duration: 140 }
+            }
+
+            Icon {
+                anchors.centerIn: parent
+                text: "queue_play_next"
+                font.pixelSize: 16
+                color: nextMouse.containsMouse ? Theme.accent : Theme.subtext
+            }
+
+            MouseArea {
+                id: nextMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: root.showHoverActions
+                cursorShape: Qt.PointingHandCursor
+                onPositionChanged: mouse => root.hovered(nextMouse, mouse.x, mouse.y)
+                onClicked: {
+                    Sfx.tap("click");
+                    root.queueNextClicked();
+                }
+            }
+        }
 
         // Go to Artist quick icon
         Rectangle {
@@ -444,7 +593,42 @@ Item {
             }
         }
 
-        // Like / Dislike Heart (with subtle OutBack pop on rating change)
+        // Remove from Queue quick icon (Queue tab)
+        Rectangle {
+            visible: root.removable
+            width: 26
+            height: 26
+            radius: 7
+            anchors.verticalCenter: parent.verticalCenter
+            color: Qt.alpha(Theme.urgent, rmMouse.containsMouse ? 0.18 : 0)
+            opacity: root.showHoverActions ? 1 : 0
+            Behavior on opacity {
+                enabled: !root.reducedMotion
+                NumberAnimation { duration: 140 }
+            }
+
+            Icon {
+                anchors.centerIn: parent
+                text: "close"
+                font.pixelSize: 15
+                color: rmMouse.containsMouse ? Theme.urgent : Theme.subtext
+            }
+
+            MouseArea {
+                id: rmMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                enabled: root.showHoverActions
+                cursorShape: Qt.PointingHandCursor
+                onPositionChanged: mouse => root.hovered(rmMouse, mouse.x, mouse.y)
+                onClicked: {
+                    Sfx.tap("click");
+                    root.removeClicked();
+                }
+            }
+        }
+
+        // Like / Dislike Heart
         Rectangle {
             id: heartBtn
 

@@ -2,16 +2,19 @@ import QtQuick
 import QtQuick.Controls as QQC
 import QtQuick.Effects
 import Quickshell
+import Quickshell.Widgets
 import qs.config
 import qs.components
 import qs.services
 import "tmus"
 
-// Upgraded Quickshell Tmus command-sheet:
-// - Framed obsidian glass card in MediaShade (!compact), flush inside MediaPopout (compact)
-// - Explicit SEARCH vs NORMAL mode state machine (Enter in search commits -> NORMAL, never auto-plays)
-// - Dual-zone Search Results (Matching Artists horizontal strip + Tracks list)
-// - Deep Artist Profile drill-down (Hero + Top Tracks / Releases / Related) + Release/Playlist detail stack
+// Endgame Quickshell Tmus Command-Sheet:
+// - 3 Root Tabs: [For You | Queue | Library] (Taste Mix + YTM Home + Vault Gems)
+// - Ranger Ctrl+h/j/k/l directional ergonomics + EN/RU physical scancode parity
+// - Search Scopes (All | Tracks | Artists | Albums | Playlists), Launchpad, Inline Ghost Autocomplete
+// - Deep YTM & SoundCloud Artist Profiles (Reposts & Likes, Cross-Provider Bridge, Releases Filter)
+// - Redesigned Ambient Release/Playlist Hero (2x2 cover mosaic / Liked Music badge, zero hollow void)
+// - Queue Power Ops (Play Next, Append, Remove, Move, Save, Clear), Add-to-Playlist Sheet, Mini Player, Toast
 Item {
     id: root
 
@@ -21,8 +24,8 @@ Item {
     signal typing
 
     // Exposed to MediaPopout & MediaShade
-    readonly property bool inSearchMode: header.searchActiveFocus
-    readonly property bool hasKeyboardFocus: root.activeFocus || header.searchActiveFocus
+    readonly property bool inSearchMode: header.searchActiveFocus || localFilterInput.activeFocus || playlistPicker.open
+    readonly property bool hasKeyboardFocus: root.activeFocus || header.searchActiveFocus || localFilterInput.activeFocus || playlistPicker.open
     readonly property bool reducedMotion: Theme.speed <= 0 || Settings.motion === "fade"
 
     readonly property bool typingActive: active && inSearchMode
@@ -30,28 +33,72 @@ Item {
     Component.onDestruction: Sfx.typingIn("tmus", false)
 
     // --- View Stack & Navigation State ---
-    // Stack frames: { type: "artist" | "release" | "playlist", key, title, provider?, artistId?, meta?, artistName?, subTab, cursor, scrollOffset }
     property var viewStack: []
     readonly property int stackDepth: viewStack.length
     readonly property var topFrame: stackDepth > 0 ? viewStack[stackDepth - 1] : null
     readonly property string activeViewType: topFrame ? topFrame.type : "root"
 
-    // Root-level state
-    property string rootTab: Tmus.tab === "library" ? "library" : "queue"
+    // Root tab: "foryou" | "queue" | "library"
+    property string rootTab: Tmus.tab === "library" ? "library" : (Tmus.tab === "foryou" ? "foryou" : "queue")
     readonly property string query: header.searchText.trim()
     readonly property bool searching: query.length > 0 && stackDepth === 0
-    readonly property var searchArtists: (Tmus.searchArtists !== undefined && Tmus.searchArtists !== null) ? Tmus.searchArtists : []
-    readonly property var searchTracks: (Tmus.searchTracks !== undefined && Tmus.searchTracks !== null) ? Tmus.searchTracks : (Tmus.results ?? [])
-    readonly property var rootRows: searching ? searchTracks : (rootTab === "library" ? (Tmus.library ?? []) : (Tmus.queue ?? []))
 
-    // Focus zone within Search Results: "artists" | "tracks"
+    // Search Scope: "all" | "tracks" | "artists" | "albums" | "playlists"
+    property string searchScope: "all"
+    readonly property var searchArtists: Tmus.searchArtists ?? []
+    readonly property var searchTracks: Tmus.searchTracks ?? Tmus.results ?? []
+    readonly property var searchAlbums: Tmus.searchAlbums ?? []
+    readonly property var searchPlaylists: Tmus.searchPlaylists ?? []
+
+    // Inline local filter (`f` key)
+    property bool localFilterOpen: false
+    readonly property string localFilterText: localFilterInput.text
+
+    // Root rows with optional local filter (Queue / Library / Search Tracks / Search Playlists)
+    readonly property var rawRootRows: {
+        if (searching) {
+            if (searchScope === "playlists") return searchPlaylists;
+            if (searchScope === "artists") return searchArtists;
+            if (searchScope === "albums") return searchAlbums;
+            return searchTracks;
+        }
+        if (rootTab === "library") return Tmus.library ?? [];
+        if (rootTab === "queue") return Tmus.queue ?? [];
+        return [];
+    }
+
+    readonly property var rootDisplayRows: {
+        const list = rawRootRows ?? [];
+        const filterable = stackDepth === 0 && !searching && (rootTab === "queue" || rootTab === "library");
+        const q = (localFilterOpen && filterable) ? localFilterText.trim().toLowerCase() : "";
+        const out = [];
+        for (let i = 0; i < list.length; ++i) {
+            const entry = list[i] ?? ({});
+            if (q.length > 0) {
+                const t = entry.track ? entry.track : entry;
+                const hay = (String(t.title || entry.title || "") + " " + String(Array.isArray(t.artists) ? t.artists.join(" ") : (t.artists || ""))).toLowerCase();
+                if (!hay.includes(q)) continue;
+            }
+            out.push({ entry: entry, origIndex: i });
+        }
+        return out;
+    }
+
+    // Focus zone within Search Results (All scope): "artists" | "tracks"
     property string searchZone: "tracks"
     property int artistStripCursor: 0
     property int rootCursor: 0
 
-    // Active sub-view cursor / sub-tab (synced with topFrame)
+    // For You tab state
+    property int forYouSubTab: 0
+    property string forYouZone: "tracks"
+    property int forYouArtistCursor: 0
+    property int forYouCursor: 0
+
+    // Active pushed-frame cursor / sub-tab
     property int frameCursor: 0
     property int frameSubTab: 0
+    property string scFeedKind: "reposts"
 
     // Saved root snapshot when pushing depth 0 -> 1
     property int savedRootCursor: 0
@@ -59,7 +106,7 @@ Item {
     property string savedSearchZone: "tracks"
     property real savedRootScroll: 0
 
-    // Scroll & playing tracking (kept compatible with MediaShade IPC diagnostics)
+    // Scroll & playing tracking (compatible with MediaShade IPC diagnostics)
     property var scrollMemory: ({})
     property bool queueScrollManual: false
     property string queueManualTrackKey: ""
@@ -67,7 +114,7 @@ Item {
     readonly property bool canJumpPlaying: Tmus.queueIndex >= 0 && (Tmus.queue ? Tmus.queue.length > 0 : false)
     readonly property real scrollOffset: rootList.scrollOffset
     readonly property bool playingInView: {
-        if (stackDepth > 0 || searching || rootTab !== "queue" || !canJumpPlaying || rootList.height <= 0)
+        if (stackDepth > 0 || searching || rootTab !== "queue" || localFilterOpen || !canJumpPlaying || rootList.height <= 0)
             return false;
         const top = rootList.scrollOffset;
         const step = rowHeight + 2;
@@ -79,18 +126,17 @@ Item {
     // Dimensions
     readonly property int rowHeight: compact ? 46 : 52
     readonly property int visibleRows: compact ? 5 : 7
-    readonly property int numberWidth: Math.max(22, String(Math.max(1, rootRows ? rootRows.length : 1)).length * 9 + 4)
+    readonly property int numberWidth: Math.max(22, String(Math.max(1, rawRootRows ? rawRootRows.length : 1)).length * 9 + 4)
     readonly property real baseListHeight: (rowHeight + 2) * visibleRows
 
-    // Mouse hover vs keyboard priority lock
+    // Mouse hover vs keyboard lock
     property bool mouseActive: false
     property point lastCursor: Qt.point(-1, -1)
 
-    // Context menu target track
+    // Context menu & collab picker mode
+    property string menuMode: "track" // "track" | "collab" | "alt"
     property var contextTrack: null
     property int contextIndex: -1
-
-    // Pending artist push when resolving from track
     property bool awaitingArtistResolve: false
 
     implicitHeight: outerCard.implicitHeight
@@ -98,6 +144,7 @@ Item {
     // --- Public API (called by MediaShade.qml & MediaPopout.qml) ---
     function openSearchMode() {
         closeContextMenu();
+        closeLocalFilter();
         root.typing();
         header.focusSearch(true);
     }
@@ -108,8 +155,14 @@ Item {
 
     function openCurrentTrackArtist() {
         closeContextMenu();
-        if (Tmus.track)
-            openArtistFromTrack(Tmus.track);
+        if (Tmus.track) {
+            openArtistFromTrack(Tmus.track, false);
+        } else if (Players.current?.trackArtist) {
+            Tmus.openArtistForTrack({
+                artists: [Players.current.trackArtist],
+                id: { provider: Tmus.trackProvider || Tmus.source || "ytmusic", id: "" }
+            });
+        }
     }
 
     // --- Helpers ---
@@ -144,10 +197,20 @@ Item {
     function hoverRootRow(item, x, y, index) {
         if (!cursorMoved(item, x, y))
             return;
-        if (searching)
+        if (searching && searchScope === "all")
             searchZone = "tracks";
-        if (index !== rootCursor && index >= 0 && index < rootRows.length) {
+        if (index !== rootCursor && index >= 0 && index < rootDisplayRows.length) {
             rootCursor = index;
+            Sfx.play("hoverPop");
+        }
+    }
+
+    function hoverForYouRow(item, x, y, index) {
+        if (!cursorMoved(item, x, y))
+            return;
+        forYouZone = "tracks";
+        if (index !== forYouCursor && index >= 0) {
+            forYouCursor = index;
             Sfx.play("hoverPop");
         }
     }
@@ -178,30 +241,128 @@ Item {
         return "";
     }
 
-    function extractArtistTarget(track) {
-        if (!track) return null;
+    function extractArtistSummary(obj) {
+        if (!obj) return null;
+        const item = obj.artist ? obj.artist : obj;
+        let prov = "";
+        let aid = "";
+        if (typeof item.provider === "string" && item.provider.length > 0 && typeof item.id === "string" && item.id.length > 0) {
+            prov = item.provider;
+            aid = item.id;
+        } else if (item.id && typeof item.id === "object" && item.id.provider && item.id.id) {
+            prov = String(item.id.provider);
+            aid = String(item.id.id);
+        } else if (typeof item.id === "string" && item.id.indexOf(":") > 0) {
+            const idx = item.id.indexOf(":");
+            prov = item.id.slice(0, idx);
+            aid = item.id.slice(idx + 1);
+        }
+        if (!prov || !aid) return null;
+        return { provider: prov, artistId: aid, name: item.name || "" };
+    }
+
+    function distinctArtistRefs(track) {
+        if (!track) return [];
         const idObj = track.id;
         const prov = typeof idObj === "string" ? idObj.split(":")[0] : (idObj?.provider ?? "");
-        let aid = track.artist_id || "";
-        let name = firstArtistName(track);
-        if (!aid && track.artist_refs && track.artist_refs.length > 0) {
-            const ref = track.artist_refs[0];
-            if (ref && ref.id) {
-                aid = ref.id;
-                if (ref.name) name = ref.name;
+        const refs = track.artist_refs;
+        const out = [];
+        const seen = {};
+        if (refs && refs.length > 0) {
+            for (let i = 0; i < refs.length; ++i) {
+                const r = refs[i];
+                if (!r || !r.id) continue;
+                const key = prov + ":" + r.id;
+                if (seen[key]) continue;
+                seen[key] = true;
+                out.push({ provider: prov, artistId: String(r.id), name: String(r.name || "") });
             }
         }
-        if (prov && aid)
-            return { provider: prov, artistId: String(aid), name: name };
-        return null;
+        if (out.length === 0 && prov && track.artist_id) {
+            out.push({ provider: prov, artistId: String(track.artist_id), name: firstArtistName(track) });
+        }
+        return out;
+    }
+
+    function openArtistFromTrack(track, allowCollabPicker) {
+        if (!track) return;
+        const refs = distinctArtistRefs(track);
+        if (allowCollabPicker && refs.length > 1) {
+            openCollabPicker(track, refs);
+            return;
+        }
+        if (refs.length >= 1) {
+            pushArtist(refs[0].provider, refs[0].artistId, refs[0].name, false, false);
+            return;
+        }
+        if (typeof Tmus.openArtistForTrack === "function") {
+            awaitingArtistResolve = true;
+            Tmus.openArtistForTrack(track);
+        }
+    }
+
+    function openArtistRef(track, refObj) {
+        if (!refObj || !refObj.id) {
+            openArtistFromTrack(track, false);
+            return;
+        }
+        const idObj = track?.id;
+        const prov = typeof idObj === "string" ? idObj.split(":")[0] : (idObj?.provider ?? Tmus.trackProvider ?? "");
+        if (prov)
+            pushArtist(prov, String(refObj.id), String(refObj.name || ""), false, false);
+    }
+
+    function openCollabPicker(track, refs) {
+        // When inside an Artist Profile, pre-select the OTHER collaborator at index 0!
+        const curKey = activeViewType === "artist" ? (topFrame?.key ?? "") : "";
+        const ordered = refs.slice();
+        if (curKey.length > 0) {
+            ordered.sort((a, b) => {
+                const aSame = (a.provider + ":" + a.artistId) === curKey ? 1 : 0;
+                const bSame = (b.provider + ":" + b.artistId) === curKey ? 1 : 0;
+                return aSame - bSame;
+            });
+        }
+        const items = ordered.map((r, i) => ({
+            action: "collab",
+            icon: "person",
+            text: r.name || "Artist",
+            hint: String(i + 1),
+            payload: r
+        }));
+        menuMode = "collab";
+        contextTrack = track;
+        contextMenu.headerText = "SELECT ARTIST";
+        contextMenu.items = items;
+        contextMenu.current = 0;
+        positionContextMenuAtCursor();
+        contextMenu.open = true;
+    }
+
+    function openAltTracksPicker(track, matches) {
+        const items = matches.slice(0, 6).map((m, i) => ({
+            action: "play_alt",
+            icon: "play_arrow",
+            text: (m.title || "Track") + (m.artists && m.artists.length ? (" — " + m.artists[0]) : ""),
+            hint: String(i + 1),
+            payload: m
+        }));
+        menuMode = "alt";
+        contextTrack = track;
+        contextMenu.headerText = "MATCHES ON OTHER SERVICE";
+        contextMenu.items = items;
+        contextMenu.current = 0;
+        positionContextMenuAtCursor();
+        contextMenu.open = true;
     }
 
     function breadcrumbsList() {
         const out = [];
-        if (stackDepth === 0)
-            return out;
+        if (stackDepth === 0) return out;
         out.push({
-            label: query.length > 0 ? ("Search: " + query) : (rootTab === "library" ? "Library" : "Queue"),
+            label: query.length > 0
+                ? ("Search: " + query)
+                : (rootTab === "foryou" ? "For You" : (rootTab === "library" ? "Library" : "Queue")),
             depth: 0
         });
         for (let i = 0; i < viewStack.length; ++i) {
@@ -214,10 +375,8 @@ Item {
     }
 
     readonly property string countText: {
-        if (stackDepth > 0)
-            return "";
-        if (searching)
-            return rootRows.length > 0 ? String(rootRows.length) : "";
+        if (stackDepth > 0) return "";
+        if (searching) return rawRootRows.length > 0 ? String(rawRootRows.length) : "";
         if (rootTab === "queue") {
             const len = Tmus.queue ? Tmus.queue.length : 0;
             if (!len) return "";
@@ -231,10 +390,24 @@ Item {
     }
 
     readonly property var footerHints: {
+        if (playlistPicker.open) {
+            return [
+                { key: "Enter", label: "select" },
+                { key: "Ctrl+j/k", label: "move" },
+                { key: "Esc", label: "close" }
+            ];
+        }
+        if (localFilterOpen && localFilterInput.activeFocus) {
+            return [
+                { key: "Enter", label: "list" },
+                { key: "Esc", label: "clear filter" }
+            ];
+        }
         if (inSearchMode) {
             return [
                 { key: "Enter", label: "browse" },
-                { key: "↓", label: "results" },
+                { key: "Ctrl+j/k", label: "move" },
+                { key: "Ctrl+l", label: "artist" },
                 { key: "Tab", label: "source" },
                 { key: "Ctrl+U", label: "clear" },
                 { key: "Esc", label: "normal" }
@@ -243,52 +416,67 @@ Item {
         if (activeViewType === "artist") {
             return [
                 { key: "j/k", label: "move" },
-                { key: "Enter", label: frameSubTab === 0 ? "play" : "open" },
-                { key: "1-3", label: "tab" },
-                { key: "r", label: "radio" },
-                { key: "Esc", label: "back" }
+                { key: "Ctrl+l", label: "open" },
+                { key: "Ctrl+h", label: "back" },
+                { key: "v", label: "SC↔YTM" },
+                { key: "y", label: "link" }
             ];
         }
         if (activeViewType === "release" || activeViewType === "playlist") {
             return [
                 { key: "j/k", label: "move" },
                 { key: "Enter", label: "play" },
-                { key: "a", label: "artist" },
-                { key: "l/d", label: "rate" },
-                { key: "Esc", label: "back" }
+                { key: "Ctrl+l", label: "artist" },
+                { key: "Ctrl+h", label: "back" },
+                { key: "y", label: "link" }
             ];
         }
         if (searching) {
             return [
                 { key: "j/k", label: "move" },
-                { key: "Enter", label: searchZone === "artists" ? "artist" : "play" },
-                { key: "a", label: "artist" },
+                { key: "Enter", label: (searchScope === "artists" || (searchScope === "all" && searchZone === "artists")) ? "artist" : "play" },
+                { key: "Ctrl+l", label: "artist" },
+                { key: "y", label: "link" },
                 { key: "Bksp", label: "clear" },
                 { key: "Esc", label: "close" }
+            ];
+        }
+        if (rootTab === "foryou") {
+            return [
+                { key: "j/k", label: "move" },
+                { key: "Enter", label: "play" },
+                { key: "Ctrl+l", label: "artist" },
+                { key: "1-3", label: "tab" },
+                { key: "p", label: "playlist" },
+                { key: "y", label: "link" }
             ];
         }
         if (rootTab === "library") {
             return [
                 { key: "j/k", label: "move" },
-                { key: "Enter", label: "open" },
-                { key: "c", label: "source" },
+                { key: "Ctrl+l", label: "open" },
+                { key: "f", label: "filter" },
                 { key: "/", label: "search" },
-                { key: "Tab", label: "queue" }
+                { key: "Tab", label: "switch" }
             ];
         }
         return [
             { key: "j/k", label: "move" },
             { key: "Enter", label: "play" },
-            { key: "a", label: "artist" },
-            { key: "/", label: "search" },
-            { key: "l/d", label: "rate" },
-            { key: "Tab", label: "library" }
+            { key: "Ctrl+l", label: "artist" },
+            { key: "x", label: "rm" },
+            { key: "p", label: "playlist" },
+            { key: "y", label: "link" }
         ];
     }
 
     readonly property string footerStatusNote: {
+        if (!Tmus.streaming)
+            return "tmusd offline — reconnecting…";
         if (Tmus.artistResolving)
             return "Resolving artist…";
+        if (Tmus.altLoading)
+            return "Searching complementary service…";
         if (activeViewType === "playlist" && Tmus.playlistLoadingMore)
             return "Loading next tracks…";
         if (activeViewType === "release" && Tmus.releaseMoreLoading)
@@ -298,7 +486,125 @@ Item {
         return "";
     }
 
-    // --- View Transition Animation ---
+    // --- Session Persistence across MediaShade hide / LazyLoader cool (Bug R7 fixed!) ---
+    property bool restoringSession: false
+
+    function persistSessionState() {
+        if (restoringSession) return;
+        if (Tmus.savedSearchText !== undefined)
+            Tmus.savedSearchText = header.searchText;
+        if (Tmus.savedViewStack !== undefined) {
+            const copy = viewStack.slice();
+            if (copy.length > 0) {
+                const top = Object.assign({}, copy[copy.length - 1]);
+                top.cursor = frameCursor;
+                top.subTab = frameSubTab;
+                if (top.type === "artist")
+                    top.scrollOffset = artistView.currentScrollOffset();
+                else
+                    top.scrollOffset = releaseView.currentScrollOffset();
+                copy[copy.length - 1] = top;
+            }
+            Tmus.savedViewStack = copy;
+        }
+        if (Tmus.savedSearchZone !== undefined)
+            Tmus.savedSearchZone = searchZone;
+        if (Tmus.savedRootCursor !== undefined)
+            Tmus.savedRootCursor = rootCursor;
+        if (Tmus.savedRootScroll !== undefined && stackDepth === 0)
+            Tmus.savedRootScroll = rootList.currentScrollOffset();
+    }
+
+    function restoreSessionState() {
+        restoringSession = true;
+        try {
+            const savedText = (Tmus.savedSearchText !== undefined && Tmus.savedSearchText !== null && Tmus.savedSearchText.length > 0)
+                ? Tmus.savedSearchText
+                : (Tmus.query || "");
+            if (header.searchText.length === 0 && savedText.length > 0)
+                header.searchText = savedText;
+            if (viewStack.length === 0 && Array.isArray(Tmus.savedViewStack) && Tmus.savedViewStack.length > 0) {
+                viewStack = Tmus.savedViewStack.slice();
+                const top = viewStack[viewStack.length - 1];
+                frameSubTab = top.subTab ?? 0;
+                frameCursor = top.cursor ?? 0;
+                if (top.type === "artist") artistView.restoreScrollOffset(top.scrollOffset ?? 0);
+                else releaseView.restoreScrollOffset(top.scrollOffset ?? 0);
+            }
+            if (Tmus.savedSearchZone)
+                searchZone = Tmus.savedSearchZone;
+            if (typeof Tmus.savedRootCursor === "number" && Tmus.savedRootCursor > 0)
+                rootCursor = Tmus.savedRootCursor;
+            if (typeof Tmus.savedRootScroll === "number" && Tmus.savedRootScroll > 0 && stackDepth === 0) {
+                savedRootScroll = Tmus.savedRootScroll;
+                Qt.callLater(() => {
+                    rootList.pendingIndex = -1;
+                    rootList.pendingOffset = savedRootScroll;
+                    rootList.applyPending();
+                });
+            }
+            clampRootCursors();
+            clampFrameCursor();
+        } finally {
+            restoringSession = false;
+        }
+    }
+
+    function clearSearchExplicit() {
+        searchDebounce.stop();
+        suggestDebounce.stop();
+        header.searchText = "";
+        header.searchExpanded = false;
+        searchScope = "all";
+        if (typeof Tmus.clearSearch === "function")
+            Tmus.clearSearch();
+        else
+            Tmus.search("");
+        if (Tmus.savedSearchText !== undefined)
+            Tmus.savedSearchText = "";
+        searchZone = "tracks";
+        artistStripCursor = 0;
+        rootCursor = 0;
+        persistSessionState();
+        rootList.scheduleRestore();
+    }
+
+    function toggleLocalFilter() {
+        if (localFilterOpen) {
+            closeLocalFilter();
+            root.forceActiveFocus();
+        } else {
+            const supported = (stackDepth === 0 && !searching && (rootTab === "queue" || rootTab === "library"))
+                || activeViewType === "release"
+                || activeViewType === "playlist"
+                || (activeViewType === "artist" && frameSubTab === artistView.tabTracks);
+            if (!supported) return;
+            localFilterOpen = true;
+            localFilterInput.text = "";
+            root.typing();
+            Qt.callLater(() => {
+                if (root.localFilterOpen)
+                    localFilterInput.forceActiveFocus();
+            });
+        }
+    }
+
+    function closeLocalFilter() {
+        if (!localFilterOpen && localFilterInput.text.length === 0)
+            return;
+        localFilterOpen = false;
+        localFilterInput.text = "";
+    }
+
+    Component.onCompleted: restoreSessionState()
+
+    onViewStackChanged: persistSessionState()
+    onSearchZoneChanged: persistSessionState()
+    onRootCursorChanged: persistSessionState()
+    onFrameCursorChanged: if (stackDepth > 0) persistSessionState()
+    onFrameSubTabChanged: if (stackDepth > 0) persistSessionState()
+
+    // --- View Transitions & Stack Operations ---
     function animateViewTransition(direction) {
         viewSlideAnim.stop();
         viewFadeAnim.stop();
@@ -308,10 +614,10 @@ Item {
             viewFadeAnim.duration = 80;
             viewFadeAnim.start();
         } else {
-            viewStage.x = direction > 0 ? 18 : -14;
+            viewStage.x = direction > 0 ? 20 : -16;
             viewStage.opacity = 0.0;
-            viewSlideAnim.duration = direction > 0 ? 190 : 170;
-            viewFadeAnim.duration = direction > 0 ? 180 : 150;
+            viewSlideAnim.duration = direction > 0 ? 185 : 160;
+            viewFadeAnim.duration = direction > 0 ? 170 : 140;
             viewSlideAnim.start();
             viewFadeAnim.start();
         }
@@ -338,11 +644,11 @@ Item {
     }
 
     function pushArtist(provider, artistId, name, forceRefresh, skipFetch) {
-        if (!provider || !artistId)
-            return;
+        if (!provider || !artistId) return;
         closeContextMenu();
+        closeLocalFilter();
+        header.searchExpanded = false;
         const key = provider + ":" + artistId;
-        // Avoid pushing duplicate identical artist directly on top
         if (topFrame && topFrame.type === "artist" && topFrame.key === key) {
             if (!skipFetch && forceRefresh && typeof Tmus.openArtist === "function")
                 Tmus.openArtist(provider, artistId, name || topFrame.title, true);
@@ -362,6 +668,7 @@ Item {
         };
         frameSubTab = 0;
         frameCursor = 0;
+        scFeedKind = "reposts";
         viewStack = viewStack.concat([frame]);
         animateViewTransition(1);
         if (!skipFetch && typeof Tmus.openArtist === "function")
@@ -370,9 +677,10 @@ Item {
     }
 
     function pushRelease(releaseObj, artistName) {
-        if (!releaseObj)
-            return;
+        if (!releaseObj) return;
         closeContextMenu();
+        closeLocalFilter();
+        header.searchExpanded = false;
         snapshotCurrentFrame();
         const key = Tmus.keyOf(releaseObj.id);
         const frame = {
@@ -397,9 +705,10 @@ Item {
     }
 
     function pushPlaylist(entry) {
-        if (!entry)
-            return;
+        if (!entry) return;
         closeContextMenu();
+        closeLocalFilter();
+        header.searchExpanded = false;
         snapshotCurrentFrame();
         const key = Tmus.keyOf(entry.id);
         const frame = {
@@ -420,24 +729,11 @@ Item {
         root.forceActiveFocus();
     }
 
-    function openArtistFromTrack(track) {
-        if (!track)
-            return;
-        const target = extractArtistTarget(track);
-        if (target) {
-            pushArtist(target.provider, target.artistId, target.name, false);
-            return;
-        }
-        if (typeof Tmus.openArtistForTrack === "function") {
-            awaitingArtistResolve = true;
-            Tmus.openArtistForTrack(track);
-        }
-    }
-
     function popToDepth(targetDepth) {
         closeContextMenu();
-        if (targetDepth >= stackDepth)
-            return;
+        closeLocalFilter();
+        header.searchExpanded = false;
+        if (targetDepth >= stackDepth) return;
         const clamped = Math.max(0, targetDepth);
         viewStack = viewStack.slice(0, clamped);
         animateViewTransition(-1);
@@ -482,27 +778,28 @@ Item {
 
     // --- Cursor & Scroll Management ---
     function clampRootCursors() {
-        const tLen = rootRows ? rootRows.length : 0;
+        const tLen = rootDisplayRows ? rootDisplayRows.length : 0;
         if (!tLen) rootCursor = 0;
         else rootCursor = Math.max(0, Math.min(tLen - 1, rootCursor));
 
         const aLen = searchArtists ? searchArtists.length : 0;
         if (!aLen) {
             artistStripCursor = 0;
-            if (searchZone === "artists")
-                searchZone = "tracks";
+            if (searchZone === "artists") searchZone = "tracks";
         } else {
             artistStripCursor = Math.max(0, Math.min(aLen - 1, artistStripCursor));
         }
+
+        const fyLen = forYouView.activeTrackCount();
+        if (!fyLen) forYouCursor = 0;
+        else forYouCursor = Math.max(0, Math.min(fyLen - 1, forYouCursor));
     }
 
     function currentFrameCount() {
         if (activeViewType === "artist")
             return artistView.itemCountForTab(frameSubTab);
-        if (activeViewType === "release")
-            return Tmus.releaseTracks ? Tmus.releaseTracks.length : 0;
-        if (activeViewType === "playlist")
-            return Tmus.playlistTracks ? Tmus.playlistTracks.length : 0;
+        if (activeViewType === "release" || activeViewType === "playlist")
+            return releaseView.visibleCount();
         return 0;
     }
 
@@ -515,9 +812,31 @@ Item {
     function moveVertical(delta) {
         noteKeyboardNav();
         if (stackDepth === 0) {
-            if (searching && searchArtists.length > 0) {
+            if (!searching && rootTab === "foryou") {
+                if (forYouSubTab === 0 && forYouView.artistsForYou.length > 0) {
+                    if (forYouZone === "artists") {
+                        if (delta > 0 && forYouView.activeTrackCount() > 0) {
+                            forYouZone = "tracks";
+                            forYouCursor = 0;
+                            forYouView.positionAtCursor();
+                        }
+                        return;
+                    }
+                    if (delta < 0 && forYouCursor === 0) {
+                        forYouZone = "artists";
+                        return;
+                    }
+                }
+                const fn = forYouView.activeTrackCount();
+                if (fn <= 0) return;
+                forYouCursor = Math.max(0, Math.min(fn - 1, forYouCursor + delta));
+                forYouView.positionAtCursor();
+                return;
+            }
+
+            if (searching && searchScope === "all" && searchArtists.length > 0) {
                 if (searchZone === "artists") {
-                    if (delta > 0 && rootRows.length > 0) {
+                    if (delta > 0 && rootDisplayRows.length > 0) {
                         searchZone = "tracks";
                         rootCursor = 0;
                         rootList.noteUserScroll();
@@ -530,9 +849,23 @@ Item {
                     return;
                 }
             }
-            if (!rootRows || !rootRows.length)
+
+            if (searching && (searchScope === "artists" || searchScope === "albums")) {
+                const gn = rootDisplayRows.length;
+                if (gn <= 0) return;
+                const stepG = compact ? delta : delta * 2;
+                rootCursor = Math.max(0, Math.min(gn - 1, rootCursor + stepG));
+                searchGrid.positionViewAtIndex(rootCursor, GridView.Contain);
                 return;
-            const next = Math.max(0, Math.min(rootRows.length - 1, rootCursor + delta));
+            }
+
+            if (!rootDisplayRows || !rootDisplayRows.length) return;
+            // Bug R8 fix: moving cursor in a short queue must mark manual navigation!
+            if (!searching && rootTab === "queue") {
+                queueScrollManual = true;
+                queueManualTrackKey = playingTrackKey;
+            }
+            const next = Math.max(0, Math.min(rootDisplayRows.length - 1, rootCursor + delta));
             if (next !== rootCursor) {
                 rootCursor = next;
                 rootList.noteUserScroll();
@@ -542,31 +875,44 @@ Item {
         }
 
         const n = currentFrameCount();
-        if (n <= 0)
-            return;
-        const step = (activeViewType === "artist" && frameSubTab > 0 && !compact)
-            ? delta * 2
-            : delta;
+        if (n <= 0) return;
+        const isGrid = activeViewType === "artist" && (frameSubTab === artistView.tabReleases || frameSubTab === artistView.tabRelated) && !compact;
+        const step = isGrid ? delta * 2 : delta;
         const next = Math.max(0, Math.min(n - 1, frameCursor + step));
         if (next !== frameCursor) {
             frameCursor = next;
-            if (activeViewType === "artist")
-                artistView.positionAtCursor();
-            else
-                releaseView.positionAtCursor();
+            if (activeViewType === "artist") artistView.positionAtCursor();
+            else releaseView.positionAtCursor();
         }
     }
 
     function moveHorizontal(delta, isAutoRepeat) {
         noteKeyboardNav();
         if (stackDepth === 0) {
-            if (searching && searchZone === "artists" && searchArtists.length > 0) {
+            if (!searching && rootTab === "foryou") {
+                if (forYouSubTab === 0 && forYouZone === "artists" && forYouView.artistsForYou.length > 0) {
+                    forYouArtistCursor = Math.max(0, Math.min(forYouView.artistsForYou.length - 1, forYouArtistCursor + delta));
+                } else if (!isAutoRepeat) {
+                    setForYouSubTab((forYouSubTab + delta + 3) % 3);
+                }
+                return;
+            }
+            if (searching && searchScope === "all" && searchZone === "artists" && searchArtists.length > 0) {
                 artistStripCursor = Math.max(0, Math.min(searchArtists.length - 1, artistStripCursor + delta));
+                return;
+            }
+            if (searching && (searchScope === "artists" || searchScope === "albums") && !compact) {
+                const gn = rootDisplayRows.length;
+                if (gn > 0) {
+                    rootCursor = Math.max(0, Math.min(gn - 1, rootCursor + delta));
+                    searchGrid.positionViewAtIndex(rootCursor, GridView.Contain);
+                }
             }
             return;
         }
         if (activeViewType === "artist") {
-            if (frameSubTab > 0 && !compact) {
+            const isGrid = (frameSubTab === artistView.tabReleases || frameSubTab === artistView.tabRelated) && !compact;
+            if (isGrid) {
                 const n = currentFrameCount();
                 const col = frameCursor % 2;
                 if (delta > 0 && col === 0 && frameCursor + 1 < n) {
@@ -581,125 +927,70 @@ Item {
                 }
             }
             if (!isAutoRepeat)
-                setArtistSubTab((frameSubTab + delta + 3) % 3);
+                setArtistSubTab((frameSubTab + delta + artistView.tabCount) % artistView.tabCount);
         }
     }
 
-    function setArtistSubTab(nextTab) {
+    function setForYouSubTab(nextTab) {
         const clamped = Math.max(0, Math.min(2, nextTab));
-        if (frameSubTab === clamped)
-            return;
+        forYouSubTab = clamped;
+        forYouCursor = 0;
+        forYouZone = "tracks";
+        if (clamped === 1 && typeof Tmus.refreshHome === "function")
+            Tmus.refreshHome(false);
+        else if ((clamped === 0 || clamped === 2) && typeof Tmus.refreshRecommend === "function")
+            Tmus.refreshRecommend(false);
+    }
+
+    function setArtistSubTab(nextTab) {
+        const clamped = Math.max(0, Math.min(artistView.tabCount - 1, nextTab));
+        if (frameSubTab === clamped) return;
         frameSubTab = clamped;
         frameCursor = 0;
+        if (artistView.isSoundCloud && clamped === artistView.tabScFeed && topFrame?.key && typeof Tmus.loadArtistFeed === "function")
+            Tmus.loadArtistFeed(topFrame.key, scFeedKind, false);
         clampFrameCursor();
         artistView.positionAtCursor();
     }
 
-    // --- Session Persistence across MediaShade hide / LazyLoader cool ---
-    property bool restoringSession: false
-
-    function persistSessionState() {
-        if (restoringSession)
-            return;
-        if (Tmus.savedSearchText !== undefined)
-            Tmus.savedSearchText = header.searchText;
-        if (Tmus.savedViewStack !== undefined) {
-            const copy = viewStack.slice();
-            if (copy.length > 0) {
-                const top = Object.assign({}, copy[copy.length - 1]);
-                top.cursor = frameCursor;
-                top.subTab = frameSubTab;
-                if (top.type === "artist")
-                    top.scrollOffset = artistView.currentScrollOffset();
-                else
-                    top.scrollOffset = releaseView.currentScrollOffset();
-                copy[copy.length - 1] = top;
-            }
-            Tmus.savedViewStack = copy;
-        }
-        if (Tmus.savedSearchZone !== undefined)
-            Tmus.savedSearchZone = searchZone;
-        if (Tmus.savedRootCursor !== undefined)
-            Tmus.savedRootCursor = rootCursor;
-    }
-
-    function restoreSessionState() {
-        restoringSession = true;
-        try {
-            const savedText = (Tmus.savedSearchText !== undefined && Tmus.savedSearchText !== null && Tmus.savedSearchText.length > 0)
-                ? Tmus.savedSearchText
-                : (Tmus.query || "");
-            if (header.searchText.length === 0 && savedText.length > 0)
-                header.searchText = savedText;
-            if (viewStack.length === 0 && Array.isArray(Tmus.savedViewStack) && Tmus.savedViewStack.length > 0) {
-                viewStack = Tmus.savedViewStack.slice();
-                const top = viewStack[viewStack.length - 1];
-                frameSubTab = top.subTab ?? 0;
-                frameCursor = top.cursor ?? 0;
-            }
-            if (Tmus.savedSearchZone)
-                searchZone = Tmus.savedSearchZone;
-            if (typeof Tmus.savedRootCursor === "number" && Tmus.savedRootCursor > 0)
-                rootCursor = Tmus.savedRootCursor;
-            clampRootCursors();
-            clampFrameCursor();
-        } finally {
-            restoringSession = false;
-        }
-    }
-
-    function clearSearchExplicit() {
-        searchDebounce.stop();
-        header.searchText = "";
-        if (typeof Tmus.clearSearch === "function")
-            Tmus.clearSearch();
-        else
-            Tmus.search("");
-        if (Tmus.savedSearchText !== undefined)
-            Tmus.savedSearchText = "";
-        searchZone = "tracks";
-        artistStripCursor = 0;
-        rootCursor = 0;
-        persistSessionState();
-        rootList.scheduleRestore();
-    }
-
-    Component.onCompleted: restoreSessionState()
-
-    onViewStackChanged: persistSessionState()
-    onSearchZoneChanged: persistSessionState()
-    onRootCursorChanged: persistSessionState()
-    onFrameCursorChanged: if (stackDepth > 0) persistSessionState()
-    onFrameSubTabChanged: if (stackDepth > 0) persistSessionState()
-
     function switchRootTab(target) {
         noteKeyboardNav();
         closeContextMenu();
+        closeLocalFilter();
         searchDebounce.stop();
+        suggestDebounce.stop();
         if (header.searchText.length > 0 || (Tmus.query && Tmus.query.length > 0)) {
             header.searchText = "";
             if (typeof Tmus.clearSearch === "function") Tmus.clearSearch();
             else Tmus.search("");
         }
         viewStack = [];
-        const next = target || (rootTab === "library" ? "queue" : "library");
+        searchScope = "all";
+        const order = ["foryou", "queue", "library"];
+        const next = target || order[(order.indexOf(rootTab) + 1) % order.length];
         rootTab = next;
         Tmus.tab = next;
         rootCursor = 0;
         persistSessionState();
         root.forceActiveFocus();
         if (root.active) {
-            if (next === "library") Tmus.refreshLibrary();
-            else Tmus.refreshQueue();
+            if (next === "foryou") {
+                if (forYouSubTab === 1 && typeof Tmus.refreshHome === "function") Tmus.refreshHome(false);
+                else if (typeof Tmus.refreshRecommend === "function") Tmus.refreshRecommend(false);
+            } else if (next === "library") {
+                Tmus.refreshLibrary();
+            } else {
+                Tmus.refreshQueue();
+            }
             rootList.scheduleRestore();
         }
     }
 
     function jumpToPlaying() {
-        if (Tmus.queueIndex < 0)
-            return;
+        if (Tmus.queueIndex < 0) return;
         noteKeyboardNav();
         closeContextMenu();
+        closeLocalFilter();
         queueScrollManual = false;
         queueManualTrackKey = playingTrackKey;
         searchDebounce.stop();
@@ -710,16 +1001,15 @@ Item {
         }
         viewStack = [];
         rootTab = "queue";
-        if (Tmus.tab !== "queue")
-            Tmus.tab = "queue";
+        if (Tmus.tab !== "queue") Tmus.tab = "queue";
         rootCursor = Tmus.queueIndex;
         persistSessionState();
         root.forceActiveFocus();
         rootList.scheduleRestore();
     }
 
-    // --- Playback & Track Actions ---
-    function playContextList(tracks, startIdx) {
+    // --- Playback, Ranger Drill-In/Out & Entity Helpers ---
+    function playContextList(tracks, startIdx, shuffleMode) {
         const ids = [];
         let start = -1;
         for (let i = 0; i < tracks.length; ++i) {
@@ -728,111 +1018,277 @@ Item {
             if (i === startIdx) start = ids.length;
             ids.push(id);
         }
-        if (!ids.length)
-            return;
-        if (start < 0)
-            start = Math.min(startIdx, ids.length - 1);
-        Tmus.send(["play-context", ids.join(","), "--start", String(start)]);
-    }
-
-    function extractArtistSummary(obj) {
-        if (!obj) return null;
-        let prov = "";
-        let aid = "";
-        if (typeof obj.provider === "string" && obj.provider.length > 0 && typeof obj.id === "string" && obj.id.length > 0) {
-            prov = obj.provider;
-            aid = obj.id;
-        } else if (obj.id && typeof obj.id === "object" && obj.id.provider && obj.id.id) {
-            prov = String(obj.id.provider);
-            aid = String(obj.id.id);
-        } else if (typeof obj.id === "string" && obj.id.indexOf(":") > 0) {
-            const idx = obj.id.indexOf(":");
-            prov = obj.id.slice(0, idx);
-            aid = obj.id.slice(idx + 1);
+        if (!ids.length) return;
+        if (start < 0) start = Math.min(startIdx, ids.length - 1);
+        if (shuffleMode) {
+            const randStart = Math.floor(Math.random() * ids.length);
+            Quickshell.execDetached(["sh", "-c", '"$1" shuffle on && "$1" play-context "$2" --start "$3"', "sh", Tmus.bin, ids.join(","), String(randStart)]);
+        } else {
+            Tmus.send(["play-context", ids.join(","), "--start", String(start)]);
         }
-        if (!prov || !aid) return null;
-        return { provider: prov, artistId: aid, name: obj.name || "" };
     }
 
-    function activateRootItem(index) {
-        if (searching && searchZone === "artists") {
+    function activateRootItem(displayIdx) {
+        if (!searching && rootTab === "foryou") {
+            if (forYouSubTab === 0 && forYouZone === "artists") {
+                const target = extractArtistSummary(forYouView.artistsForYou[forYouArtistCursor]);
+                if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
+                return;
+            }
+            const list = forYouView.activeTrackList();
+            if (list.length > 0) playContextList(list, forYouCursor, false);
+            return;
+        }
+        if (searching && searchScope === "all" && searchZone === "artists") {
             const target = extractArtistSummary(searchArtists[artistStripCursor]);
-            if (target)
-                pushArtist(target.provider, target.artistId, target.name, false, false);
+            if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
             return;
         }
-        const entry = rootRows[index];
-        if (!entry)
-            return;
-        if (searching)
-            playContextList(rootRows, index);
-        else if (rootTab === "library")
+        const rowObj = rootDisplayRows[displayIdx];
+        if (!rowObj) return;
+        const entry = rowObj.entry;
+        const origIdx = rowObj.origIndex;
+
+        if (searching) {
+            if (searchScope === "artists") {
+                const target = extractArtistSummary(entry);
+                if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
+            } else if (searchScope === "albums") {
+                pushRelease(entry, firstArtistName(entry));
+            } else if (searchScope === "playlists") {
+                pushPlaylist(entry);
+            } else {
+                playContextList(searchTracks, origIdx, false);
+            }
+        } else if (rootTab === "library") {
             pushPlaylist(entry);
-        else
-            Tmus.send(["queue-goto", String(index)]);
+        } else {
+            Tmus.send(["queue-goto", String(origIdx)]);
+        }
     }
 
     function activateFrameItem() {
         if (activeViewType === "artist") {
             const prof = Tmus.artistProfile;
             if (!prof) return;
-            if (frameSubTab === 0) {
+            if (frameSubTab === artistView.tabTracks) {
+                const rowObj = artistView.currentTopTrackRowAt(frameCursor);
                 const tracks = prof.top_tracks ?? [];
-                if (tracks.length > 0)
-                    playContextList(tracks, frameCursor);
-            } else if (frameSubTab === 1) {
-                const rel = (prof.releases ?? [])[frameCursor];
+                if (rowObj && tracks.length > 0)
+                    playContextList(tracks, rowObj.origIndex, false);
+            } else if (artistView.isSoundCloud && frameSubTab === artistView.tabScFeed) {
+                const feed = Tmus.artistFeedTracks ?? [];
+                if (feed.length > 0) playContextList(feed, frameCursor, false);
+            } else if (frameSubTab === artistView.tabReleases) {
+                const rel = artistView.currentReleaseAt(frameCursor);
                 if (rel) pushRelease(rel, prof.name || topFrame.title);
-            } else if (frameSubTab === 2) {
+            } else if (frameSubTab === artistView.tabRelated) {
                 const target = extractArtistSummary((prof.related_artists ?? [])[frameCursor]);
-                if (target)
-                    pushArtist(target.provider, target.artistId, target.name, false, false);
+                if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
             }
             return;
         }
         if (activeViewType === "release") {
+            const origIdx = releaseView.origIndexAtCursor(frameCursor);
             const tracks = Tmus.releaseTracks ?? [];
-            const tr = tracks[frameCursor];
+            const tr = tracks[origIdx];
             if (!tr) return;
-            if (typeof Tmus.playRelease === "function")
-                Tmus.playRelease(Tmus.keyOf(tr.id));
-            else
-                playContextList(tracks, frameCursor);
+            if (typeof Tmus.playRelease === "function") Tmus.playRelease(Tmus.keyOf(tr.id));
+            else playContextList(tracks, origIdx, false);
             return;
         }
         if (activeViewType === "playlist") {
+            const origIdx = releaseView.origIndexAtCursor(frameCursor);
             const tracks = Tmus.playlistTracks ?? [];
-            const tr = tracks[frameCursor];
+            const tr = tracks[origIdx];
             if (!tr) return;
             Tmus.send(["play-playlist", Tmus.playlistId, "--track", Tmus.keyOf(tr.id)]);
         }
     }
 
+    // Ranger Ctrl+L drill-in across ALL views!
+    function rangerDrillIn() {
+        if (stackDepth === 0) {
+            if (!searching && rootTab === "foryou") {
+                if (forYouSubTab === 0 && forYouZone === "artists") {
+                    const target = extractArtistSummary(forYouView.artistsForYou[forYouArtistCursor]);
+                    if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
+                } else {
+                    const tr = forYouView.currentTrackAt(forYouCursor);
+                    if (tr) openArtistFromTrack(tr, true);
+                }
+                return;
+            }
+            if (searching && searchScope === "all" && searchZone === "artists") {
+                const target = extractArtistSummary(searchArtists[artistStripCursor]);
+                if (target) pushArtist(target.provider, target.artistId, target.name, false, false);
+                return;
+            }
+            if (searching && (searchScope === "artists" || searchScope === "albums" || searchScope === "playlists")) {
+                activateRootItem(rootCursor);
+                return;
+            }
+            if (!searching && rootTab === "library") {
+                activateRootItem(rootCursor);
+                return;
+            }
+            const tr = currentTrackForAction();
+            if (tr) openArtistFromTrack(tr, true);
+            return;
+        }
+
+        if (activeViewType === "artist") {
+            if (frameSubTab === artistView.tabTracks) {
+                const rowObj = artistView.currentTopTrackRowAt(frameCursor);
+                const tr = rowObj ? rowObj.track : null;
+                if (!tr) return;
+                const refs = distinctArtistRefs(tr);
+                if (refs.length > 1) {
+                    openCollabPicker(tr, refs);
+                } else if (tr.album_id) {
+                    const prov = tr.id?.provider ?? topFrame?.provider ?? "";
+                    pushRelease({ id: { provider: prov, id: tr.album_id }, title: tr.album || "Album", kind: "album", art_url: tr.art_url }, Tmus.artistProfile?.name || topFrame?.title || "");
+                }
+            } else if (artistView.isSoundCloud && frameSubTab === artistView.tabScFeed) {
+                const tr = (Tmus.artistFeedTracks ?? [])[frameCursor];
+                if (tr) openArtistFromTrack(tr, true);
+            } else {
+                activateFrameItem();
+            }
+            return;
+        }
+
+        if (activeViewType === "release" || activeViewType === "playlist") {
+            const tr = releaseView.trackAtCursor(frameCursor);
+            if (!tr) return;
+            const refs = distinctArtistRefs(tr);
+            if (refs.length === 1 && stackDepth >= 2 && viewStack[stackDepth - 2].type === "artist" &&
+                viewStack[stackDepth - 2].key === (refs[0].provider + ":" + refs[0].artistId)) {
+                popView();
+                return;
+            }
+            openArtistFromTrack(tr, true);
+        }
+    }
+
+    // Ranger Ctrl+H drill-out (safe no-op at root!)
+    function rangerDrillOut() {
+        if (contextMenu.open) {
+            closeContextMenu();
+            return;
+        }
+        if (localFilterOpen) {
+            closeLocalFilter();
+            root.forceActiveFocus();
+            return;
+        }
+        if (stackDepth > 0)
+            popView();
+    }
+
     function currentTrackForAction() {
         if (activeViewType === "artist") {
-            if (frameSubTab !== 0) return null;
-            return (Tmus.artistProfile?.top_tracks ?? [])[frameCursor] ?? null;
+            if (frameSubTab === artistView.tabTracks) {
+                const rowObj = artistView.currentTopTrackRowAt(frameCursor);
+                return rowObj ? rowObj.track : null;
+            }
+            if (artistView.isSoundCloud && frameSubTab === artistView.tabScFeed)
+                return (Tmus.artistFeedTracks ?? [])[frameCursor] ?? null;
+            return null;
         }
-        if (activeViewType === "release")
-            return (Tmus.releaseTracks ?? [])[frameCursor] ?? null;
-        if (activeViewType === "playlist")
-            return (Tmus.playlistTracks ?? [])[frameCursor] ?? null;
-        if (searching && searchZone === "artists")
+        if (activeViewType === "release" || activeViewType === "playlist")
+            return releaseView.trackAtCursor(frameCursor);
+        if (!searching && rootTab === "foryou") {
+            if (forYouSubTab === 0 && forYouZone === "artists") return null;
+            return forYouView.currentTrackAt(forYouCursor);
+        }
+        if (searching && (searchScope === "artists" || searchScope === "albums" || searchScope === "playlists"))
+            return null;
+        if (searching && searchScope === "all" && searchZone === "artists")
             return null;
         if (!searching && rootTab === "library")
             return null;
-        const e = rootRows[rootCursor];
-        return e ? trackOf(e) : null;
+        const rowObj = rootDisplayRows[rootCursor];
+        return rowObj ? trackOf(rowObj.entry) : null;
+    }
+
+    // Returns { item, kind, label } for `y` (copy link), `Shift+Y` (copy title), `o` (open in browser)
+    function currentShareTarget() {
+        if (activeViewType === "artist") {
+            const prof = Tmus.artistProfile;
+            if (frameSubTab === artistView.tabTracks) {
+                const tr = artistView.currentTopTrackRowAt(frameCursor)?.track;
+                if (tr) return { item: tr, kind: "track", label: Tmus.trackLabel(tr) || tr.title || "" };
+            } else if (artistView.isSoundCloud && frameSubTab === artistView.tabScFeed) {
+                const tr = (Tmus.artistFeedTracks ?? [])[frameCursor];
+                if (tr) return { item: tr, kind: "track", label: Tmus.trackLabel(tr) || tr.title || "" };
+            } else if (frameSubTab === artistView.tabReleases) {
+                const rel = artistView.currentReleaseAt(frameCursor);
+                if (rel) return { item: rel, kind: "release", label: rel.title || "" };
+            } else if (frameSubTab === artistView.tabRelated) {
+                const sim = (prof?.related_artists ?? [])[frameCursor];
+                if (sim) return { item: sim, kind: "artist", label: sim.name || "" };
+            }
+            if (prof) return { item: prof, kind: "artist", label: prof.name || "" };
+            return null;
+        }
+        if (activeViewType === "release" || activeViewType === "playlist") {
+            const tr = releaseView.trackAtCursor(frameCursor);
+            if (tr) return { item: tr, kind: "track", label: Tmus.trackLabel(tr) || tr.title || "" };
+            const m = topFrame?.meta;
+            if (m) return { item: m, kind: activeViewType, label: m.title || "" };
+            return null;
+        }
+        if (!searching && rootTab === "foryou") {
+            if (forYouSubTab === 0 && forYouZone === "artists") {
+                const raw = forYouView.artistsForYou[forYouArtistCursor];
+                const art = raw?.artist || raw;
+                if (art) return { item: art, kind: "artist", label: art.name || "" };
+            }
+            const tr = forYouView.currentTrackAt(forYouCursor);
+            if (tr) return { item: tr, kind: "track", label: Tmus.trackLabel(tr) || tr.title || "" };
+            return null;
+        }
+        if (searching && searchScope === "all" && searchZone === "artists") {
+            const art = searchArtists[artistStripCursor];
+            if (art) return { item: art, kind: "artist", label: art.name || "" };
+        }
+        const rowObj = rootDisplayRows[rootCursor];
+        if (!rowObj) return null;
+        const e = rowObj.entry;
+        if (searching && searchScope === "artists") return { item: e, kind: "artist", label: e.name || "" };
+        if (searching && searchScope === "albums") return { item: e, kind: "release", label: e.title || "" };
+        if ((searching && searchScope === "playlists") || (!searching && rootTab === "library"))
+            return { item: e, kind: "playlist", label: e.title || "" };
+        const tr = trackOf(e);
+        return { item: tr, kind: "track", label: Tmus.trackLabel(tr) || tr.title || "" };
+    }
+
+    function copyShareLinkFor(item, kind) {
+        if (!item) return;
+        if (typeof Tmus.copyShareLink === "function") {
+            Tmus.copyShareLink(item, kind);
+            return;
+        }
+        const url = item.page_url || item.permalink_url || "";
+        if (url) {
+            Quickshell.execDetached(["wl-copy", "--", url]);
+            toast.show("Copied link", "link");
+        }
     }
 
     function triggerRadioForTrack(track) {
         if (!track) return;
         if (typeof Tmus.startRadio === "function") {
             Tmus.startRadio(track);
+            toast.show("Started radio: " + (track.title || ""), "radio");
             return;
         }
         const k = Tmus.keyOf(track.id);
-        if (k) Tmus.send(["radio", k]);
+        if (k) {
+            Tmus.send(["radio", k]);
+            toast.show("Started radio", "radio");
+        }
     }
 
     function triggerArtistRadio() {
@@ -841,35 +1297,87 @@ Item {
         if (prof.radio_seed) {
             if (typeof Tmus.startRadio === "function") Tmus.startRadio(prof.radio_seed);
             else Tmus.send(["radio", Tmus.keyOf(prof.radio_seed)]);
+            toast.show("Started artist radio: " + (prof.name || ""), "radio");
             return;
         }
         const first = (prof.top_tracks ?? [])[0];
         if (first) triggerRadioForTrack(first);
     }
 
+    function triggerCrossProvider() {
+        if (activeViewType === "artist") {
+            const prof = Tmus.artistProfile;
+            const prov = prof?.id?.provider ?? topFrame?.provider ?? "";
+            if (prof?.name && prov && typeof Tmus.openArtistOnOtherProvider === "function") {
+                toast.show("Opening on " + (prov === "ytmusic" ? "SoundCloud" : "YouTube Music") + "…", "swap_horiz");
+                Tmus.openArtistOnOtherProvider(prof.name, prov);
+            }
+            return;
+        }
+        const tr = currentTrackForAction();
+        if (tr && typeof Tmus.findAltOnOtherProvider === "function") {
+            toast.show("Finding on other service…", "swap_horiz");
+            Tmus.findAltOnOtherProvider(tr);
+        }
+    }
+
+    function positionContextMenuAtCursor() {
+        let targetY = 160;
+        if (stackDepth === 0) {
+            if (!searching && rootTab === "foryou") {
+                targetY = forYouView.cursorVisualY() + header.implicitHeight + 16;
+            } else {
+                const it = rootList.itemAtIndex(rootCursor);
+                if (it) targetY = it.mapToItem(root, 0, it.height).y;
+            }
+        } else if (activeViewType === "artist") {
+            targetY = artistView.cursorVisualY() + header.implicitHeight + 16;
+        } else {
+            targetY = releaseView.cursorVisualY() + header.implicitHeight + 16;
+        }
+        const menuH = contextMenu.expectedHeight();
+        const clampedX = Math.max(8, root.width - contextMenu.width - 20);
+        const flipped = targetY + menuH > root.height - 8;
+        contextMenu.flipped = flipped;
+        contextMenu.x = clampedX;
+        contextMenu.y = flipped ? Math.max(8, targetY - menuH - rowHeight) : Math.min(targetY, Math.max(8, root.height - menuH - 8));
+    }
+
     function openTrackContextMenu(track, idx, localX, localY) {
         if (!track) return;
+        menuMode = "track";
         contextTrack = track;
         contextIndex = idx;
         const rating = Tmus.ratingOf(track.id);
+        const prov = Tmus.providerOf ? Tmus.providerOf(track) : "";
+        const otherLbl = prov === "soundcloud" ? "Find on YTMusic" : "Find on SoundCloud";
         const items = [
-            { action: "play", icon: "play_arrow", text: "Play now", hint: "Enter" }
+            { action: "play", icon: "play_arrow", text: "Play now", hint: "Enter" },
+            { action: "next", icon: "queue_play_next", text: "Play next", hint: "⇧Enter" },
+            { action: "append", icon: "add_to_queue", text: "Append to queue", hint: "E" }
         ];
-        if (activeViewType !== "artist")
-            items.push({ action: "artist", icon: "person", text: "Go to artist", hint: "A" });
+        if (activeViewType !== "artist" || distinctArtistRefs(track).length > 1)
+            items.push({ action: "artist", icon: "person", text: "Go to artist", hint: "Ctrl+L" });
+        items.push({ action: "playlist", icon: "playlist_add", text: "Add to playlist", hint: "P" });
         items.push({ action: "radio", icon: "radio", text: "Start radio", hint: "R" });
+        items.push({ action: "alt", icon: "swap_horiz", text: otherLbl, hint: "V" });
         items.push({ action: "like", icon: "favorite", text: rating === "liked" ? "Remove like" : "Like track", hint: "L" });
-        items.push({ action: "dislike", icon: "heart_broken", text: rating === "disliked" ? "Remove dislike" : "Dislike track", hint: "D" });
-        items.push({ action: "copy", icon: "content_copy", text: "Copy title", hint: "" });
+        items.push({ action: "copy_link", icon: "link", text: "Copy YTM / SC link", hint: "Y" });
+        items.push({ action: "open_ext", icon: "open_in_new", text: "Open in browser", hint: "O" });
 
+        contextMenu.headerText = "";
         contextMenu.items = items;
         contextMenu.current = 0;
-        const menuH = items.length * 34 + 12;
-        const clampedX = Math.max(8, Math.min(localX, root.width - contextMenu.width - 8));
-        const flipped = localY + menuH > root.height - 8;
-        contextMenu.flipped = flipped;
-        contextMenu.x = clampedX;
-        contextMenu.y = flipped ? Math.max(8, localY - menuH) : localY;
+        if (localX < 0 || localY < 0) {
+            positionContextMenuAtCursor();
+        } else {
+            const menuH = contextMenu.expectedHeight();
+            const clampedX = Math.max(8, Math.min(localX, root.width - contextMenu.width - 8));
+            const flipped = localY + menuH > root.height - 8;
+            contextMenu.flipped = flipped;
+            contextMenu.x = clampedX;
+            contextMenu.y = flipped ? Math.max(8, localY - menuH) : localY;
+        }
         contextMenu.open = true;
     }
 
@@ -877,33 +1385,49 @@ Item {
         contextMenu.open = false;
     }
 
-    function runContextAction(action) {
+    function runContextAction(action, payload) {
         const tr = contextTrack;
         const idx = contextIndex;
         closeContextMenu();
+        if (action === "collab" && payload) {
+            pushArtist(payload.provider, payload.artistId, payload.name, false, false);
+            return;
+        }
+        if (action === "play_alt" && payload) {
+            playContextList([payload], 0, false);
+            toast.show("Playing: " + (payload.title || ""), "play_arrow");
+            return;
+        }
         if (!tr) return;
         if (action === "play") {
             if (stackDepth === 0) activateRootItem(idx);
-            else {
-                frameCursor = idx;
-                activateFrameItem();
-            }
+            else { frameCursor = idx; activateFrameItem(); }
+        } else if (action === "next") {
+            if (typeof Tmus.queueNext === "function") Tmus.queueNext(tr, tr.title || "");
+        } else if (action === "append") {
+            if (typeof Tmus.queueAppend === "function") Tmus.queueAppend(tr, tr.title || "");
         } else if (action === "artist") {
-            openArtistFromTrack(tr);
+            openArtistFromTrack(tr, true);
+        } else if (action === "playlist") {
+            playlistPicker.openForTrack(tr);
         } else if (action === "radio") {
             triggerRadioForTrack(tr);
+        } else if (action === "alt") {
+            if (typeof Tmus.findAltOnOtherProvider === "function") Tmus.findAltOnOtherProvider(tr);
         } else if (action === "like") {
             Tmus.toggleLike(tr.id);
-        } else if (action === "dislike") {
-            Tmus.toggleDislike(tr.id);
-        } else if (action === "copy") {
-            const label = Tmus.trackLabel(tr) || tr.title || "";
-            if (label) Quickshell.execDetached(["wl-copy", "--", label]);
+        } else if (action === "copy_link") {
+            copyShareLinkFor(tr, "track");
+        } else if (action === "open_ext") {
+            const url = typeof Tmus.shareUrlFor === "function" ? Tmus.shareUrlFor(tr, "track") : (tr.page_url || "");
+            if (url && typeof Tmus.openExternal === "function") Tmus.openExternal(url);
         }
     }
 
-    // --- Reconciled NORMAL Mode Keyboard Router (local-linux-keyboard-ui) ---
+    // --- Complete Conflict-Free NORMAL Mode Keyboard Router (local-linux-keyboard-ui, Bugs R1-R10 fixed) ---
     function handleKey(event) {
+        if (playlistPicker.open)
+            return;
         if (contextMenu.open && contextMenu.handleKey(event))
             return;
 
@@ -911,21 +1435,66 @@ Item {
         const shift = !!(event.modifiers & Qt.ShiftModifier);
         const alt = !!(event.modifiers & Qt.AltModifier);
         const meta = !!(event.modifiers & Qt.MetaModifier);
-        const bare = !ctrl && !alt && !meta;
-        const plain = bare && !shift;
+        const noMod = !ctrl && !alt && !meta;
+        const plain = noMod && !shift;
         const scan = event.nativeScanCode;
         const ch = (event.text || "").toLowerCase();
 
-        // Allowlist: Ctrl+Up/Down MUST bubble to MediaShade volume control
+        // Allowlist: Ctrl+Up/Down bubbles to MediaShade volume control
         if (ctrl && !alt && !meta && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
             event.accepted = false;
             return;
         }
 
-        // Escape: close menu -> pop stack -> root.back() (NEVER clears search or cancels in-flight request!)
+        // Alt+1 / Alt+2 / Alt+3: direct root tab switch (For You | Queue | Library)
+        if (alt && !ctrl && !meta && !shift && (
+            event.key === Qt.Key_1 || scan === 10 ||
+            event.key === Qt.Key_2 || scan === 11 ||
+            event.key === Qt.Key_3 || scan === 12
+        )) {
+            if (!event.isAutoRepeat) {
+                const target = (event.key === Qt.Key_1 || scan === 10) ? "foryou"
+                    : (event.key === Qt.Key_2 || scan === 11) ? "queue" : "library";
+                switchRootTab(target);
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // Ranger Ctrl+L (scan 46, RU д): drill deeper / open artist / open release!
+        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_L || scan === 46 || ch === "д")) {
+            if (!event.isAutoRepeat)
+                rangerDrillIn();
+            event.accepted = true;
+            return;
+        }
+
+        // Ranger Ctrl+H (scan 43, RU р): drill out / close filter / pop view!
+        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_H || scan === 43 || ch === "р")) {
+            if (!event.isAutoRepeat)
+                rangerDrillOut();
+            event.accepted = true;
+            return;
+        }
+
+        // Home-row Ctrl+J / Ctrl+K (scans 44/45, hold-repeat): vertical move
+        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_J || scan === 44 || ch === "о")) {
+            moveVertical(1);
+            event.accepted = true;
+            return;
+        }
+        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_K || scan === 45 || ch === "л")) {
+            moveVertical(-1);
+            event.accepted = true;
+            return;
+        }
+
+        // Escape: close local filter -> pop stack -> root.back() (NEVER clears search or cancels in-flight request!)
         if (event.key === Qt.Key_Escape) {
             if (!event.isAutoRepeat) {
-                if (stackDepth > 0)
+                if (localFilterOpen)
+                    closeLocalFilter();
+                else if (stackDepth > 0)
                     popView();
                 else
                     root.back();
@@ -934,8 +1503,8 @@ Item {
             return;
         }
 
-        // Backspace: pop 1 view level, OR explicitly clear active root search
-        if (event.key === Qt.Key_Backspace && bare) {
+        // Backspace (plain only, Bug R1): pop 1 view level OR explicitly clear root search
+        if (event.key === Qt.Key_Backspace && plain) {
             if (!event.isAutoRepeat) {
                 if (stackDepth > 0)
                     popView();
@@ -946,13 +1515,45 @@ Item {
             return;
         }
 
-        // Vertical navigation (hold-repeat enabled): Down/Up, J/K (scans 44/45, RU о/л)
-        if (event.key === Qt.Key_Down || (plain && (event.key === Qt.Key_J || scan === 44 || ch === "о"))) {
+        // Seek -5s / +5s: Shift+Left/Right OR [ / ] (scans 34/35, RU х/ъ, hold-repeat)
+        if ((noMod && shift && event.key === Qt.Key_Left) ||
+            (plain && (event.key === Qt.Key_BracketLeft || scan === 34 || ch === "х"))) {
+            Tmus.send(["seek", "-5"]);
+            event.accepted = true;
+            return;
+        }
+        if ((noMod && shift && event.key === Qt.Key_Right) ||
+            (plain && (event.key === Qt.Key_BracketRight || scan === 35 || ch === "ъ"))) {
+            Tmus.send(["seek", "+5"]);
+            event.accepted = true;
+            return;
+        }
+
+        // Queue reorder: Shift+J / Shift+K (scans 44/45 + Shift) on Queue tab!
+        if (noMod && shift && stackDepth === 0 && !searching && rootTab === "queue" && !localFilterOpen && (
+            event.key === Qt.Key_J || scan === 44 || ch === "о" ||
+            event.key === Qt.Key_K || scan === 45 || ch === "л"
+        )) {
+            if (!event.isAutoRepeat && typeof Tmus.queueMove === "function") {
+                const down = event.key === Qt.Key_J || scan === 44 || ch === "о";
+                const from = rootCursor;
+                const to = Math.max(0, Math.min(rootDisplayRows.length - 1, from + (down ? 1 : -1)));
+                if (to !== from) {
+                    Tmus.queueMove(from, to);
+                    rootCursor = to;
+                }
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // Vertical navigation (hold-repeat): Down/Up, J/K (plain)
+        if ((event.key === Qt.Key_Down && plain) || (plain && (event.key === Qt.Key_J || scan === 44 || ch === "о"))) {
             moveVertical(1);
             event.accepted = true;
             return;
         }
-        if (event.key === Qt.Key_Up || (plain && (event.key === Qt.Key_K || scan === 45 || ch === "л"))) {
+        if ((event.key === Qt.Key_Up && plain) || (plain && (event.key === Qt.Key_K || scan === 45 || ch === "л"))) {
             moveVertical(-1);
             event.accepted = true;
             return;
@@ -972,74 +1573,114 @@ Item {
             event.accepted = true;
             return;
         }
-        if (event.key === Qt.Key_End && !event.isAutoRepeat) {
+        if ((event.key === Qt.Key_End || (noMod && shift && (event.key === Qt.Key_G || scan === 42 || ch === "п"))) && !event.isAutoRepeat) {
             moveVertical(99999);
             event.accepted = true;
             return;
         }
 
-        // Horizontal navigation: Left / Right
-        if (event.key === Qt.Key_Left && bare) {
+        // Horizontal navigation (plain only, Bug R1): Left / Right
+        if (event.key === Qt.Key_Left && plain) {
             moveHorizontal(-1, event.isAutoRepeat);
             event.accepted = true;
             return;
         }
-        if (event.key === Qt.Key_Right && bare) {
+        if (event.key === Qt.Key_Right && plain) {
             moveHorizontal(1, event.isAutoRepeat);
             event.accepted = true;
             return;
         }
 
-        // Tab / Shift+Tab: Root (Queue<->Library) | Search (Artists<->Tracks) | Artist (sub-tabs)
+        // Tab / Shift+Tab: Root (For You <-> Queue <-> Library) | Search (Artists <-> Tracks) | Artist (sub-tabs)
         if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
             if (!event.isAutoRepeat) {
                 const rev = event.key === Qt.Key_Backtab || shift;
                 if (activeViewType === "artist") {
-                    setArtistSubTab((frameSubTab + (rev ? 2 : 1)) % 3);
+                    setArtistSubTab((frameSubTab + (rev ? artistView.tabCount - 1 : 1)) % artistView.tabCount);
                 } else if (stackDepth === 0 && searching) {
-                    if (searchArtists.length > 0 && rootRows.length > 0)
+                    if (searchScope === "all" && searchArtists.length > 0 && rootDisplayRows.length > 0)
                         searchZone = searchZone === "artists" ? "tracks" : "artists";
                 } else if (stackDepth === 0) {
-                    switchRootTab(rootTab === "library" ? "queue" : "library");
+                    const order = ["foryou", "queue", "library"];
+                    const idx = order.indexOf(rootTab);
+                    switchRootTab(order[(idx + (rev ? 2 : 1)) % 3]);
                 }
             }
             event.accepted = true;
             return;
         }
 
-        // 1 / 2 / 3 (scans 10/11/12): direct Artist sub-tab jump
-        if (plain && activeViewType === "artist" && (
-            event.key === Qt.Key_1 || scan === 10 ||
-            event.key === Qt.Key_2 || scan === 11 ||
-            event.key === Qt.Key_3 || scan === 12
+        // 1 / 2 / 3 / 4 (scans 10..13): direct sub-tab jump in Artist Profile or For You
+        if (plain && (activeViewType === "artist" || (stackDepth === 0 && !searching && rootTab === "foryou")) && (
+            (event.key >= Qt.Key_1 && event.key <= Qt.Key_4) || (scan >= 10 && scan <= 13)
         )) {
             if (!event.isAutoRepeat) {
-                const idx = (event.key === Qt.Key_1 || scan === 10) ? 0
-                    : (event.key === Qt.Key_2 || scan === 11) ? 1 : 2;
-                setArtistSubTab(idx);
+                const idx = (event.key >= Qt.Key_1 && event.key <= Qt.Key_4) ? (event.key - Qt.Key_1) : (scan - 10);
+                if (activeViewType === "artist" && idx < artistView.tabCount)
+                    setArtistSubTab(idx);
+                else if (stackDepth === 0 && idx < 3)
+                    setForYouSubTab(idx);
             }
             event.accepted = true;
             return;
         }
 
-        // Return / Enter: primary activate
+        // Shift+Enter: Play Next! | Plain Enter: Primary Activate (Bug R2 fixed!)
         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             if (!event.isAutoRepeat) {
-                if (stackDepth === 0) activateRootItem(rootCursor);
-                else activateFrameItem();
+                if (shift && !ctrl && !alt && !meta) {
+                    const tr = currentTrackForAction();
+                    if (tr && typeof Tmus.queueNext === "function")
+                        Tmus.queueNext(tr, tr.title || "");
+                } else if (plain) {
+                    if (stackDepth === 0) activateRootItem(rootCursor);
+                    else activateFrameItem();
+                }
             }
             event.accepted = true;
             return;
         }
 
-        // A (scan 38, RU ф): Open Artist Profile for selected track
+        // E (scan 26, RU у): Append to Queue!
+        if (plain && (event.key === Qt.Key_E || scan === 26 || ch === "у")) {
+            if (!event.isAutoRepeat) {
+                const tr = currentTrackForAction();
+                if (tr && typeof Tmus.queueAppend === "function")
+                    Tmus.queueAppend(tr, tr.title || "");
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // P (scan 33, RU з): Add to Playlist quick sheet!
+        if (plain && (event.key === Qt.Key_P || scan === 33 || ch === "з")) {
+            if (!event.isAutoRepeat) {
+                const tr = currentTrackForAction();
+                if (tr) playlistPicker.openForTrack(tr);
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // X (scan 53, RU ч) or Delete: Remove track from Queue
+        if (plain && (event.key === Qt.Key_X || scan === 53 || ch === "ч" || event.key === Qt.Key_Delete)) {
+            if (!event.isAutoRepeat && stackDepth === 0 && !searching && rootTab === "queue") {
+                const rowObj = rootDisplayRows[rootCursor];
+                if (rowObj && typeof Tmus.queueRemove === "function")
+                    Tmus.queueRemove(rowObj.origIndex);
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // A (scan 38, RU ф): Open Artist Profile for selected track (collab picker if multi-artist)
         if (plain && (event.key === Qt.Key_A || scan === 38 || ch === "ф")) {
             if (!event.isAutoRepeat) {
-                if (stackDepth === 0 && searching && searchZone === "artists") {
+                if (stackDepth === 0 && searching && searchScope === "all" && searchZone === "artists") {
                     activateRootItem(artistStripCursor);
                 } else {
                     const tr = currentTrackForAction();
-                    if (tr) openArtistFromTrack(tr);
+                    if (tr) openArtistFromTrack(tr, true);
                 }
             }
             event.accepted = true;
@@ -1057,11 +1698,73 @@ Item {
             return;
         }
 
-        // / (scan 61, RU .) or Ctrl+F (scan 41, RU а): enter SEARCH mode
-        if ((bare && (event.key === Qt.Key_Slash || scan === 61 || ch === ".")) ||
+        // V (scan 55, RU м): Cross-Provider Bridge (YTM <-> SoundCloud)!
+        if (plain && (event.key === Qt.Key_V || scan === 55 || ch === "м")) {
+            if (!event.isAutoRepeat)
+                triggerCrossProvider();
+            event.accepted = true;
+            return;
+        }
+
+        // F (scan 41, RU а, bare !ctrl): Toggle Inline Local Filter!
+        if (plain && (event.key === Qt.Key_F || scan === 41 || ch === "а")) {
+            if (!event.isAutoRepeat)
+                toggleLocalFilter();
+            event.accepted = true;
+            return;
+        }
+
+        // / (scan 61, RU ., plain only — Bug R1!) or Ctrl+F (scan 41, RU а): enter global SEARCH mode
+        if ((plain && (event.key === Qt.Key_Slash || scan === 61 || ch === ".")) ||
             (ctrl && !alt && !meta && (event.key === Qt.Key_F || scan === 41 || ch === "а"))) {
             if (!event.isAutoRepeat)
                 openSearchMode();
+            event.accepted = true;
+            return;
+        }
+
+        // S (scan 39, RU ы): Toggle Shuffle
+        if (plain && (event.key === Qt.Key_S || scan === 39 || ch === "ы")) {
+            if (!event.isAutoRepeat && typeof Tmus.toggleShuffle === "function")
+                Tmus.toggleShuffle();
+            event.accepted = true;
+            return;
+        }
+
+        // M (scan 58, RU ь): Cycle Loop Mode
+        if (plain && (event.key === Qt.Key_M || scan === 58 || ch === "ь")) {
+            if (!event.isAutoRepeat && typeof Tmus.cycleLoop === "function")
+                Tmus.cycleLoop();
+            event.accepted = true;
+            return;
+        }
+
+        // O (scan 32, RU щ): Open in Browser
+        if (plain && (event.key === Qt.Key_O || scan === 32 || ch === "щ")) {
+            if (!event.isAutoRepeat) {
+                const t = currentShareTarget();
+                if (t && typeof Tmus.shareUrlFor === "function" && typeof Tmus.openExternal === "function") {
+                    const url = Tmus.shareUrlFor(t.item, t.kind);
+                    if (url) Tmus.openExternal(url);
+                }
+            }
+            event.accepted = true;
+            return;
+        }
+
+        // Y (scan 29, RU н): Copy Direct YTM/SC Shareable Link (#46); Shift+Y: Copy "Artist — Title"
+        if (noMod && (event.key === Qt.Key_Y || scan === 29 || ch === "н")) {
+            if (!event.isAutoRepeat) {
+                const t = currentShareTarget();
+                if (t) {
+                    if (shift) {
+                        if (t.label && typeof Tmus.copyToClipboard === "function")
+                            Tmus.copyToClipboard(t.label, "title");
+                    } else {
+                        copyShareLinkFor(t.item, t.kind);
+                    }
+                }
+            }
             event.accepted = true;
             return;
         }
@@ -1076,7 +1779,7 @@ Item {
             return;
         }
 
-        // D (scan 40, RU в): Toggle Dislike (MUST stay Dislike)
+        // D (scan 40, RU в): Toggle Dislike
         if (plain && (event.key === Qt.Key_D || scan === 40 || ch === "в")) {
             if (!event.isAutoRepeat) {
                 const tr = currentTrackForAction();
@@ -1086,7 +1789,7 @@ Item {
             return;
         }
 
-        // C (scan 54, RU с): Cycle catalog provider (stop debounce to avoid double-fire)
+        // C (scan 54, RU с): Cycle catalog provider
         if (plain && (event.key === Qt.Key_C || scan === 54 || ch === "с")) {
             if (!event.isAutoRepeat) {
                 searchDebounce.stop();
@@ -1096,7 +1799,7 @@ Item {
             return;
         }
 
-        // G (scan 42, RU п): Jump to currently playing track
+        // G (scan 42, RU п, lowercase only — Shift+G handled above!): Jump to playing track
         if (plain && (event.key === Qt.Key_G || scan === 42 || ch === "п")) {
             if (!event.isAutoRepeat && canJumpPlaying)
                 jumpToPlaying();
@@ -1112,12 +1815,11 @@ Item {
             return;
         }
 
-        // Menu / Shift+F10: Context menu for selected track
+        // Menu / Shift+F10: Context menu anchored to cursor row Y (Bug R3 fixed!)
         if (event.key === Qt.Key_Menu || (shift && event.key === Qt.Key_F10)) {
             if (!event.isAutoRepeat) {
                 const tr = currentTrackForAction();
-                if (tr)
-                    openTrackContextMenu(tr, stackDepth === 0 ? rootCursor : frameCursor, root.width - 230, 140);
+                if (tr) openTrackContextMenu(tr, stackDepth === 0 ? rootCursor : frameCursor, -1, -1);
             }
             event.accepted = true;
             return;
@@ -1127,22 +1829,21 @@ Item {
     Keys.onPressed: event => root.handleKey(event)
 
     // --- Reactive Sync with Tmus Singleton ---
-    onRootRowsChanged: clampRootCursors()
+    onRootDisplayRowsChanged: clampRootCursors()
     onSearchArtistsChanged: clampRootCursors()
 
     onActiveChanged: {
         resetMouseTracking();
         closeContextMenu();
         if (!active) {
-            // Flush uncommitted search text before hiding so background search finishes cleanly
             const pendingQ = header.searchText.trim();
             if (searchDebounce.running || (pendingQ.length > 0 && pendingQ !== (Tmus.query ?? ""))) {
                 searchDebounce.stop();
-                if (pendingQ.length > 0)
-                    Tmus.search(pendingQ);
+                if (pendingQ.length > 0) Tmus.search(pendingQ);
             } else {
                 searchDebounce.stop();
             }
+            suggestDebounce.stop();
             persistSessionState();
             rootList.pendingIndex = -1;
             rootList.pendingOffset = -1;
@@ -1153,10 +1854,16 @@ Item {
             queueScrollManual = false;
         Tmus.refreshRatings();
         Tmus.refreshSource();
-        rootTab = Tmus.tab === "library" ? "library" : "queue";
+        rootTab = Tmus.tab === "library" ? "library" : (Tmus.tab === "foryou" ? "foryou" : "queue");
         if (stackDepth === 0 && !searching) {
-            if (rootTab === "library") Tmus.refreshLibrary();
-            else Tmus.refreshQueue();
+            if (rootTab === "foryou") {
+                if (forYouSubTab === 1 && typeof Tmus.refreshHome === "function") Tmus.refreshHome(false);
+                else if (typeof Tmus.refreshRecommend === "function") Tmus.refreshRecommend(false);
+            } else if (rootTab === "library") {
+                Tmus.refreshLibrary();
+            } else {
+                Tmus.refreshQueue();
+            }
             rootList.scheduleRestore();
         }
     }
@@ -1172,17 +1879,26 @@ Item {
         target: Tmus
         ignoreUnknownSignals: true
 
+        function onToastRequested(text, icon) {
+            toast.show(text, icon);
+        }
+        function onAltFound(track, matches) {
+            if (matches && matches.length > 0)
+                root.openAltTracksPicker(track, matches);
+            else
+                toast.show("No match found on other service", "search_off");
+        }
         function onTabChanged() {
-            if (Tmus.tab === "queue" || Tmus.tab === "library") {
-                if (root.stackDepth === 0) {
-                    root.rootTab = Tmus.tab;
-                    root.rootCursor = 0;
-                    root.noteKeyboardNav();
-                    if (root.active) {
-                        if (Tmus.tab === "library") Tmus.refreshLibrary();
-                        else Tmus.refreshQueue();
-                        rootList.scheduleRestore();
-                    }
+            // Bug R5 fix: never clobber active search results on external tab change!
+            if ((Tmus.tab === "queue" || Tmus.tab === "library" || Tmus.tab === "foryou") && root.stackDepth === 0 && !root.searching) {
+                root.rootTab = Tmus.tab;
+                root.rootCursor = 0;
+                root.noteKeyboardNav();
+                if (root.active) {
+                    if (Tmus.tab === "foryou" && typeof Tmus.refreshRecommend === "function") Tmus.refreshRecommend(false);
+                    else if (Tmus.tab === "library") Tmus.refreshLibrary();
+                    else if (Tmus.tab === "queue") Tmus.refreshQueue();
+                    rootList.scheduleRestore();
                 }
             }
         }
@@ -1192,10 +1908,9 @@ Item {
             root.rootCursor = 0;
             root.artistStripCursor = 0;
             root.noteKeyboardNav();
-            if (root.query.length > 0)
-                Tmus.search(root.query);
-            else if (root.rootTab === "library")
-                Tmus.refreshLibrary();
+            if (root.query.length > 0) Tmus.search(root.query);
+            else if (root.rootTab === "foryou" && typeof Tmus.refreshRecommend === "function") Tmus.refreshRecommend(false);
+            else if (root.rootTab === "library") Tmus.refreshLibrary();
         }
         function onQueueVersionChanged() {
             if (root.active && root.stackDepth === 0 && !root.searching && root.rootTab === "queue")
@@ -1252,7 +1967,6 @@ Item {
             border.color: root.compact ? "transparent" : Qt.alpha(Theme.text, 0.10)
 
             // Absorb clicks on gaps/padding/header/footer so DropShade NEVER closes accidentally
-            // and clicking outside search cleanly transitions SEARCH -> NORMAL
             MouseArea {
                 anchors.fill: parent
                 onClicked: {
@@ -1267,9 +1981,9 @@ Item {
                 x: root.compact ? 0 : 14
                 y: root.compact ? 0 : 12
                 width: parent.width - (root.compact ? 0 : 28)
-                spacing: root.compact ? 8 : 10
+                spacing: root.compact ? 8 : 9
 
-                // 1. Header: Tabs / Breadcrumbs + Source Switcher + Mode-Aware Search Capsule
+                // 1. Header: [For You | Queue | Library] OR Breadcrumbs + Source / Queue Toolbar + Collapsible Search Capsule
                 TmusHeader {
                     id: header
 
@@ -1283,13 +1997,15 @@ Item {
                     searching: root.searching
                     busy: !!(Tmus.searchLoading || Tmus.artistResolving)
                     source: Tmus.source ?? ""
-                    showSourceSwitcher: root.stackDepth === 0 && (root.searching || root.rootTab === "library")
+                    showSourceSwitcher: root.stackDepth === 0 && (root.searching || root.rootTab === "library" || root.rootTab === "foryou")
+                    showQueueToolbar: root.stackDepth === 0 && !root.searching && root.rootTab === "queue"
+                    shuffleOn: !!Tmus.shuffle
+                    loopMode: Tmus.loopMode ?? "none"
                     canJumpPlaying: root.canJumpPlaying
                     playingInView: root.playingInView
                     countText: root.countText
-                    placeholderText: root.stackDepth > 0
-                        ? "Search tracks, artists…"
-                        : "Search tracks, artists…  ( / )"
+                    ghostSuggestion: (Tmus.suggestQueries && Tmus.suggestQueries.length > 0) ? String(Tmus.suggestQueries[0]) : ""
+                    placeholderText: "Search tracks, artists, albums…  ( / )"
 
                     onRootTabSelected: tabName => root.switchRootTab(tabName)
                     onPopOne: root.popView()
@@ -1304,9 +2020,15 @@ Item {
                     }
                     onJumpPlayingClicked: root.jumpToPlaying()
                     onCloseClicked: root.back()
+                    onExpandSearchClicked: root.openSearchMode()
+                    onShuffleClicked: if (typeof Tmus.toggleShuffle === "function") Tmus.toggleShuffle()
+                    onLoopClicked: if (typeof Tmus.cycleLoop === "function") Tmus.cycleLoop()
+                    onSaveQueueClicked: playlistPicker.openForQueueSave()
+                    onClearQueueClicked: if (typeof Tmus.queueClear === "function") Tmus.queueClear()
 
                     onSearchFocusEntered: {
                         root.closeContextMenu();
+                        root.closeLocalFilter();
                         root.typing();
                     }
                     onSearchEdited: txt => {
@@ -1319,17 +2041,17 @@ Item {
                             if (root.stackDepth > 0)
                                 root.viewStack = [];
                             searchDebounce.restart();
+                            if (q.length >= 2) suggestDebounce.restart();
+                            else if (typeof Tmus.requestSuggest === "function") Tmus.requestSuggest("");
                         }
                     }
                     onCommitSearch: {
-                        // CRITICAL FIX: Enter in search commits & switches to NORMAL — NEVER plays track #1!
                         searchDebounce.stop();
+                        suggestDebounce.stop();
                         const q = header.searchText.trim();
                         if (q.length > 0) {
-                            if (root.stackDepth > 0)
-                                root.viewStack = [];
-                            if (q !== (Tmus.query ?? ""))
-                                Tmus.search(q);
+                            if (root.stackDepth > 0) root.viewStack = [];
+                            if (q !== (Tmus.query ?? "")) Tmus.search(q);
                             root.searchZone = root.searchArtists.length > 0 ? "artists" : "tracks";
                             root.artistStripCursor = 0;
                             root.rootCursor = 0;
@@ -1338,22 +2060,19 @@ Item {
                         root.forceActiveFocus();
                     }
                     onQuickPlayFirst: {
-                        // Ctrl+Enter: play first track ONLY if fresh & loaded
                         const q = header.searchText.trim();
                         if (!Tmus.searchLoading && root.searchTracks.length > 0 && q.length > 0 && q === (Tmus.query ?? "")) {
                             root.searchZone = "tracks";
                             root.rootCursor = 0;
-                            root.playContextList(root.searchTracks, 0);
+                            root.playContextList(root.searchTracks, 0, false);
                             root.forceActiveFocus();
                         }
                     }
                     onExitSearch: {
-                        // Esc in SEARCH: flush pending query if needed and blur -> NORMAL, preserving query & results!
                         const q = header.searchText.trim();
                         if (searchDebounce.running || (q.length > 0 && q !== (Tmus.query ?? ""))) {
                             searchDebounce.stop();
-                            if (q.length > 0)
-                                Tmus.search(q);
+                            if (q.length > 0) Tmus.search(q);
                         }
                         root.persistSessionState();
                         root.forceActiveFocus();
@@ -1361,10 +2080,8 @@ Item {
                     onMoveIntoResults: {
                         searchDebounce.stop();
                         const q = header.searchText.trim();
-                        if (q.length > 0 && q !== (Tmus.query ?? ""))
-                            Tmus.search(q);
-                        if (q.length > 0 && root.stackDepth > 0)
-                            root.viewStack = [];
+                        if (q.length > 0 && q !== (Tmus.query ?? "")) Tmus.search(q);
+                        if (q.length > 0 && root.stackDepth > 0) root.viewStack = [];
                         root.searchZone = (q.length > 0 && root.searchArtists.length > 0) ? "artists" : "tracks";
                         root.artistStripCursor = 0;
                         root.rootCursor = 0;
@@ -1372,6 +2089,134 @@ Item {
                         root.forceActiveFocus();
                     }
                     onClearSearch: root.clearSearchExplicit()
+                    onCtrlDrillIn: {
+                        // Ranger Ctrl+L right from SEARCH mode!
+                        const q = header.searchText.trim();
+                        if (searchDebounce.running || (q.length > 0 && q !== (Tmus.query ?? ""))) {
+                            searchDebounce.stop();
+                            if (q.length > 0) Tmus.search(q);
+                            root.forceActiveFocus();
+                            return;
+                        }
+                        root.forceActiveFocus();
+                        if (!Tmus.searchLoading)
+                            root.rangerDrillIn();
+                    }
+                    onCtrlDrillOut: {
+                        // Ranger Ctrl+H from SEARCH mode: blur -> NORMAL (or pop stack)
+                        const q = header.searchText.trim();
+                        if (searchDebounce.running || (q.length > 0 && q !== (Tmus.query ?? ""))) {
+                            searchDebounce.stop();
+                            if (q.length > 0) Tmus.search(q);
+                        }
+                        root.persistSessionState();
+                        root.forceActiveFocus();
+                        if (root.stackDepth > 0)
+                            root.popView();
+                    }
+                    onCtrlMoveVertical: delta => root.moveVertical(delta)
+                }
+
+                // Inline Local Filter Bar (`f` key)
+                Rectangle {
+                    id: localFilterBar
+
+                    visible: root.localFilterOpen
+                    width: parent.width
+                    height: visible ? 32 : 0
+                    radius: 8
+                    color: Qt.alpha(Theme.surface, 0.92)
+                    border.width: 1
+                    border.color: localFilterInput.activeFocus ? Qt.alpha(Theme.accent, 0.62) : Qt.alpha(Theme.text, 0.12)
+
+                    Icon {
+                        id: lfIcon
+                        x: 9
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "filter_list"
+                        font.pixelSize: 15
+                        color: Theme.accent
+                    }
+
+                    TextInput {
+                        id: localFilterInput
+                        anchors.left: lfIcon.right
+                        anchors.leftMargin: 7
+                        anchors.right: lfClose.left
+                        anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: parent.height
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 12
+                        selectByMouse: true
+                        clip: true
+
+                        Keys.onPressed: event => {
+                            const ctrl = !!(event.modifiers & Qt.ControlModifier);
+                            const scan = event.nativeScanCode;
+                            if (event.key === Qt.Key_Escape || (ctrl && (event.key === Qt.Key_H || scan === 43))) {
+                                if (!event.isAutoRepeat) {
+                                    root.closeLocalFilter();
+                                    root.forceActiveFocus();
+                                }
+                                event.accepted = true;
+                                return;
+                            }
+                            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Down) {
+                                root.forceActiveFocus();
+                                event.accepted = true;
+                                return;
+                            }
+                            if (ctrl && (event.key === Qt.Key_J || scan === 44)) {
+                                root.moveVertical(1);
+                                event.accepted = true;
+                                return;
+                            }
+                            if (ctrl && (event.key === Qt.Key_K || scan === 45)) {
+                                root.moveVertical(-1);
+                                event.accepted = true;
+                                return;
+                            }
+                        }
+
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: !localFilterInput.text.length
+                            text: "Filter this list…  (Esc to clear)"
+                            font.pixelSize: 12
+                            font.weight: Font.Normal
+                            color: Qt.alpha(Theme.subtext, 0.72)
+                        }
+                    }
+
+                    Rectangle {
+                        id: lfClose
+                        anchors.right: parent.right
+                        anchors.rightMargin: 5
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 22
+                        height: 22
+                        radius: 6
+                        color: Qt.alpha(Theme.text, 0.07)
+
+                        Icon {
+                            anchors.centerIn: parent
+                            text: "close"
+                            font.pixelSize: 13
+                            color: Theme.subtext
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.closeLocalFilter();
+                                root.forceActiveFocus();
+                            }
+                        }
+                    }
                 }
 
                 // 2. View Stage (animated push/pop container)
@@ -1380,7 +2225,7 @@ Item {
 
                     width: parent.width
                     implicitHeight: root.activeViewType === "root"
-                        ? rootViewCol.implicitHeight
+                        ? ((!root.searching && root.rootTab === "foryou") ? forYouView.implicitHeight : rootViewCol.implicitHeight)
                         : root.activeViewType === "artist"
                             ? artistView.implicitHeight
                             : releaseView.implicitHeight
@@ -1397,7 +2242,7 @@ Item {
                             target: viewStage
                             property: "x"
                             to: 0
-                            duration: 190
+                            duration: 185
                             easing.type: Easing.BezierSpline
                             easing.bezierCurve: Theme.emphasizedDecel
                         }
@@ -1406,26 +2251,190 @@ Item {
                             target: viewStage
                             property: "opacity"
                             to: 1
-                            duration: 180
+                            duration: 170
                             easing.type: Easing.OutCubic
                         }
 
-                        // VIEW A: Root (Queue | Library | Dual-Zone Search Results)
+                        // VIEW A0: New "For You" Root Tab (Taste Mix | YTM Home | Vault · Gems)
+                        TmusForYou {
+                            id: forYouView
+
+                            visible: root.activeViewType === "root" && !root.searching && root.rootTab === "foryou"
+                            width: parent.width
+                            feed: Tmus.recommendFeed ?? null
+                            recommendLoading: !!(Tmus.recommendLoading)
+                            recommendError: Tmus.recommendError ?? ""
+                            homeShelves: Tmus.homeShelves ?? []
+                            homeLoading: !!(Tmus.homeLoading)
+                            homeMoreLoading: !!(Tmus.homeMoreLoading)
+                            homeHasMore: !!(Tmus.homeNext && Tmus.homeNext.length > 0)
+                            homeError: Tmus.homeError ?? ""
+                            subTab: root.forYouSubTab
+                            focusZone: root.forYouZone
+                            artistCursor: root.forYouArtistCursor
+                            cursor: root.forYouCursor
+                            compact: root.compact
+                            reducedMotion: root.reducedMotion
+                            playingTrackId: Tmus.trackId ?? ""
+                            isPlayingAudio: Tmus.playing
+                            ratingsVersion: Tmus.ratingsVersion
+                            listHeight: root.baseListHeight - 38
+
+                            onSubTabSelected: tab => root.setForYouSubTab(tab)
+                            onRefreshRecommendRequested: if (typeof Tmus.refreshRecommend === "function") Tmus.refreshRecommend(true)
+                            onRefreshHomeRequested: if (typeof Tmus.refreshHome === "function") Tmus.refreshHome(true)
+                            onLoadMoreHomeRequested: if (typeof Tmus.loadMoreHome === "function") Tmus.loadMoreHome()
+                            onArtistCursorHovered: idx => {
+                                root.forYouZone = "artists";
+                                root.forYouArtistCursor = idx;
+                            }
+                            onArtistActivated: art => {
+                                const target = root.extractArtistSummary(art);
+                                if (target) root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                            }
+                            onTrackActivated: (tracksList, idx) => {
+                                root.forYouCursor = idx;
+                                root.playContextList(tracksList, idx, false);
+                            }
+                            onTrackArtist: tr => root.openArtistFromTrack(tr, true)
+                            onTrackArtistRef: (tr, refObj) => root.openArtistRef(tr, refObj)
+                            onTrackQueueNext: tr => { if (typeof Tmus.queueNext === "function") Tmus.queueNext(tr, tr.title || ""); }
+                            onTrackRadio: tr => root.triggerRadioForTrack(tr)
+                            onTrackLike: tr => Tmus.cycleRate(tr?.id)
+                            onTrackContextMenu: (tr, idx, gx, gy) => {
+                                root.forYouCursor = idx;
+                                const p = forYouView.mapToItem(root, gx, gy);
+                                root.openTrackContextMenu(tr, idx, p.x, p.y);
+                            }
+                            onShelfItemActivated: shItem => {
+                                if (!shItem) return;
+                                if (shItem.kind === "artist") {
+                                    const target = root.extractArtistSummary(shItem);
+                                    if (target) root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                                } else if (shItem.kind === "album") {
+                                    root.pushRelease(shItem, "");
+                                } else if (shItem.kind === "playlist") {
+                                    root.pushPlaylist(shItem);
+                                } else if (shItem.kind === "track" || shItem.track) {
+                                    root.playContextList([shItem], 0, false);
+                                }
+                            }
+                            onVaultPlayAll: shuffle => {
+                                const list = forYouView.activeTrackList();
+                                if (list.length > 0) root.playContextList(list, 0, shuffle);
+                            }
+                            onRowHovered: (item, x, y, idx) => root.hoverForYouRow(item, x, y, idx)
+                        }
+
+                        // VIEW A1: Root Queue | Library | Search Results (with Scopes & Empty Launchpad)
                         Column {
                             id: rootViewCol
 
-                            visible: root.activeViewType === "root"
+                            visible: root.activeViewType === "root" && (root.searching || root.rootTab !== "foryou")
                             width: parent.width
                             spacing: root.compact ? 6 : 8
 
-                            // Matching Artists Horizontal Strip (Search only)
+                            // Empty-Search Launchpad (shown when typing focus is active & query empty)
+                            TmusSearchLaunchpad {
+                                id: launchpad
+
+                                visible: !root.searching && header.searchActiveFocus && root.stackDepth === 0
+                                width: parent.width
+                                recentArtists: Tmus.recentArtists ?? []
+                                recentSearches: Tmus.recentSearches ?? []
+                                compact: root.compact
+                                reducedMotion: root.reducedMotion
+
+                                onArtistClicked: art => {
+                                    const target = root.extractArtistSummary(art);
+                                    if (target) root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                                }
+                                onSearchClicked: q => {
+                                    header.searchText = q;
+                                    if (Tmus.savedSearchText !== undefined) Tmus.savedSearchText = q;
+                                    Tmus.search(q);
+                                    root.forceActiveFocus();
+                                }
+                                onSearchRemoved: q => {
+                                    if (typeof Tmus.removeRecentSearch === "function") Tmus.removeRecentSearch(q);
+                                }
+                            }
+
+                            // Inline Search Scope Pills (All | Tracks | Artists | Albums | Playlists)
+                            Row {
+                                id: scopeBar
+
+                                visible: root.searching && (root.searchTracks.length > 0 || root.searchArtists.length > 0 || root.searchAlbums.length > 0 || root.searchPlaylists.length > 0)
+                                width: parent.width
+                                spacing: 5
+
+                                Repeater {
+                                    model: [
+                                        { id: "all", label: "All", count: 0 },
+                                        { id: "tracks", label: "Tracks", count: root.searchTracks.length },
+                                        { id: "artists", label: "Artists", count: root.searchArtists.length },
+                                        { id: "albums", label: "Albums", count: root.searchAlbums.length },
+                                        { id: "playlists", label: "Playlists", count: root.searchPlaylists.length }
+                                    ]
+
+                                    Rectangle {
+                                        required property var modelData
+                                        readonly property bool active: root.searchScope === modelData.id
+
+                                        visible: modelData.id === "all" || modelData.count > 0
+                                        height: 24
+                                        width: scLblRow.implicitWidth + 14
+                                        radius: 7
+                                        color: active ? Qt.alpha(Theme.accent, 0.18) : Qt.alpha(Theme.text, scPMouse.containsMouse ? 0.10 : 0.05)
+                                        border.width: 1
+                                        border.color: active ? Qt.alpha(Theme.accent, 0.44) : Qt.alpha(Theme.text, 0.07)
+
+                                        Row {
+                                            id: scLblRow
+                                            anchors.centerIn: parent
+                                            spacing: 4
+
+                                            Label {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.label
+                                                font.pixelSize: 10
+                                                font.weight: active ? Font.DemiBold : Font.Medium
+                                                color: active ? Theme.accent : (scPMouse.containsMouse ? Theme.text : Theme.subtext)
+                                            }
+
+                                            Label {
+                                                visible: modelData.count > 0
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: String(modelData.count)
+                                                font.pixelSize: 9
+                                                color: active ? Qt.alpha(Theme.accent, 0.85) : Qt.alpha(Theme.subtext, 0.72)
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: scPMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                Sfx.tap("click");
+                                                root.searchScope = modelData.id;
+                                                root.rootCursor = 0;
+                                                root.searchZone = "tracks";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Matching Artists Horizontal Strip (Search All scope only)
                             TmusArtistStrip {
                                 id: artistStrip
 
-                                visible: root.searching && root.searchArtists.length > 0
+                                visible: root.searching && root.searchScope === "all" && root.searchArtists.length > 0
                                 width: parent.width
                                 artists: root.searchArtists
-                                focusedZone: root.searching && root.searchZone === "artists"
+                                focusedZone: root.searching && root.searchScope === "all" && root.searchZone === "artists"
                                 cursor: root.artistStripCursor
                                 compact: root.compact
                                 reducedMotion: root.reducedMotion
@@ -1436,16 +2445,15 @@ Item {
                                 }
                                 onArtistActivated: art => {
                                     const target = root.extractArtistSummary(art);
-                                    if (target)
-                                        root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                                    if (target) root.pushArtist(target.provider, target.artistId, target.name, false, false);
                                 }
                             }
 
-                            // Section Header for Tracks in Search mode
+                            // Section Header for Tracks in Search All scope
                             Item {
-                                visible: root.searching && (root.searchTracks.length > 0 || !!Tmus.searchLoading)
+                                visible: root.searching && root.searchScope === "all" && (root.searchTracks.length > 0 || !!Tmus.searchLoading)
                                 width: parent.width
-                                height: 16
+                                height: 15
 
                                 Label {
                                     anchors.left: parent.left
@@ -1461,29 +2469,31 @@ Item {
                                     visible: !root.compact && root.searchTracks.length > 0
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: "click artist or press A for profile"
+                                    text: "Ctrl+L or click artist for profile"
                                     font.pixelSize: 10
                                     font.weight: Font.Normal
                                     color: Qt.alpha(Theme.subtext, 0.68)
                                 }
                             }
 
-                            // Primary Track / Playlist List Viewport (stable min height prevents 48px jump!)
+                            // Primary List / Grid Viewport
                             Item {
                                 id: rootListWrap
 
+                                readonly property bool isGridScope: root.searching && (root.searchScope === "artists" || root.searchScope === "albums")
                                 readonly property real targetHeight: {
-                                    if (root.searching && artistStrip.visible)
-                                        return Math.max((root.rowHeight + 2) * (root.compact ? 3 : 5), root.baseListHeight - artistStrip.implicitHeight - 28);
-                                    return root.baseListHeight;
+                                    let h = root.baseListHeight;
+                                    if (launchpad.visible) h -= launchpad.implicitHeight + 10;
+                                    if (scopeBar.visible) h -= 30;
+                                    if (artistStrip.visible) h -= artistStrip.implicitHeight + 24;
+                                    return Math.max((root.rowHeight + 2) * (root.compact ? 3 : 4), h);
                                 }
 
                                 width: parent.width
                                 height: targetHeight
 
-                                // Skeleton during async Search or Library load
                                 TmusSkeleton {
-                                    visible: root.rootRows.length === 0 && (
+                                    visible: root.rootDisplayRows.length === 0 && (
                                         (root.searching && !!Tmus.searchLoading) ||
                                         (!root.searching && root.rootTab === "library" && !!Tmus.libraryLoading)
                                     )
@@ -1493,18 +2503,17 @@ Item {
                                     reducedMotion: root.reducedMotion
                                 }
 
-                                // Empty / Error State
                                 Column {
                                     anchors.centerIn: parent
                                     spacing: 8
-                                    visible: root.rootRows.length === 0 && !(
+                                    visible: root.rootDisplayRows.length === 0 && !(
                                         (root.searching && !!Tmus.searchLoading) ||
                                         (!root.searching && root.rootTab === "library" && !!Tmus.libraryLoading)
                                     )
 
                                     Icon {
                                         anchors.horizontalCenter: parent.horizontalCenter
-                                        text: root.searching ? "search_off" : (root.rootTab === "library" ? "library_music" : "queue_music")
+                                        text: !Tmus.streaming ? "cloud_off" : (root.searching ? "search_off" : (root.rootTab === "library" ? "library_music" : "queue_music"))
                                         font.pixelSize: 28
                                         color: Qt.alpha(Theme.subtext, 0.55)
                                     }
@@ -1512,14 +2521,129 @@ Item {
                                     Label {
                                         anchors.horizontalCenter: parent.horizontalCenter
                                         text: {
+                                            if (!Tmus.streaming)
+                                                return "tmusd offline — reconnecting…";
+                                            if (root.localFilterOpen && root.localFilterText.trim().length > 0)
+                                                return "No matching items";
                                             if (root.searching)
-                                                return (Tmus.searchError || Tmus.lastError) ? ("Search failed: " + (Tmus.searchError || Tmus.lastError)) : "No matching tracks";
+                                                return (Tmus.searchError || Tmus.lastError) ? ("Search failed: " + (Tmus.searchError || Tmus.lastError)) : "No matching results";
                                             if (root.rootTab === "library")
                                                 return Tmus.libraryError ? ("Library error: " + Tmus.libraryError) : "No playlists in library";
                                             return "Queue is empty — press / to search";
                                         }
                                         font.pixelSize: 13
                                         color: Theme.subtext
+                                    }
+                                }
+
+                                // 2-col Grid for Search "Artists" / "Albums" scopes
+                                GridView {
+                                    id: searchGrid
+
+                                    anchors.fill: parent
+                                    anchors.rightMargin: 8
+                                    visible: rootListWrap.isGridScope && root.rootDisplayRows.length > 0
+                                    clip: true
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    cellWidth: Math.floor(width / (root.compact ? 1 : 2))
+                                    cellHeight: 68
+                                    model: rootListWrap.isGridScope ? root.rootDisplayRows.length : 0
+
+                                    delegate: Item {
+                                        required property int index
+                                        readonly property var entry: root.rootDisplayRows[index]?.entry ?? ({})
+                                        readonly property bool selected: index === root.rootCursor
+                                        readonly property bool isArtist: root.searchScope === "artists"
+                                        readonly property string imgUrl: entry.art_url ?? ""
+
+                                        width: searchGrid.cellWidth
+                                        height: searchGrid.cellHeight
+
+                                        Component.onCompleted: if (imgUrl) Art.fetch(imgUrl)
+
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            anchors.margins: 3
+                                            radius: 10
+                                            color: selected ? Qt.alpha(Theme.accent, 0.16) : Qt.alpha(Theme.surface, sgMouse.containsMouse ? 0.92 : 0.74)
+                                            border.width: selected ? 1.5 : 1
+                                            border.color: selected ? Theme.accent : Qt.alpha(Theme.text, 0.08)
+
+                                            ClippingRectangle {
+                                                id: sgArt
+                                                x: 9
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 44
+                                                height: 44
+                                                radius: isArtist ? 22 : 6
+                                                color: Qt.alpha(Theme.text, 0.07)
+
+                                                Icon {
+                                                    anchors.centerIn: parent
+                                                    visible: sgImg.status !== Image.Ready
+                                                    text: isArtist ? "person" : "album"
+                                                    font.pixelSize: 19
+                                                    color: Theme.subtext
+                                                }
+
+                                                Image {
+                                                    id: sgImg
+                                                    anchors.fill: parent
+                                                    source: Art.local(imgUrl)
+                                                    sourceSize.width: 96
+                                                    sourceSize.height: 96
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    opacity: status === Image.Ready ? 1 : 0
+                                                }
+
+                                                Rectangle {
+                                                    anchors.fill: parent
+                                                    radius: sgArt.radius
+                                                    color: "transparent"
+                                                    border.width: 1
+                                                    border.color: Qt.alpha(Theme.text, 0.12)
+                                                }
+                                            }
+
+                                            Column {
+                                                anchors.left: sgArt.right
+                                                anchors.leftMargin: 10
+                                                anchors.right: parent.right
+                                                anchors.rightMargin: 10
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 2
+
+                                                Label {
+                                                    width: parent.width
+                                                    text: entry.name ?? entry.title ?? ""
+                                                    font.pixelSize: 13
+                                                    font.weight: Font.DemiBold
+                                                    color: selected ? Theme.accent : Theme.text
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Label {
+                                                    width: parent.width
+                                                    text: String(entry.subtitle ?? (isArtist ? "Artist" : "Album")).replace(/^Artist\s*[•·\-]\s*/i, "")
+                                                    font.pixelSize: 11
+                                                    font.weight: Font.Normal
+                                                    color: Theme.subtext
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: sgMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onEntered: root.rootCursor = index
+                                            onClicked: {
+                                                Sfx.tap("click");
+                                                root.activateRootItem(index);
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1530,7 +2654,7 @@ Item {
                                     height: 1
                                     z: 3
                                     color: Qt.alpha(Theme.text, 0.10)
-                                    opacity: rootList.count > 0 && !rootList.atYBeginning ? 1 : 0
+                                    opacity: !rootListWrap.isGridScope && rootList.count > 0 && !rootList.atYBeginning ? 1 : 0
                                     Behavior on opacity { NumberAnimation { duration: 140 } }
                                 }
                                 Rectangle {
@@ -1539,14 +2663,14 @@ Item {
                                     height: 1
                                     z: 3
                                     color: Qt.alpha(Theme.text, 0.10)
-                                    opacity: rootList.count > 0 && !rootList.atYEnd ? 1 : 0
+                                    opacity: !rootListWrap.isGridScope && rootList.count > 0 && !rootList.atYEnd ? 1 : 0
                                     Behavior on opacity { NumberAnimation { duration: 140 } }
                                 }
 
                                 ListView {
                                     id: rootList
 
-                                    readonly property var tracks: root.rootRows
+                                    readonly property var tracks: root.rootDisplayRows
                                     property string trackedKey: root.searching ? "" : root.rootTab
                                     property bool restoring: false
                                     property bool hadUserScroll: false
@@ -1556,9 +2680,7 @@ Item {
 
                                     function currentScrollOffset() {
                                         if (count <= 0) return 0;
-                                        const cy = contentY;
-                                        const oy = originY;
-                                        return Math.max(0, cy - oy);
+                                        return Math.max(0, contentY - originY);
                                     }
 
                                     readonly property real scrollOffset: {
@@ -1582,7 +2704,7 @@ Item {
 
                                     function saveCurrentScroll() {
                                         if (!root.active || !visible || restoring) return;
-                                        if (root.rootRows !== tracks || trackedKey === "" || count !== settledCount) return;
+                                        if (root.rootDisplayRows !== tracks || trackedKey === "" || count !== settledCount) return;
                                         root.scrollMemory[trackedKey] = currentScrollOffset();
                                         if (trackedKey === "queue") {
                                             root.queueScrollManual = true;
@@ -1598,10 +2720,9 @@ Item {
                                     }
 
                                     function shouldCenterPlaying() {
-                                        if (root.searching || root.rootTab !== "queue" || Tmus.queueIndex < 0)
+                                        if (root.searching || root.rootTab !== "queue" || root.localFilterOpen || Tmus.queueIndex < 0)
                                             return false;
-                                        if (!root.queueScrollManual)
-                                            return true;
+                                        if (!root.queueScrollManual) return true;
                                         return root.queueManualTrackKey !== root.playingTrackKey;
                                     }
 
@@ -1630,8 +2751,7 @@ Item {
                                     function applyPending() {
                                         if (!root.active || !visible || height <= 0 || count <= 0 || count !== tracks.length)
                                             return;
-                                        if (pendingIndex < 0 && pendingOffset < 0)
-                                            return;
+                                        if (pendingIndex < 0 && pendingOffset < 0) return;
                                         restoring = true;
                                         try {
                                             if (pendingIndex >= 0 && pendingIndex < count) {
@@ -1652,10 +2772,10 @@ Item {
 
                                     anchors.fill: parent
                                     anchors.rightMargin: 8
-                                    visible: tracks.length > 0
+                                    visible: !rootListWrap.isGridScope && tracks.length > 0
                                     clip: true
                                     spacing: 2
-                                    model: (root.active || root.visible) ? tracks.length : 0
+                                    model: (!rootListWrap.isGridScope && (root.active || root.visible)) ? tracks.length : 0
                                     boundsBehavior: Flickable.StopAtBounds
                                     onTracksChanged: if (root.active) scheduleRestore()
                                     onCountChanged: if (root.active) applyPending()
@@ -1688,7 +2808,7 @@ Item {
                                         height: rootList.height - 8
                                         width: 6
                                         policy: rootList.contentHeight > rootList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                                        opacity: hovered || pressed || rootList.moving ? 1 : 0.32
+                                        opacity: hovered || pressed || rootList.moving ? 0.72 : 0
                                         Behavior on opacity { NumberAnimation { duration: 150 } }
                                         onPressedChanged: {
                                             if (pressed) rootList.noteUserScroll();
@@ -1698,18 +2818,20 @@ Item {
                                         contentItem: Rectangle {
                                             implicitWidth: 4
                                             radius: 2
-                                            color: rootVbar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, rootVbar.hovered ? 0.7 : 0.42)
+                                            color: rootVbar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, rootVbar.hovered ? 0.75 : 0.48)
                                         }
                                     }
 
                                     delegate: TmusTrackRow {
                                         required property int index
-                                        readonly property var itemEntry: rootList.tracks[index] ?? ({})
+                                        readonly property var rowObj: rootList.tracks[index] ?? ({ entry: ({}), origIndex: index })
+                                        readonly property var itemEntry: rowObj.entry
                                         readonly property var itemTrack: root.trackOf(itemEntry)
                                         readonly property string itemKey: Tmus.keyOf(itemTrack?.id)
-                                        readonly property bool isLibRow: !root.searching && root.rootTab === "library"
+                                        readonly property bool isLibRow: (!root.searching && root.rootTab === "library") || (root.searching && root.searchScope === "playlists")
+                                        readonly property bool isQueueRow: !root.searching && root.rootTab === "queue"
                                         readonly property bool isPlayingItem: !isLibRow && (
-                                            (!root.searching && root.rootTab === "queue" && index === Tmus.queueIndex) ||
+                                            (isQueueRow && rowObj.origIndex === Tmus.queueIndex) ||
                                             (Tmus.trackId.length > 0 && itemKey === Tmus.trackId)
                                         )
 
@@ -1717,14 +2839,15 @@ Item {
                                         rowHeight: root.rowHeight
                                         numberWidth: root.numberWidth
                                         entry: itemEntry
-                                        rowIndex: index
-                                        selected: (!root.searching || root.searchZone === "tracks") && index === root.rootCursor
+                                        rowIndex: rowObj.origIndex
+                                        selected: (!root.searching || root.searchScope !== "all" || root.searchZone === "tracks") && index === root.rootCursor
                                         playing: isPlayingItem
                                         isPlayingAudio: Tmus.playing
                                         compact: root.compact
                                         reducedMotion: root.reducedMotion
                                         rateable: !isLibRow
-                                        showProviderBadge: (Tmus.source ?? "") === "" || (!root.searching && root.rootTab === "queue")
+                                        removable: isQueueRow
+                                        showProviderBadge: (Tmus.source ?? "") === "" || isQueueRow
                                         showArtistAction: !isLibRow
                                         subtitleOverride: isLibRow ? (itemEntry.subtitle || "Playlist") : ""
                                         rating: { void Tmus.ratingsVersion; return isLibRow ? "none" : Tmus.ratingOf(itemTrack?.id); }
@@ -1732,11 +2855,14 @@ Item {
                                         onHovered: (item, x, y) => root.hoverRootRow(item, x, y, index)
                                         onActivated: {
                                             root.rootCursor = index;
-                                            if (root.searching) root.searchZone = "tracks";
+                                            if (root.searching && root.searchScope === "all") root.searchZone = "tracks";
                                             root.activateRootItem(index);
                                         }
-                                        onArtistClicked: root.openArtistFromTrack(itemTrack)
+                                        onArtistClicked: root.openArtistFromTrack(itemTrack, true)
+                                        onArtistRefClicked: refObj => root.openArtistRef(itemTrack, refObj)
+                                        onQueueNextClicked: { if (typeof Tmus.queueNext === "function") Tmus.queueNext(itemTrack, itemTrack.title || ""); }
                                         onRadioClicked: root.triggerRadioForTrack(itemTrack)
+                                        onRemoveClicked: { if (typeof Tmus.queueRemove === "function") Tmus.queueRemove(rowObj.origIndex); }
                                         onLikeClicked: {
                                             root.rootCursor = index;
                                             Tmus.cycleRate(itemTrack?.id);
@@ -1752,7 +2878,7 @@ Item {
                             }
                         }
 
-                        // VIEW B: Artist Profile View
+                        // VIEW B: Artist Profile View (+48px reclaimed by collapsed search bar!)
                         TmusArtistProfile {
                             id: artistView
 
@@ -1769,20 +2895,44 @@ Item {
                             playingTrackId: Tmus.trackId ?? ""
                             isPlayingAudio: Tmus.playing
                             ratingsVersion: Tmus.ratingsVersion
-                            listHeight: Math.max(root.compact ? 190 : 270, root.baseListHeight - (root.compact ? 120 : 146))
+                            localFilterOpen: root.localFilterOpen
+                            localFilterText: root.localFilterText
+                            scFeedTracks: Tmus.artistFeedTracks ?? []
+                            scFeedKind: root.scFeedKind
+                            scFeedLoading: !!(Tmus.artistFeedLoading)
+                            scFeedError: Tmus.artistFeedError ?? ""
+                            listHeight: Math.max(root.compact ? 210 : 284, root.baseListHeight - (root.compact ? 95 : 108))
 
                             onSubTabSelected: tab => root.setArtistSubTab(tab)
+                            onScFeedKindSelected: kind => {
+                                root.scFeedKind = kind;
+                                root.frameCursor = 0;
+                                if (root.topFrame?.key && typeof Tmus.loadArtistFeed === "function")
+                                    Tmus.loadArtistFeed(root.topFrame.key, kind, false);
+                            }
                             onPlayAll: shuffle => {
                                 if (typeof Tmus.playArtistAll === "function")
                                     Tmus.playArtistAll(shuffle);
                                 else if (Tmus.artistProfile?.top_tracks?.length > 0)
-                                    root.playContextList(Tmus.artistProfile.top_tracks, 0);
+                                    root.playContextList(Tmus.artistProfile.top_tracks, 0, shuffle);
                             }
                             onStartRadio: root.triggerArtistRadio()
-                            onTrackActivated: idx => {
-                                root.frameCursor = idx;
-                                root.activateFrameItem();
+                            onCrossProviderClicked: root.triggerCrossProvider()
+                            onCopyLinkClicked: {
+                                if (Tmus.artistProfile)
+                                    root.copyShareLinkFor(Tmus.artistProfile, "artist");
                             }
+                            onTrackActivated: origIdx => {
+                                const tracks = Tmus.artistProfile?.top_tracks ?? [];
+                                if (tracks.length > 0) root.playContextList(tracks, origIdx, false);
+                            }
+                            onFeedTrackActivated: idx => {
+                                const feed = Tmus.artistFeedTracks ?? [];
+                                if (feed.length > 0) root.playContextList(feed, idx, false);
+                            }
+                            onTrackArtist: tr => root.openArtistFromTrack(tr, true)
+                            onTrackArtistRef: (tr, refObj) => root.openArtistRef(tr, refObj)
+                            onTrackQueueNext: tr => { if (typeof Tmus.queueNext === "function") Tmus.queueNext(tr, tr.title || ""); }
                             onTrackRadio: tr => root.triggerRadioForTrack(tr)
                             onTrackLike: tr => Tmus.cycleRate(tr?.id)
                             onTrackContextMenu: (tr, idx, gx, gy) => {
@@ -1793,8 +2943,7 @@ Item {
                             onReleaseActivated: rel => root.pushRelease(rel, Tmus.artistProfile?.name || root.topFrame?.title || "")
                             onRelatedActivated: art => {
                                 const target = root.extractArtistSummary(art);
-                                if (target)
-                                    root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                                if (target) root.pushArtist(target.provider, target.artistId, target.name, false, false);
                             }
                             onLoadMore: {
                                 if (typeof Tmus.loadMoreArtistTracks === "function")
@@ -1807,7 +2956,7 @@ Item {
                             }
                         }
 
-                        // VIEW C: Release / Album / Playlist Detail View
+                        // VIEW C: Redesigned Release / Album / Playlist Detail View
                         TmusReleaseView {
                             id: releaseView
 
@@ -1828,34 +2977,52 @@ Item {
                             playingTrackId: Tmus.trackId ?? ""
                             isPlayingAudio: Tmus.playing
                             ratingsVersion: Tmus.ratingsVersion
-                            listHeight: Math.max(root.compact ? 200 : 280, root.baseListHeight - (root.compact ? 68 : 78))
+                            localFilterOpen: root.localFilterOpen
+                            localFilterText: root.localFilterText
+                            listHeight: Math.max(root.compact ? 210 : 300, root.baseListHeight - (root.compact ? 64 : 68))
 
-                            onPlayAll: {
-                                if (isRel && typeof Tmus.playRelease === "function")
+                            onPlayAll: shuffle => {
+                                if (shuffle && tracks.length > 0) {
+                                    root.playContextList(tracks, 0, true);
+                                } else if (isRel && typeof Tmus.playRelease === "function") {
                                     Tmus.playRelease("");
-                                else if (!isRel && Tmus.playlistId)
+                                } else if (!isRel && Tmus.playlistId) {
                                     Tmus.send(["play-playlist", Tmus.playlistId]);
-                                else if (tracks.length > 0)
-                                    root.playContextList(tracks, 0);
+                                } else if (tracks.length > 0) {
+                                    root.playContextList(tracks, 0, false);
+                                }
+                            }
+                            onStartRadio: {
+                                if (tracks.length > 0) root.triggerRadioForTrack(tracks[0]);
+                            }
+                            onFilterToggleClicked: root.toggleLocalFilter()
+                            onCopyLinkClicked: {
+                                if (meta) root.copyShareLinkFor(meta, isRel ? "release" : "playlist");
                             }
                             onArtistClicked: {
-                                // If we came from an artist profile directly beneath us, pop back to it!
                                 if (root.stackDepth >= 2 && root.viewStack[root.stackDepth - 2].type === "artist")
                                     root.popView();
                                 else if (tracks.length > 0)
-                                    root.openArtistFromTrack(tracks[0]);
+                                    root.openArtistFromTrack(tracks[0], false);
                             }
-                            onTrackActivated: idx => {
-                                root.frameCursor = idx;
-                                root.activateFrameItem();
+                            onTrackActivated: origIdx => {
+                                const tr = tracks[origIdx];
+                                if (!tr) return;
+                                if (isRel && typeof Tmus.playRelease === "function")
+                                    Tmus.playRelease(Tmus.keyOf(tr.id));
+                                else if (!isRel && Tmus.playlistId)
+                                    Tmus.send(["play-playlist", Tmus.playlistId, "--track", Tmus.keyOf(tr.id)]);
+                                else
+                                    root.playContextList(tracks, origIdx, false);
                             }
-                            onTrackArtist: tr => root.openArtistFromTrack(tr)
+                            onTrackArtist: tr => root.openArtistFromTrack(tr, true)
+                            onTrackArtistRef: (tr, refObj) => root.openArtistRef(tr, refObj)
+                            onTrackQueueNext: tr => { if (typeof Tmus.queueNext === "function") Tmus.queueNext(tr, tr.title || ""); }
                             onTrackRadio: tr => root.triggerRadioForTrack(tr)
                             onTrackLike: tr => Tmus.cycleRate(tr?.id)
-                            onTrackContextMenu: (tr, idx, gx, gy) => {
-                                root.frameCursor = idx;
+                            onTrackContextMenu: (tr, origIdx, gx, gy) => {
                                 const p = releaseView.mapToItem(root, gx, gy);
-                                root.openTrackContextMenu(tr, idx, p.x, p.y);
+                                root.openTrackContextMenu(tr, origIdx, p.x, p.y);
                             }
                             onLoadMore: {
                                 if (isRel && typeof Tmus.loadMoreReleaseTracks === "function")
@@ -1876,7 +3043,16 @@ Item {
                     }
                 }
 
-                // 3. Focus-Gated, Mode-Reactive Keycap Footer
+                // 3. Sleek 40px Mini Now-Playing Strip (MediaShade !compact only)
+                TmusMiniPlayer {
+                    visible: !root.compact && !!Tmus.track && !!(Tmus.track.title)
+                    width: parent.width
+                    active: root.active
+                    reducedMotion: root.reducedMotion
+                    onArtistClicked: root.openCurrentTrackArtist()
+                }
+
+                // 4. Focus-Gated, Mode-Reactive Keycap Footer
                 TmusKeyFooter {
                     width: parent.width
                     shown: root.hasKeyboardFocus
@@ -1885,17 +3061,34 @@ Item {
                     statusNote: root.footerStatusNote
                 }
             }
+
+            // Floating Micro-Toast Pill (non-interactive, anchored cleanly above footer)
+            TmusToast {
+                id: toast
+                z: 25
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: root.compact ? 36 : 44
+                reducedMotion: root.reducedMotion
+            }
         }
     }
 
-    // Track Right-Click / Menu Context Popover
+    // Track Right-Click / Menu Context & Multi-Artist Collab Picker Popover
     TmusContextMenu {
         id: contextMenu
 
         z: 20
         reducedMotion: root.reducedMotion
-        onTriggered: action => root.runContextAction(action)
+        onTriggered: (action, payload) => root.runContextAction(action, payload)
         onClosed: root.closeContextMenu()
+    }
+
+    // Inline Add-to-Playlist / Save-Queue Modal Sheet
+    TmusPlaylistPicker {
+        id: playlistPicker
+        reducedMotion: root.reducedMotion
+        onClosed: root.forceActiveFocus()
     }
 
     // Keyboard navigation priority guard against tiny pointer jitter
@@ -1904,17 +3097,27 @@ Item {
         interval: 200
     }
 
-    // Search debounce (strictly guarded against inactive/cleared state)
+    // Search debounce
     Timer {
         id: searchDebounce
         interval: 320
         onTriggered: {
-            if (!root.active)
-                return;
+            if (!root.active) return;
             const q = header.searchText.trim();
-            if (!q.length)
-                return;
+            if (!q.length) return;
             Tmus.search(q);
+        }
+    }
+
+    // Fast autocomplete suggest debounce
+    Timer {
+        id: suggestDebounce
+        interval: 160
+        onTriggered: {
+            if (!root.active || !header.searchActiveFocus) return;
+            const q = header.searchText.trim();
+            if (q.length >= 2 && typeof Tmus.requestSuggest === "function")
+                Tmus.requestSuggest(q);
         }
     }
 }

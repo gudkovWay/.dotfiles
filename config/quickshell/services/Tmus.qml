@@ -7,7 +7,7 @@ import Quickshell.Io
 // Живое состояние музыкального демона tmus. Источник — его NDJSON-стрим
 // `tmus events` (state_changed / position / track_changed / queue_changed),
 // поэтому без поллинга: каждое событие обновляет свойства.
-// Списки (очередь, библиотека, поиск, артисты, релизы) — одноразовые `tmus … --json`.
+// Списки (очередь, библиотека, поиск, артисты, релизы, рекомендации, лента) — одноразовые `tmus … --json`.
 Singleton {
     id: root
 
@@ -25,7 +25,7 @@ Singleton {
     // Абсолютный путь: после перезагрузки оболочку стартует Hyprland, в его PATH
     // нет ~/.cargo/bin, и `tmus` из Process не находился вовсе
     readonly property string bin: Quickshell.env("TMUS_BIN") || ((Quickshell.env("HOME") || "") + "/.cargo/bin/tmus")
-    // Вкладка списка в шторке: "queue" | "library" | "tracks"
+    // Вкладка списка в шторке: "foryou" | "queue" | "library" | "tracks"
     property string tab: "queue"
     // Фильтр провайдера каталога: "" (все, YTM первым) | "ytmusic" | "soundcloud"
     property string source: ""
@@ -38,11 +38,18 @@ Singleton {
     property var results: []
     property var searchArtists: []
     property var searchTracks: []
+    property var searchAlbums: []
+    property var searchPlaylists: []
     property string resultsKind: "all"
     property string query: ""
+    property string lastSearchSource: ""
     property int queueVersion: 0
     property int ratingsVersion: 0
     property int libraryVersion: 0
+
+    // Автодополнение поиска (tmus suggest)
+    property var suggestQueries: []
+    property var suggestItems: []
 
     // Раздельные флаги загрузки и ошибок по поверхностям
     property bool searchLoading: false
@@ -51,7 +58,20 @@ Singleton {
     property string libraryError: ""
     property string playlistError: ""
 
-    // --- профиль артиста ---
+    // --- For You: локальный Taste Engine (tmus recommend) + лента YTM/SC Home ---
+    property var recommendFeed: null
+    property bool recommendLoading: false
+    property string recommendError: ""
+    property string recommendSource: ""
+
+    property var homeShelves: []
+    property string homeNext: ""
+    property bool homeLoading: false
+    property bool homeMoreLoading: false
+    property string homeError: ""
+    property string homeSource: ""
+
+    // --- профиль артиста + SC Reposts/Likes ---
     property var artistProfile: null
     property string artistKey: ""
     property bool artistLoading: false
@@ -59,6 +79,13 @@ Singleton {
     property string artistError: ""
     property bool artistResolving: false
     property var artistCache: ({}) // key -> { profile, ts }
+
+    property var artistFeedTracks: []
+    property string artistFeedKey: ""
+    property string artistFeedKind: "reposts"
+    property bool artistFeedLoading: false
+    property string artistFeedError: ""
+    property var artistFeedCache: ({}) // "key:kind" -> { tracks, ts }
 
     // --- детали релиза (альбом / EP / сингл / плейлист из профиля артиста) ---
     property var releaseMeta: null
@@ -69,14 +96,29 @@ Singleton {
     property bool releaseMoreLoading: false
     property string releaseError: ""
 
+    // --- пользовательские плейлисты (Add-to-Playlist CRUD) ---
+    property var userPlaylists: []
+    property bool userPlaylistsLoading: false
+
+    // --- кросс-провайдерный поиск альтернативы (tmus find-alt) ---
+    property var altTracks: []
+    property bool altLoading: false
+
+    // --- история недавних поисков и артистов (FileView ~/.local/state/quickshell/tmus-history.json) ---
+    property var recentSearches: []
+    property var recentArtists: []
+
     // --- сохранённое состояние UI (переживает скрытие и выгрузку LazyLoader шторки) ---
     property string savedSearchText: ""
     property var savedViewStack: []
     property string savedSearchZone: "tracks"
     property int savedRootCursor: 0
+    property real savedRootScroll: 0
 
     signal openArtistRequested(string provider, string artistId, string name)
     signal artistOpened(string artistKey)
+    signal toastRequested(string text, string icon)
+    signal altFound(var track, var matches)
 
     readonly property string title: track && track.title ? track.title : ""
     readonly property string artists: track && track.artists ? track.artists.join(", ") : ""
@@ -85,11 +127,29 @@ Singleton {
     readonly property string trackId: root.keyOf(track)
     readonly property string trackProvider: root.providerOf(track)
     readonly property string trackProviderTag: trackProvider === "ytmusic" ? "YTM" : trackProvider === "soundcloud" ? "SC" : ""
+    readonly property string pageUrl: {
+        void queue;
+        void queueIndex;
+        if (track && typeof track.page_url === "string" && track.page_url.length > 0)
+            return track.page_url;
+        if (queueIndex >= 0 && queue && queueIndex < queue.length) {
+            const qt = queue[queueIndex]?.track || queue[queueIndex];
+            if (qt && root.keyOf(qt) === trackId && typeof qt.page_url === "string" && qt.page_url.length > 0)
+                return qt.page_url;
+        }
+        return track ? root.shareUrlFor(track, "track") : "";
+    }
 
     function isTmusPlayer(p) {
         return !!p && (p.desktopEntry === "tmus"
             || p.identity === "tmus"
             || p.dbusName === "org.mpris.MediaPlayer2.tmus");
+    }
+
+    function toast(text, icon) {
+        if (!text)
+            return;
+        root.toastRequested(String(text), icon || "info");
     }
 
     function send(args) { Quickshell.execDetached([root.bin].concat(args)); }
@@ -139,6 +199,88 @@ Singleton {
         return id.id !== undefined && id.id !== null ? String(id.id) : "";
     }
 
+    function shareUrlFor(item, fallbackKind) {
+        if (!item)
+            return "";
+        const obj = item.track || item;
+        if (typeof obj === "object") {
+            if (typeof obj.page_url === "string" && obj.page_url.trim().length > 0)
+                return obj.page_url.trim();
+            if (typeof obj.permalink_url === "string" && obj.permalink_url.trim().length > 0)
+                return obj.permalink_url.trim();
+        }
+        const k = root.keyOf(obj);
+        if (k && k === root.trackId) {
+            if (root.track && typeof root.track.page_url === "string" && root.track.page_url.trim().length > 0)
+                return root.track.page_url.trim();
+            if (root.queueIndex >= 0 && root.queue && root.queueIndex < root.queue.length) {
+                const qt = root.queue[root.queueIndex]?.track || root.queue[root.queueIndex];
+                if (qt && typeof qt.page_url === "string" && qt.page_url.trim().length > 0)
+                    return qt.page_url.trim();
+            }
+        }
+        if (k && k === root.artistKey && root.artistProfile && typeof root.artistProfile.page_url === "string" && root.artistProfile.page_url.trim().length > 0)
+            return root.artistProfile.page_url.trim();
+
+        const prov = root.providerOf(obj);
+        const rid = root.rawIdOf(obj);
+        const kind = (fallbackKind || (typeof obj === "object" ? obj.kind : "") || "").toLowerCase();
+
+        if (prov === "ytmusic" && rid) {
+            if (kind === "artist" || rid.startsWith("UC"))
+                return "https://music.youtube.com/channel/" + rid;
+            if (kind === "release" || kind === "album" || kind === "playlist"
+                    || rid.startsWith("MPREb_") || rid.startsWith("OLAK5uy_")
+                    || rid.startsWith("PL") || rid.startsWith("VL") || rid.startsWith("RDCLAK")) {
+                if (rid.startsWith("MPREb_"))
+                    return "https://music.youtube.com/browse/" + rid;
+                return "https://music.youtube.com/playlist?list=" + rid.replace(/^VL/, "");
+            }
+            return "https://music.youtube.com/watch?v=" + rid;
+        }
+        if (prov === "soundcloud") {
+            const q = (typeof obj === "object" ? (obj.name || root.trackLabel(obj) || obj.title) : "") || "";
+            if (q.trim().length > 0)
+                return "https://soundcloud.com/search?q=" + encodeURIComponent(q.trim());
+        }
+        return "";
+    }
+
+    function copyToClipboard(text, label) {
+        if (!text)
+            return;
+        Quickshell.execDetached(["wl-copy", "--", String(text)]);
+        root.toast("Copied " + (label || "to clipboard"), "content_copy");
+    }
+
+    function copyShareLink(item, fallbackKind) {
+        if (!item)
+            return false;
+        const obj = item.track || item;
+        const url = root.shareUrlFor(obj, fallbackKind);
+        if (url) {
+            const prov = root.providerOf(obj);
+            const label = prov === "soundcloud" ? "SoundCloud link"
+                : prov === "ytmusic" ? "YTM link" : "link";
+            root.copyToClipboard(url, label);
+            return true;
+        }
+        const fallbackText = typeof obj === "object" ? (obj.name || root.trackLabel(obj) || obj.title || "") : String(obj);
+        if (fallbackText) {
+            root.copyToClipboard(fallbackText, "title");
+            return true;
+        }
+        return false;
+    }
+
+    function openExternal(url) {
+        const u = (url || "").trim();
+        if (!u)
+            return;
+        Quickshell.execDetached(["xdg-open", u]);
+        root.toast("Opened in browser", "open_in_new");
+    }
+
     function stderrMessage(errText, code, fallback) {
         const cleaned = (errText || "").trim();
         if (cleaned.length > 0) {
@@ -178,6 +320,8 @@ Singleton {
                 return false;
             if ((ta?.artist_id ?? "") !== (tb?.artist_id ?? ""))
                 return false;
+            if ((ta?.page_url ?? "") !== (tb?.page_url ?? ""))
+                return false;
             if (Math.round(root.secs(ta?.duration)) !== Math.round(root.secs(tb?.duration)))
                 return false;
             if (root.artistsKey(ta?.artists) !== root.artistsKey(tb?.artists))
@@ -187,6 +331,96 @@ Singleton {
         }
         return true;
     }
+
+    // --- история недавних поисков и артистов (дисковый кэш) ---
+    function syncHistoryFromAdapter() {
+        const s = [];
+        if (historyAdapter.searches) {
+            for (let i = 0; i < historyAdapter.searches.length && i < 8; ++i) {
+                const v = String(historyAdapter.searches[i] ?? "").trim();
+                if (v) s.push(v);
+            }
+        }
+        root.recentSearches = s;
+        try {
+            const parsed = JSON.parse(historyAdapter.artistsJson || "[]");
+            root.recentArtists = Array.isArray(parsed) ? parsed.slice(0, 8) : [];
+        } catch (e) {
+            root.recentArtists = [];
+        }
+    }
+
+    function recordSearch(q) {
+        const trimmed = (q || "").trim();
+        if (trimmed.length < 2)
+            return;
+        const lower = trimmed.toLowerCase();
+        const next = [trimmed];
+        for (let i = 0; i < root.recentSearches.length; ++i) {
+            if (String(root.recentSearches[i]).toLowerCase() !== lower)
+                next.push(root.recentSearches[i]);
+            if (next.length >= 8)
+                break;
+        }
+        root.recentSearches = next;
+        historyAdapter.searches = next;
+    }
+
+    function removeRecentSearch(q) {
+        const lower = (q || "").trim().toLowerCase();
+        const next = root.recentSearches.filter(x => String(x).toLowerCase() !== lower);
+        root.recentSearches = next;
+        historyAdapter.searches = next;
+    }
+
+    function recordArtist(summary) {
+        if (!summary)
+            return;
+        const prov = root.providerOf(summary);
+        const aid = root.rawIdOf(summary);
+        const name = summary.name || "";
+        if (!prov || !aid || !name)
+            return;
+        const k = prov + ":" + aid;
+        const entry = {
+            provider: prov,
+            id: aid,
+            name: name,
+            art_url: summary.art_url || summary.avatar_url || "",
+            subtitle: summary.subtitle || "",
+            page_url: summary.page_url || ""
+        };
+        const next = [entry];
+        for (let i = 0; i < root.recentArtists.length; ++i) {
+            const cur = root.recentArtists[i];
+            if ((cur.provider + ":" + cur.id) !== k)
+                next.push(cur);
+            if (next.length >= 8)
+                break;
+        }
+        root.recentArtists = next;
+        historyAdapter.artistsJson = JSON.stringify(next);
+    }
+
+    FileView {
+        id: historyFile
+        path: Quickshell.statePath("tmus-history.json")
+        blockLoading: true
+        onLoaded: root.syncHistoryFromAdapter()
+        onAdapterUpdated: writeAdapter()
+        onLoadFailed: err => {
+            if (err === FileViewError.FileNotFound)
+                writeAdapter();
+        }
+
+        JsonAdapter {
+            id: historyAdapter
+            property list<string> searches: []
+            property string artistsJson: "[]"
+        }
+    }
+
+    Component.onCompleted: syncHistoryFromAdapter()
 
     function applyState(s) {
         if (!s)
@@ -209,10 +443,10 @@ Singleton {
         try { e = JSON.parse(line); } catch (err) { return; }
         if (!e || !e.event)
             return;
-        if (e.event === "state_changed") {
+        if (e.event === "state_changed" || e.event === "snapshot") {
             const wasStreaming = root.streaming;
             root.streaming = true;
-            root.applyState(e.state);
+            root.applyState(e.state || e);
             if (!wasStreaming) {
                 root.refreshSource();
                 root.refreshQueue();
@@ -329,7 +563,7 @@ Singleton {
         }
     }
 
-    // --- очередь ---
+    // --- очередь + Queue Power Ops ---
     property bool queuePending: false
 
     function refreshQueue() {
@@ -341,6 +575,89 @@ Singleton {
         queueProc.errText = "";
         queueProc.command = [root.bin, "queue", "--json"];
         queueProc.running = true;
+    }
+
+    function queueNext(trackOrKey, title) {
+        const k = root.keyOf(trackOrKey);
+        if (!k)
+            return;
+        root.send(["queue-next", k]);
+        const name = title || (typeof trackOrKey === "object" ? trackOrKey.title : "") || "track";
+        root.toast("Playing next: " + name, "queue_play_next");
+    }
+
+    function queueAppend(trackOrKey, title) {
+        const k = root.keyOf(trackOrKey);
+        if (!k)
+            return;
+        root.send(["queue-append", k]);
+        const name = title || (typeof trackOrKey === "object" ? trackOrKey.title : "") || "track";
+        root.toast("Added to queue: " + name, "add_to_queue");
+    }
+
+    function queueRemove(index) {
+        if (index === undefined || index === null || index < 0)
+            return;
+        root.send(["queue-rm", String(index)]);
+    }
+
+    function queueMove(from, to) {
+        if (from === undefined || to === undefined || from < 0 || to < 0 || from === to)
+            return;
+        root.send(["queue-move", String(from), String(to)]);
+    }
+
+    function queueClear() {
+        root.send(["queue-clear"]);
+        root.toast("Queue cleared", "delete_sweep");
+    }
+
+    function queueSave(title) {
+        const t = (title || "").trim();
+        if (!t)
+            return;
+        queueSaveComp.createObject(root, { playlistTitle: t });
+    }
+
+    function toggleShuffle() {
+        const next = !root.shuffle;
+        root.shuffle = next;
+        root.send(["shuffle", next ? "on" : "off"]);
+        root.toast(next ? "Shuffle on" : "Shuffle off", "shuffle");
+    }
+
+    function cycleLoop() {
+        const cur = (root.loopMode || "none").toLowerCase();
+        const next = (cur === "none" || cur === "off") ? "queue"
+            : (cur === "queue" || cur === "all") ? "track"
+            : "none";
+        root.loopMode = next;
+        root.send(["loop", next]);
+        const label = next === "queue" ? "Loop queue" : next === "track" ? "Loop track" : "Loop off";
+        root.toast(label, next === "track" ? "repeat_one" : "repeat");
+    }
+
+    Component {
+        id: queueSaveComp
+        Process {
+            id: job
+            required property string playlistTitle
+            property string errText: ""
+            command: [root.bin, "queue-save", playlistTitle]
+            running: true
+            stderr: StdioCollector { onStreamFinished: job.errText = text }
+            onExited: code => {
+                if (code === 0) {
+                    root.libraryVersion++;
+                    root.refreshLibrary();
+                    root.refreshUserPlaylists();
+                    root.toast("Saved playlist: " + playlistTitle, "playlist_add_check");
+                } else {
+                    root.toast(root.stderrMessage(errText, code, "Failed to save queue"), "error_outline");
+                }
+                job.destroy();
+            }
+        }
     }
 
     Process {
@@ -472,9 +789,175 @@ Singleton {
         }
     }
 
-    // --- поиск (поколения, отмена устаревших запросов, разделение artists/tracks) ---
+    // --- Add-to-Playlist CRUD ---
+    property bool userPlaylistsPending: false
+
+    function refreshUserPlaylists() {
+        if (userPlaylistsProc.running) { root.userPlaylistsPending = true; return; }
+        root.userPlaylistsLoading = true;
+        userPlaylistsProc.outDone = false;
+        userPlaylistsProc.exited = false;
+        userPlaylistsProc.exitCode = 0;
+        userPlaylistsProc.outText = "";
+        userPlaylistsProc.command = [root.bin, "pl", "ls", "--json"];
+        userPlaylistsProc.running = true;
+    }
+
+    function addToPlaylist(playlistIdKey, trackOrKey, playlistTitle) {
+        const pl = root.keyOf(playlistIdKey);
+        const tk = root.keyOf(trackOrKey);
+        if (!pl || !tk)
+            return;
+        plAddComp.createObject(root, {
+            plKey: pl,
+            trackKey: tk,
+            plTitle: playlistTitle || "playlist"
+        });
+    }
+
+    function createPlaylistAndAdd(title, trackOrKey) {
+        const t = (title || "").trim();
+        if (!t)
+            return;
+        plNewComp.createObject(root, {
+            plTitle: t,
+            trackKey: root.keyOf(trackOrKey)
+        });
+    }
+
+    Component {
+        id: plAddComp
+        Process {
+            id: job
+            required property string plKey
+            required property string trackKey
+            required property string plTitle
+            property string errText: ""
+            command: [root.bin, "pl", "add", plKey, trackKey]
+            running: true
+            stderr: StdioCollector { onStreamFinished: job.errText = text }
+            onExited: code => {
+                if (code === 0) {
+                    root.libraryVersion++;
+                    root.toast("Added to " + plTitle, "playlist_add_check");
+                } else {
+                    root.toast(root.stderrMessage(errText, code, "Failed to add to playlist"), "error_outline");
+                }
+                job.destroy();
+            }
+        }
+    }
+
+    Component {
+        id: plNewComp
+        Process {
+            id: job
+            required property string plTitle
+            required property string trackKey
+            property string outText: ""
+            property string errText: ""
+            property bool outDone: false
+            property bool exited: false
+            property int exitCode: 0
+            command: [root.bin, "pl", "new", plTitle, "--json"]
+            running: true
+            function finish() {
+                if (!outDone || !exited)
+                    return;
+                if (exitCode === 0) {
+                    let createdKey = "";
+                    try {
+                        const v = JSON.parse(outText);
+                        createdKey = root.keyOf(v?.id || v?.playlist || v);
+                    } catch (e) {}
+                    root.libraryVersion++;
+                    root.refreshLibrary();
+                    root.refreshUserPlaylists();
+                    if (createdKey && trackKey) {
+                        root.addToPlaylist(createdKey, trackKey, plTitle);
+                    } else {
+                        root.toast("Created playlist: " + plTitle, "playlist_add");
+                    }
+                } else {
+                    root.toast(root.stderrMessage(errText, exitCode, "Failed to create playlist"), "error_outline");
+                }
+                job.destroy();
+            }
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    job.outText = text;
+                    job.outDone = true;
+                    job.finish();
+                }
+            }
+            stderr: StdioCollector { onStreamFinished: job.errText = text }
+            onExited: code => {
+                job.exitCode = code;
+                job.exited = true;
+                job.finish();
+            }
+        }
+    }
+
+    Process {
+        id: userPlaylistsProc
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            root.userPlaylistsLoading = false;
+            if (exitCode !== 0)
+                return;
+            try {
+                const v = JSON.parse(outText);
+                root.userPlaylists = Array.isArray(v) ? v : (Array.isArray(v?.playlists) ? v.playlists : []);
+            } catch (e) {}
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                userPlaylistsProc.outText = text;
+                userPlaylistsProc.outDone = true;
+                userPlaylistsProc.finish();
+            }
+        }
+        onExited: code => {
+            userPlaylistsProc.exitCode = code;
+            userPlaylistsProc.exited = true;
+            userPlaylistsProc.finish();
+            if (root.userPlaylistsPending) { root.userPlaylistsPending = false; root.refreshUserPlaylists(); }
+        }
+    }
+
+    // --- поиск (поколения, отмена устаревших запросов, разделение artists/tracks/albums/playlists) ---
     property int searchGen: 0
     property var pendingSearch: null
+
+    function clearSearch() {
+        root.searchGen++;
+        root.pendingSearch = null;
+        if (searchProc.running)
+            searchProc.running = false;
+        root.suggestGen++;
+        if (suggestProc.running)
+            suggestProc.running = false;
+        root.query = "";
+        root.lastSearchSource = "";
+        root.savedSearchText = "";
+        root.searchArtists = [];
+        root.searchTracks = [];
+        root.searchAlbums = [];
+        root.searchPlaylists = [];
+        root.results = [];
+        root.suggestQueries = [];
+        root.suggestItems = [];
+        root.searchLoading = false;
+        root.searchError = "";
+    }
 
     function startSearchProc(req) {
         searchProc.gen = req.gen;
@@ -489,20 +972,6 @@ Singleton {
         searchProc.running = true;
     }
 
-    function clearSearch() {
-        root.searchGen++;
-        root.pendingSearch = null;
-        if (searchProc.running)
-            searchProc.running = false;
-        root.query = "";
-        root.savedSearchText = "";
-        root.searchArtists = [];
-        root.searchTracks = [];
-        root.results = [];
-        root.searchLoading = false;
-        root.searchError = "";
-    }
-
     function search(text, kind) {
         const trimmed = (text || "").trim();
         if (!trimmed.length) {
@@ -510,9 +979,18 @@ Singleton {
             return;
         }
         const effectiveKind = kind || "all";
-        const gen = ++root.searchGen;
         const src = root.source;
+        // Bug R6 fix: immediately clear stale results when starting a different query or provider
+        if (trimmed !== root.query || src !== root.lastSearchSource) {
+            root.searchArtists = [];
+            root.searchTracks = [];
+            root.searchAlbums = [];
+            root.searchPlaylists = [];
+            root.results = [];
+        }
+        const gen = ++root.searchGen;
         root.query = trimmed;
+        root.lastSearchSource = src;
         root.savedSearchText = trimmed;
         root.resultsKind = effectiveKind;
         root.searchLoading = true;
@@ -558,6 +1036,8 @@ Singleton {
             if (!trimmedOut.length) {
                 root.searchArtists = [];
                 root.searchTracks = [];
+                root.searchAlbums = [];
+                root.searchPlaylists = [];
                 root.results = [];
                 root.searchError = "";
                 return;
@@ -568,6 +1048,11 @@ Singleton {
                 const artists = [];
                 const seenArtists = {};
                 const tracks = [];
+                const seenTracks = {};
+                const albums = [];
+                const seenAlbums = {};
+                const playlists = [];
+                const seenPlaylists = {};
                 for (let i = 0; i < arr.length; ++i) {
                     const item = arr[i];
                     if (!item)
@@ -583,17 +1068,51 @@ Singleton {
                                 id: aid,
                                 name: item.name || "",
                                 art_url: item.art_url || "",
-                                subtitle: item.subtitle || ""
+                                subtitle: item.subtitle || "",
+                                page_url: item.page_url || ""
                             });
                         }
+                    } else if (item.kind === "album") {
+                        const ak = root.keyOf(item);
+                        if (!ak || !seenAlbums[ak]) {
+                            if (ak) seenAlbums[ak] = true;
+                            albums.push(item);
+                        }
+                    } else if (item.kind === "playlist") {
+                        const pk = root.keyOf(item);
+                        const rawId = root.rawIdOf(item);
+                        const sub = String(item.subtitle ?? "");
+                        const isAlbum = rawId.startsWith("OLAK5uy_") || rawId.startsWith("MPREb_")
+                            || /^(album|single|ep)\b/i.test(sub)
+                            || /\b(album|single|ep)\s*[•·]/i.test(sub);
+                        if (isAlbum) {
+                            if (!pk || !seenAlbums[pk]) {
+                                if (pk) seenAlbums[pk] = true;
+                                albums.push(item);
+                            }
+                        } else {
+                            if (!pk || !seenPlaylists[pk]) {
+                                if (pk) seenPlaylists[pk] = true;
+                                playlists.push(item);
+                            }
+                        }
                     } else if (item.kind === "track" || item.track || (!item.kind && item.title !== undefined)) {
-                        tracks.push(item.track || item);
+                        const tr = item.track || item;
+                        const tk = root.keyOf(tr);
+                        if (!tk || !seenTracks[tk]) {
+                            if (tk) seenTracks[tk] = true;
+                            tracks.push(tr);
+                        }
                     }
                 }
                 root.searchArtists = artists;
                 root.searchTracks = tracks;
+                root.searchAlbums = albums;
+                root.searchPlaylists = playlists;
                 root.results = tracks;
                 root.searchError = "";
+                if (tracks.length > 0 || artists.length > 0 || albums.length > 0 || playlists.length > 0)
+                    root.recordSearch(targetQuery);
             } catch (e) {
                 root.searchError = "search: " + e;
             }
@@ -622,6 +1141,316 @@ Singleton {
                 root.pendingSearch = null;
                 if (req.gen === root.searchGen)
                     root.startSearchProc(req);
+            }
+        }
+    }
+
+    // --- автодополнение поиска (tmus suggest) ---
+    property int suggestGen: 0
+    property var pendingSuggestReq: null
+
+    function startSuggestProc(req) {
+        suggestProc.gen = req.gen;
+        suggestProc.targetSource = req.source;
+        suggestProc.outDone = false;
+        suggestProc.exited = false;
+        suggestProc.exitCode = 0;
+        suggestProc.outText = "";
+        suggestProc.command = req.args;
+        suggestProc.running = true;
+    }
+
+    function requestSuggest(q) {
+        const trimmed = (q || "").trim();
+        if (trimmed.length < 2) {
+            root.suggestGen++;
+            root.pendingSuggestReq = null;
+            if (suggestProc.running)
+                suggestProc.running = false;
+            root.suggestQueries = [];
+            root.suggestItems = [];
+            return;
+        }
+        const gen = ++root.suggestGen;
+        const src = root.source;
+        const req = {
+            gen: gen,
+            source: src,
+            args: [root.bin, "suggest", "--provider", src || "all", "--json", trimmed]
+        };
+        if (suggestProc.running) {
+            root.pendingSuggestReq = req;
+            suggestProc.running = false;
+            return;
+        }
+        root.pendingSuggestReq = null;
+        root.startSuggestProc(req);
+    }
+
+    Process {
+        id: suggestProc
+        property int gen: 0
+        property string targetSource: ""
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (gen !== root.suggestGen || targetSource !== root.source)
+                return;
+            if (exitCode !== 0)
+                return;
+            try {
+                const v = JSON.parse(outText);
+                if (Array.isArray(v)) {
+                    root.suggestQueries = v.map(x => String(x ?? "")).filter(x => x.length > 0);
+                    root.suggestItems = [];
+                } else if (v && typeof v === "object") {
+                    root.suggestQueries = Array.isArray(v.queries) ? v.queries : [];
+                    root.suggestItems = Array.isArray(v.items) ? v.items : [];
+                }
+            } catch (e) {}
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                suggestProc.outText = text;
+                suggestProc.outDone = true;
+                suggestProc.finish();
+            }
+        }
+        onExited: code => {
+            suggestProc.exitCode = code;
+            suggestProc.exited = true;
+            suggestProc.finish();
+            if (root.pendingSuggestReq) {
+                const req = root.pendingSuggestReq;
+                root.pendingSuggestReq = null;
+                if (req.gen === root.suggestGen)
+                    root.startSuggestProc(req);
+            }
+        }
+    }
+
+    // --- For You: локальный Taste Engine (tmus recommend) ---
+    property int recommendGen: 0
+    property var pendingRecommendReq: null
+
+    function startRecommendProc(req) {
+        recommendProc.gen = req.gen;
+        recommendProc.targetSource = req.source;
+        recommendProc.outDone = false;
+        recommendProc.exited = false;
+        recommendProc.exitCode = 0;
+        recommendProc.outText = "";
+        recommendProc.errText = "";
+        recommendProc.command = req.args;
+        recommendProc.running = true;
+    }
+
+    function refreshRecommend(force) {
+        const src = root.source;
+        if (!force && root.recommendFeed && root.recommendSource === src && !root.recommendError)
+            return;
+        const gen = ++root.recommendGen;
+        root.recommendLoading = true;
+        root.recommendError = "";
+        const args = [root.bin, "recommend", "--provider", src || "all", "--json"];
+        if (force)
+            args.push("--refresh");
+        const req = { gen: gen, source: src, args: args };
+        if (recommendProc.running) {
+            root.pendingRecommendReq = req;
+            recommendProc.running = false;
+            return;
+        }
+        root.pendingRecommendReq = null;
+        root.startRecommendProc(req);
+    }
+
+    Process {
+        id: recommendProc
+        property int gen: 0
+        property string targetSource: ""
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+        property string errText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (gen !== root.recommendGen)
+                return;
+            root.recommendLoading = false;
+            if (exitCode !== 0) {
+                root.recommendError = root.stderrMessage(errText, exitCode, "Failed to load recommendations");
+                return;
+            }
+            try {
+                const v = JSON.parse(outText);
+                if (v && typeof v === "object") {
+                    root.recommendFeed = {
+                        summary: v.summary || {},
+                        personal_mix: Array.isArray(v.personal_mix) ? v.personal_mix : [],
+                        discover_unheard: Array.isArray(v.discover_unheard) ? v.discover_unheard : [],
+                        forgotten_gems: Array.isArray(v.forgotten_gems) ? v.forgotten_gems : [],
+                        artists_for_you: Array.isArray(v.artists_for_you) ? v.artists_for_you : []
+                    };
+                    root.recommendSource = targetSource;
+                    root.recommendError = "";
+                } else {
+                    root.recommendError = "Invalid recommendations payload";
+                }
+            } catch (e) {
+                root.recommendError = "recommend: " + e;
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                recommendProc.outText = text;
+                recommendProc.outDone = true;
+                recommendProc.finish();
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                recommendProc.errText = text;
+                if (recommendProc.exited && recommendProc.exitCode !== 0)
+                    recommendProc.finish();
+            }
+        }
+        onExited: code => {
+            recommendProc.exitCode = code;
+            recommendProc.exited = true;
+            recommendProc.finish();
+            if (root.pendingRecommendReq) {
+                const req = root.pendingRecommendReq;
+                root.pendingRecommendReq = null;
+                if (req.gen === root.recommendGen)
+                    root.startRecommendProc(req);
+            }
+        }
+    }
+
+    // --- For You: YTM/SC Home Shelves (tmus home / home-more) ---
+    property int homeGen: 0
+    property var pendingHomeReq: null
+
+    function startHomeProc(req) {
+        homeProc.gen = req.gen;
+        homeProc.targetSource = req.source;
+        homeProc.more = req.more;
+        homeProc.outDone = false;
+        homeProc.exited = false;
+        homeProc.exitCode = 0;
+        homeProc.outText = "";
+        homeProc.errText = "";
+        homeProc.command = req.args;
+        homeProc.running = true;
+    }
+
+    function refreshHome(force) {
+        const src = root.source;
+        if (!force && root.homeShelves.length > 0 && root.homeSource === src && !root.homeError)
+            return;
+        const gen = ++root.homeGen;
+        root.homeLoading = true;
+        root.homeMoreLoading = false;
+        root.homeError = "";
+        const args = [root.bin, "home", "--provider", src || "all", "--json"];
+        if (force)
+            args.push("--refresh");
+        const req = { gen: gen, source: src, more: false, args: args };
+        if (homeProc.running) {
+            root.pendingHomeReq = req;
+            homeProc.running = false;
+            return;
+        }
+        root.pendingHomeReq = null;
+        root.startHomeProc(req);
+    }
+
+    function loadMoreHome() {
+        if (!root.homeNext || root.homeLoading || root.homeMoreLoading || homeProc.running)
+            return;
+        root.homeMoreLoading = true;
+        root.homeError = "";
+        root.startHomeProc({
+            gen: root.homeGen,
+            source: root.homeSource,
+            more: true,
+            args: [root.bin, "home-more", root.homeNext, "--json"]
+        });
+    }
+
+    Process {
+        id: homeProc
+        property int gen: 0
+        property string targetSource: ""
+        property bool more: false
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+        property string errText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (gen !== root.homeGen)
+                return;
+            if (more) root.homeMoreLoading = false;
+            else root.homeLoading = false;
+            if (exitCode !== 0) {
+                root.homeError = root.stderrMessage(errText, exitCode, "Failed to load Home feed");
+                return;
+            }
+            try {
+                const v = JSON.parse(outText);
+                const shelves = Array.isArray(v) ? v : (Array.isArray(v?.shelves) ? v.shelves : []);
+                if (more) {
+                    if (shelves.length > 0)
+                        root.homeShelves = root.homeShelves.concat(shelves);
+                } else {
+                    root.homeShelves = shelves;
+                    root.homeSource = targetSource;
+                }
+                root.homeNext = (v && typeof v.next === "string") ? v.next : "";
+                root.homeError = "";
+            } catch (e) {
+                root.homeError = "home: " + e;
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                homeProc.outText = text;
+                homeProc.outDone = true;
+                homeProc.finish();
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                homeProc.errText = text;
+                if (homeProc.exited && homeProc.exitCode !== 0)
+                    homeProc.finish();
+            }
+        }
+        onExited: code => {
+            homeProc.exitCode = code;
+            homeProc.exited = true;
+            homeProc.finish();
+            if (root.pendingHomeReq) {
+                const req = root.pendingHomeReq;
+                root.pendingHomeReq = null;
+                if (req.gen === root.homeGen)
+                    root.startHomeProc(req);
             }
         }
     }
@@ -920,7 +1749,7 @@ Singleton {
         }
     }
 
-    // --- профиль артиста + пагинация + резолв по треку ---
+    // --- профиль артиста + пагинация + резолв по треку + кросс-провайдер ---
     property int artistGen: 0
     property var pendingArtistReq: null
     property int artistResolveGen: 0
@@ -1002,6 +1831,7 @@ Singleton {
             }
             root.artistProfile = cached.profile;
             root.artistLoading = false;
+            root.recordArtist(cached.profile);
             return;
         }
 
@@ -1025,6 +1855,7 @@ Singleton {
         artistResolveProc.gen = req.gen;
         artistResolveProc.fallbackName = req.fallbackName;
         artistResolveProc.fallbackProv = req.fallbackProv;
+        artistResolveProc.bridgeLabel = req.bridgeLabel || "";
         artistResolveProc.outDone = false;
         artistResolveProc.exited = false;
         artistResolveProc.exitCode = 0;
@@ -1077,7 +1908,33 @@ Singleton {
         const rgen = ++root.artistResolveGen;
         root.artistResolving = true;
         root.artistError = "";
-        const req = { gen: rgen, args: args, fallbackName: name, fallbackProv: prov };
+        const req = { gen: rgen, args: args, fallbackName: name, fallbackProv: prov, bridgeLabel: "" };
+        if (artistResolveProc.running) {
+            root.pendingResolveReq = req;
+            artistResolveProc.running = false;
+            return true;
+        }
+        root.pendingResolveReq = null;
+        root.startResolveProc(req);
+        return true;
+    }
+
+    function openArtistOnOtherProvider(artistName, currentProvider) {
+        const name = (artistName || "").trim();
+        if (!name)
+            return false;
+        const other = currentProvider === "ytmusic" ? "soundcloud" : "ytmusic";
+        const otherLabel = other === "soundcloud" ? "SoundCloud" : "YouTube Music";
+        root.toast("Opening on " + otherLabel + "…", "travel_explore");
+        const rgen = ++root.artistResolveGen;
+        root.artistResolving = true;
+        const req = {
+            gen: rgen,
+            args: [root.bin, "artist-resolve", "--name", name, "--provider", other, "--json"],
+            fallbackName: name,
+            fallbackProv: other,
+            bridgeLabel: otherLabel
+        };
         if (artistResolveProc.running) {
             root.pendingResolveReq = req;
             artistResolveProc.running = false;
@@ -1140,6 +1997,8 @@ Singleton {
         if (!k)
             return;
         root.send(["radio", k]);
+        const title = (typeof trackOrKey === "object" && trackOrKey.title) ? (": " + trackOrKey.title) : "";
+        root.toast("Radio started" + title, "radio");
     }
 
     Process {
@@ -1171,6 +2030,7 @@ Singleton {
                 if (prof) {
                     root.artistProfile = prof;
                     root.putArtistCache(targetKey, prof);
+                    root.recordArtist(prof);
                     root.artistError = "";
                 } else {
                     root.artistError = "Invalid artist profile";
@@ -1212,6 +2072,7 @@ Singleton {
         property int gen: 0
         property string fallbackName: ""
         property string fallbackProv: ""
+        property string bridgeLabel: ""
         property bool outDone: false
         property bool exited: false
         property int exitCode: 0
@@ -1225,7 +2086,10 @@ Singleton {
                 return;
             root.artistResolving = false;
             if (exitCode !== 0) {
-                root.artistError = root.stderrMessage(errText, exitCode, "Could not resolve artist");
+                if (bridgeLabel)
+                    root.toast("Not found on " + bridgeLabel, "search_off");
+                else
+                    root.artistError = root.stderrMessage(errText, exitCode, "Could not resolve artist");
                 return;
             }
             try {
@@ -1237,11 +2101,16 @@ Singleton {
                 if (rProv && rId) {
                     root.openArtist(rProv, rId, rName, false);
                     root.openArtistRequested(rProv, rId, rName);
+                } else if (bridgeLabel) {
+                    root.toast("Not found on " + bridgeLabel, "search_off");
                 } else {
                     root.artistError = "Artist not found";
                 }
             } catch (e) {
-                root.artistError = "artist-resolve: " + e;
+                if (bridgeLabel)
+                    root.toast("Not found on " + bridgeLabel, "search_off");
+                else
+                    root.artistError = "artist-resolve: " + e;
             }
         }
 
@@ -1341,6 +2210,228 @@ Singleton {
             artistMoreProc.exitCode = code;
             artistMoreProc.exited = true;
             artistMoreProc.finish();
+        }
+    }
+
+    // --- SoundCloud Artist Reposts & Likes (tmus artist-feed) ---
+    property int artistFeedGen: 0
+    property var pendingArtistFeedReq: null
+
+    function putArtistFeedCache(cacheKey, tracks) {
+        const next = Object.assign({}, root.artistFeedCache);
+        next[cacheKey] = { tracks: tracks, ts: Date.now() };
+        const keys = Object.keys(next);
+        if (keys.length > 24) {
+            keys.sort((a, b) => (next[a].ts || 0) - (next[b].ts || 0));
+            for (let i = 0; i < keys.length - 24; ++i)
+                delete next[keys[i]];
+        }
+        root.artistFeedCache = next;
+    }
+
+    function startArtistFeedProc(req) {
+        artistFeedProc.gen = req.gen;
+        artistFeedProc.cacheKey = req.cacheKey;
+        artistFeedProc.outDone = false;
+        artistFeedProc.exited = false;
+        artistFeedProc.exitCode = 0;
+        artistFeedProc.outText = "";
+        artistFeedProc.errText = "";
+        artistFeedProc.command = req.args;
+        artistFeedProc.running = true;
+    }
+
+    function loadArtistFeed(artistKeyArg, kind, force) {
+        const k = (artistKeyArg || root.artistKey || "").trim();
+        if (!k)
+            return;
+        const feedKind = kind === "likes" ? "likes" : "reposts";
+        const cacheKey = k + ":" + feedKind;
+        const gen = ++root.artistFeedGen;
+        root.artistFeedKey = k;
+        root.artistFeedKind = feedKind;
+        root.artistFeedError = "";
+
+        const cached = root.artistFeedCache[cacheKey];
+        if (!force && cached && (Date.now() - cached.ts) < root.artistCacheTtlMs) {
+            if (artistFeedProc.running) {
+                root.pendingArtistFeedReq = null;
+                artistFeedProc.running = false;
+            }
+            root.artistFeedTracks = cached.tracks;
+            root.artistFeedLoading = false;
+            return;
+        }
+
+        root.artistFeedTracks = [];
+        root.artistFeedLoading = true;
+        const req = {
+            gen: gen,
+            cacheKey: cacheKey,
+            args: [root.bin, "artist-feed", k, "--kind", feedKind, "--json"]
+        };
+        if (artistFeedProc.running) {
+            root.pendingArtistFeedReq = req;
+            artistFeedProc.running = false;
+            return;
+        }
+        root.pendingArtistFeedReq = null;
+        root.startArtistFeedProc(req);
+    }
+
+    Process {
+        id: artistFeedProc
+        property int gen: 0
+        property string cacheKey: ""
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+        property string errText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (gen !== root.artistFeedGen)
+                return;
+            root.artistFeedLoading = false;
+            if (exitCode !== 0) {
+                root.artistFeedError = root.stderrMessage(errText, exitCode, "Failed to load artist feed");
+                return;
+            }
+            try {
+                const v = JSON.parse(outText);
+                const list = Array.isArray(v) ? v : (Array.isArray(v?.tracks) ? v.tracks : []);
+                root.artistFeedTracks = list;
+                root.putArtistFeedCache(cacheKey, list);
+                root.artistFeedError = "";
+            } catch (e) {
+                root.artistFeedError = "artist-feed: " + e;
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                artistFeedProc.outText = text;
+                artistFeedProc.outDone = true;
+                artistFeedProc.finish();
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                artistFeedProc.errText = text;
+                if (artistFeedProc.exited && artistFeedProc.exitCode !== 0)
+                    artistFeedProc.finish();
+            }
+        }
+        onExited: code => {
+            artistFeedProc.exitCode = code;
+            artistFeedProc.exited = true;
+            artistFeedProc.finish();
+            if (root.pendingArtistFeedReq) {
+                const req = root.pendingArtistFeedReq;
+                root.pendingArtistFeedReq = null;
+                if (req.gen === root.artistFeedGen)
+                    root.startArtistFeedProc(req);
+            }
+        }
+    }
+
+    // --- кросс-провайдерный поиск альтернативного трека (tmus find-alt) ---
+    property int altGen: 0
+    property var pendingAltReq: null
+
+    function startAltProc(req) {
+        altProc.gen = req.gen;
+        altProc.sourceTrack = req.track;
+        altProc.otherLabel = req.otherLabel;
+        altProc.outDone = false;
+        altProc.exited = false;
+        altProc.exitCode = 0;
+        altProc.outText = "";
+        altProc.errText = "";
+        altProc.command = req.args;
+        altProc.running = true;
+    }
+
+    function findAltOnOtherProvider(track) {
+        const t = track?.track || track;
+        const tk = root.keyOf(t);
+        if (!tk)
+            return false;
+        const prov = root.providerOf(t);
+        const otherLabel = prov === "ytmusic" ? "SoundCloud" : "YouTube Music";
+        const gen = ++root.altGen;
+        root.altTracks = [];
+        root.altLoading = true;
+        root.toast("Finding on " + otherLabel + "…", "swap_horiz");
+        const req = {
+            gen: gen,
+            track: t,
+            otherLabel: otherLabel,
+            args: [root.bin, "find-alt", tk, "--json"]
+        };
+        if (altProc.running) {
+            root.pendingAltReq = req;
+            altProc.running = false;
+            return true;
+        }
+        root.pendingAltReq = null;
+        root.startAltProc(req);
+        return true;
+    }
+
+    Process {
+        id: altProc
+        property int gen: 0
+        property var sourceTrack: null
+        property string otherLabel: ""
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+        property string errText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (gen !== root.altGen)
+                return;
+            root.altLoading = false;
+            if (exitCode !== 0) {
+                root.toast("No match on " + otherLabel, "search_off");
+                return;
+            }
+            try {
+                const v = JSON.parse(outText);
+                const list = Array.isArray(v) ? v : (Array.isArray(v?.tracks) ? v.tracks : []);
+                root.altTracks = list;
+                if (list.length === 0)
+                    root.toast("No match on " + otherLabel, "search_off");
+                root.altFound(sourceTrack, list);
+            } catch (e) {
+                root.toast("No match on " + otherLabel, "search_off");
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                altProc.outText = text;
+                altProc.outDone = true;
+                altProc.finish();
+            }
+        }
+        stderr: StdioCollector { onStreamFinished: altProc.errText = text }
+        onExited: code => {
+            altProc.exitCode = code;
+            altProc.exited = true;
+            altProc.finish();
+            if (root.pendingAltReq) {
+                const req = root.pendingAltReq;
+                root.pendingAltReq = null;
+                if (req.gen === root.altGen)
+                    root.startAltProc(req);
+            }
         }
     }
 

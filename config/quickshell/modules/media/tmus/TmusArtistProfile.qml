@@ -5,6 +5,11 @@ import qs.config
 import qs.components
 import qs.services
 
+// Upgraded Artist Profile View:
+// - Cross-provider bridge pill ("On SC ↗" / "On YTM ↗") + Share Link button in Hero
+// - Provider-adaptive sub-tabs: YTM (Top Tracks | Releases | Related) vs SC (Tracks | Reposts & Likes | Releases | Related)
+// - YTM Releases kind filter chips (All | Albums | Singles & EPs | Playlists)
+// - Local filter support on Top Tracks, reliable scroll restore, auto-hide idle scrollbars
 Item {
     id: root
 
@@ -12,7 +17,7 @@ Item {
     property bool loading: false
     property bool loadingMore: false
     property string errorText: ""
-    property int subTab: 0 // 0 = Top Tracks, 1 = Releases, 2 = Related
+    property int subTab: 0
     property int cursor: 0
     property bool compact: false
     property bool reducedMotion: false
@@ -20,11 +25,29 @@ Item {
     property bool isPlayingAudio: false
     property int ratingsVersion: 0
     property real listHeight: 300
+    property bool localFilterOpen: false
+    property string localFilterText: ""
+
+    // SoundCloud artist feed state (passed from TmusView)
+    property var scFeedTracks: []
+    property string scFeedKind: "reposts" // "reposts" | "likes"
+    property bool scFeedLoading: false
+    property string scFeedError: ""
+
+    // YTM Releases kind sub-filter: "all" | "album" | "single" | "playlist"
+    property string releaseKindFilter: "all"
 
     signal subTabSelected(int tab)
+    signal scFeedKindSelected(string kind)
     signal playAll(bool shuffle)
     signal startRadio()
-    signal trackActivated(int index)
+    signal crossProviderClicked()
+    signal copyLinkClicked()
+    signal trackActivated(int origIndex)
+    signal feedTrackActivated(int index)
+    signal trackArtist(var track)
+    signal trackArtistRef(var track, var refObj)
+    signal trackQueueNext(var track)
     signal trackRadio(var track)
     signal trackLike(var track)
     signal trackContextMenu(var track, int index, real gx, real gy)
@@ -34,52 +57,151 @@ Item {
     signal rowHovered(Item item, real x, real y, int index)
     signal retryRequested()
 
+    readonly property string artistProvider: profile?.id?.provider ?? ""
+    readonly property bool isSoundCloud: artistProvider === "soundcloud"
+    readonly property string providerTag: artistProvider === "ytmusic" ? "YTM" : artistProvider === "soundcloud" ? "SC" : ""
+    readonly property color providerColor: artistProvider === "ytmusic" ? "#ff5c5c" : artistProvider === "soundcloud" ? "#ff8533" : Theme.subtext
+    readonly property string otherProviderTag: isSoundCloud ? "On YTM ↗" : "On SC ↗"
+    readonly property color otherProviderColor: isSoundCloud ? "#ff5c5c" : "#ff8533"
+
+    // Tab semantic indices (adaptive: YTM has 3 tabs, SC has 4 tabs!)
+    readonly property int tabCount: isSoundCloud ? 4 : 3
+    readonly property int tabTracks: 0
+    readonly property int tabScFeed: isSoundCloud ? 1 : -1
+    readonly property int tabReleases: isSoundCloud ? 2 : 1
+    readonly property int tabRelated: isSoundCloud ? 3 : 2
+
     readonly property var topTracks: profile?.top_tracks ?? []
-    readonly property var releases: profile?.releases ?? []
+    readonly property var allReleases: profile?.releases ?? []
     readonly property var relatedArtists: profile?.related_artists ?? []
     readonly property bool hasMoreTracks: !!(profile?.tracks_next)
     readonly property int gridColumns: compact ? 1 : 2
-    readonly property string artistProvider: profile?.id?.provider ?? ""
-    readonly property string providerTag: artistProvider === "ytmusic" ? "YTM" : artistProvider === "soundcloud" ? "SC" : ""
-    readonly property color providerColor: artistProvider === "ytmusic" ? "#ff5c5c" : artistProvider === "soundcloud" ? "#ff8533" : Theme.subtext
     readonly property string avatarUrl: profile?.avatar_url ?? ""
     readonly property string bannerUrl: profile?.banner_url ?? ""
     readonly property int numberWidth: Math.max(22, String(Math.max(1, topTracks.length)).length * 9 + 4)
 
+    // Detect if Releases has mixed kinds & > 6 items -> show kind filter chips
+    readonly property bool showReleaseFilters: {
+        if (allReleases.length <= 6) return false;
+        const kinds = {};
+        for (let i = 0; i < allReleases.length; ++i) {
+            const k = (allReleases[i]?.kind ?? "album").toString().toLowerCase();
+            kinds[k === "ep" ? "single" : k] = true;
+        }
+        return Object.keys(kinds).length >= 2;
+    }
+
+    readonly property var filteredReleases: {
+        if (releaseKindFilter === "all" || !showReleaseFilters)
+            return allReleases;
+        return allReleases.filter(r => {
+            const k = (r?.kind ?? "album").toString().toLowerCase();
+            if (releaseKindFilter === "single") return k === "single" || k === "ep";
+            return k === releaseKindFilter;
+        });
+    }
+
+    readonly property var displayedTopTracks: {
+        const q = localFilterOpen ? localFilterText.trim().toLowerCase() : "";
+        const out = [];
+        for (let i = 0; i < topTracks.length; ++i) {
+            const tr = topTracks[i] ?? ({});
+            if (q.length > 0) {
+                const hay = (String(tr.title || "") + " " + String(tr.album || "") + " " + String(Array.isArray(tr.artists) ? tr.artists.join(" ") : (tr.artists || ""))).toLowerCase();
+                if (!hay.includes(q)) continue;
+            }
+            out.push({ track: tr, origIndex: i });
+        }
+        return out;
+    }
+
+    readonly property var tabModel: {
+        if (isSoundCloud) {
+            return [
+                { label: "Tracks", count: topTracks.length + (hasMoreTracks ? "+" : "") },
+                { label: compact ? "Reposts" : "Reposts & Likes", count: scFeedTracks.length > 0 ? String(scFeedTracks.length) : "" },
+                { label: compact ? "Albums" : "Releases", count: String(allReleases.length) },
+                { label: compact ? "Similar" : "Related", count: String(relatedArtists.length) }
+            ];
+        }
+        return [
+            { label: "Top Tracks", count: topTracks.length + (hasMoreTracks ? "+" : "") },
+            { label: "Releases", count: String(allReleases.length) },
+            { label: "Related", count: String(relatedArtists.length) }
+        ];
+    }
+
+    property real pendingScrollOffset: -1
+
     function itemCountForTab(t) {
-        if (t === 0) return topTracks.length;
-        if (t === 1) return releases.length;
-        if (t === 2) return relatedArtists.length;
+        if (t === tabTracks) return displayedTopTracks.length;
+        if (t === tabScFeed) return scFeedTracks.length;
+        if (t === tabReleases) return filteredReleases.length;
+        if (t === tabRelated) return relatedArtists.length;
         return 0;
     }
 
+    function currentReleaseAt(idx) {
+        return filteredReleases[idx] ?? null;
+    }
+
+    function currentTopTrackRowAt(idx) {
+        return displayedTopTracks[idx] ?? null;
+    }
+
+    function cursorVisualY() {
+        if (subTab === tabTracks) {
+            const it = tracksList.itemAtIndex(cursor);
+            return it ? it.mapToItem(root, 0, it.height).y : 180;
+        }
+        if (subTab === tabScFeed) {
+            const it = scFeedList.itemAtIndex(cursor);
+            return it ? it.mapToItem(root, 0, it.height).y : 180;
+        }
+        return 180;
+    }
+
     function positionAtCursor() {
-        if (subTab === 0 && cursor >= 0 && cursor < tracksList.count) {
+        if (subTab === tabTracks && cursor >= 0 && cursor < tracksList.count) {
             tracksList.positionViewAtIndex(cursor, ListView.Contain);
-            if (hasMoreTracks && cursor >= topTracks.length - 3)
+            if (hasMoreTracks && !localFilterOpen && cursor >= displayedTopTracks.length - 3)
                 root.loadMore();
-        } else if (subTab === 1 && cursor >= 0 && cursor < releasesGrid.count) {
+        } else if (subTab === tabScFeed && cursor >= 0 && cursor < scFeedList.count) {
+            scFeedList.positionViewAtIndex(cursor, ListView.Contain);
+        } else if (subTab === tabReleases && cursor >= 0 && cursor < releasesGrid.count) {
             releasesGrid.positionViewAtIndex(cursor, GridView.Contain);
-        } else if (subTab === 2 && cursor >= 0 && cursor < relatedGrid.count) {
+        } else if (subTab === tabRelated && cursor >= 0 && cursor < relatedGrid.count) {
             relatedGrid.positionViewAtIndex(cursor, GridView.Contain);
         }
     }
 
     function currentScrollOffset() {
-        if (subTab === 0) return Math.max(0, tracksList.contentY - tracksList.originY);
-        if (subTab === 1) return Math.max(0, releasesGrid.contentY - releasesGrid.originY);
+        if (subTab === tabTracks) return Math.max(0, tracksList.contentY - tracksList.originY);
+        if (subTab === tabScFeed) return Math.max(0, scFeedList.contentY - scFeedList.originY);
+        if (subTab === tabReleases) return Math.max(0, releasesGrid.contentY - releasesGrid.originY);
         return Math.max(0, relatedGrid.contentY - relatedGrid.originY);
     }
 
-    function restoreScrollOffset(offset) {
-        const y = Math.max(0, offset || 0);
-        Qt.callLater(() => {
-            if (subTab === 0) tracksList.contentY = tracksList.originY + Math.min(y, Math.max(0, tracksList.contentHeight - tracksList.height));
-            else if (subTab === 1) releasesGrid.contentY = releasesGrid.originY + Math.min(y, Math.max(0, releasesGrid.contentHeight - releasesGrid.height));
-            else relatedGrid.contentY = relatedGrid.originY + Math.min(y, Math.max(0, relatedGrid.contentHeight - relatedGrid.height));
-        });
+    function applyPendingScroll() {
+        if (pendingScrollOffset < 0)
+            return;
+        const view = subTab === tabTracks ? tracksList
+            : subTab === tabScFeed ? scFeedList
+            : subTab === tabReleases ? releasesGrid
+            : relatedGrid;
+        if (!view || view.count <= 0 || view.height <= 0)
+            return;
+        const maxOff = Math.max(0, view.contentHeight - view.height);
+        view.contentY = view.originY + Math.min(pendingScrollOffset, maxOff);
+        pendingScrollOffset = -1;
     }
 
+    function restoreScrollOffset(offset) {
+        pendingScrollOffset = Math.max(0, offset || 0);
+        Qt.callLater(applyPendingScroll);
+    }
+
+    onProfileChanged: releaseKindFilter = "all"
     onAvatarUrlChanged: if (avatarUrl) Art.fetch(avatarUrl)
     onBannerUrlChanged: if (bannerUrl) Art.fetch(bannerUrl)
     Component.onCompleted: {
@@ -95,7 +217,6 @@ Item {
         width: parent.width
         spacing: root.compact ? 8 : 10
 
-        // Skeleton while initial artist profile loads
         TmusSkeleton {
             visible: !root.profile && root.loading
             width: parent.width
@@ -104,7 +225,6 @@ Item {
             reducedMotion: root.reducedMotion
         }
 
-        // Error state when no profile loaded
         Item {
             visible: !root.profile && !root.loading && root.errorText.length > 0
             width: parent.width
@@ -162,7 +282,7 @@ Item {
             }
         }
 
-        // Artist Hero Header (ambient wash + circular avatar + action pills)
+        // Artist Hero Header
         ClippingRectangle {
             id: heroCard
 
@@ -172,7 +292,6 @@ Item {
             radius: 12
             color: Qt.alpha(Theme.surface, 0.92)
 
-            // Subtle banner texture underneath ambient gradient when available
             Image {
                 anchors.fill: parent
                 visible: root.bannerUrl.length > 0
@@ -185,7 +304,6 @@ Item {
                 }
             }
 
-            // Ambient soft gradient wash from Theme.accent
             Rectangle {
                 anchors.fill: parent
                 gradient: Gradient {
@@ -196,7 +314,6 @@ Item {
                 }
             }
 
-            // Top-lit optical hairline border
             Rectangle {
                 anchors.fill: parent
                 radius: heroCard.radius
@@ -205,7 +322,6 @@ Item {
                 border.color: Qt.alpha(Theme.text, 0.10)
             }
 
-            // Circular Artist Avatar
             ClippingRectangle {
                 id: heroAvatar
 
@@ -249,7 +365,6 @@ Item {
                 }
             }
 
-            // Identity + Stats + Primary Action Pills
             Column {
                 anchors.left: heroAvatar.right
                 anchors.leftMargin: root.compact ? 12 : 16
@@ -304,14 +419,13 @@ Item {
                     elide: Text.ElideRight
                 }
 
-                // Action Pills: Play All | Radio | Shuffle
+                // Action Pills: Play All | Radio | Shuffle | On SC/YTM ↗ | Copy Link
                 Row {
                     spacing: 6
 
-                    // Primary CTA: Play All
                     Rectangle {
                         height: root.compact ? 26 : 29
-                        width: playAllRow.implicitWidth + 20
+                        width: playAllRow.implicitWidth + 22
                         radius: height / 2
                         color: playAllMouse.pressed
                             ? Qt.darker(Theme.accent, 1.15)
@@ -322,7 +436,7 @@ Item {
                         Row {
                             id: playAllRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 6
 
                             Icon {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -352,107 +466,83 @@ Item {
                         }
                     }
 
-                    // Radio Pill
+                    TmusHeroPill {
+                        icon: "radio"
+                        label: "Radio"
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        onClicked: root.startRadio()
+                    }
+
+                    TmusHeroPill {
+                        icon: "shuffle"
+                        label: root.compact ? "" : "Shuffle"
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        onClicked: root.playAll(true)
+                    }
+
+                    // Cross-provider Bridge Pill ("On SC ↗" / "On YTM ↗")
                     Rectangle {
-                        height: root.compact ? 26 : 29
-                        width: radioRow.implicitWidth + 18
+                        visible: root.artistProvider.length > 0 && !root.compact
+                        height: 29
+                        width: bridgeRow.implicitWidth + 18
                         radius: height / 2
-                        color: Qt.alpha(Theme.text, radioBtnMouse.pressed ? 0.18 : radioBtnMouse.containsMouse ? 0.14 : 0.08)
+                        color: Qt.alpha(Theme.bg, bridgeMouse.containsMouse ? 0.80 : 0.56)
                         border.width: 1
-                        border.color: Qt.alpha(Theme.text, 0.10)
-                        scale: radioBtnMouse.pressed && !root.reducedMotion ? 0.97 : 1
+                        border.color: Qt.alpha(root.otherProviderColor, bridgeMouse.containsMouse ? 0.72 : 0.45)
+                        scale: bridgeMouse.pressed && !root.reducedMotion ? 0.97 : 1
                         Behavior on scale { NumberAnimation { duration: 90 } }
 
                         Row {
-                            id: radioRow
+                            id: bridgeRow
                             anchors.centerIn: parent
-                            spacing: 4
+                            spacing: 5
 
-                            Icon {
+                            Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: "radio"
-                                font.pixelSize: 15
-                                color: Theme.text
+                                width: 6
+                                height: 6
+                                radius: 3
+                                color: root.otherProviderColor
                             }
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: "Radio"
+                                text: root.otherProviderTag
                                 font.pixelSize: 11
-                                font.weight: Font.Medium
-                                color: Theme.text
+                                font.weight: Font.DemiBold
+                                color: root.otherProviderColor
                             }
                         }
 
                         MouseArea {
-                            id: radioBtnMouse
+                            id: bridgeMouse
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 Sfx.tap("click");
-                                root.startRadio();
+                                root.crossProviderClicked();
                             }
                         }
                     }
 
-                    // Shuffle Pill
-                    Rectangle {
-                        height: root.compact ? 26 : 29
-                        width: shuffleRow.implicitWidth + 18
-                        radius: height / 2
-                        color: Qt.alpha(Theme.text, shuffleMouse.pressed ? 0.18 : shuffleMouse.containsMouse ? 0.14 : 0.08)
-                        border.width: 1
-                        border.color: Qt.alpha(Theme.text, 0.10)
-                        scale: shuffleMouse.pressed && !root.reducedMotion ? 0.97 : 1
-                        Behavior on scale { NumberAnimation { duration: 90 } }
-
-                        Row {
-                            id: shuffleRow
-                            anchors.centerIn: parent
-                            spacing: 4
-
-                            Icon {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "shuffle"
-                                font.pixelSize: 15
-                                color: Theme.text
-                            }
-
-                            Label {
-                                visible: !root.compact
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Shuffle"
-                                font.pixelSize: 11
-                                font.weight: Font.Medium
-                                color: Theme.text
-                            }
-                        }
-
-                        MouseArea {
-                            id: shuffleMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                Sfx.tap("click");
-                                root.playAll(true);
-                            }
-                        }
+                    // Copy shareable YTM / SC link button
+                    TmusHeroPill {
+                        icon: "link"
+                        label: ""
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        onClicked: root.copyLinkClicked()
                     }
                 }
             }
         }
 
-        // Segmented Sub-Tab Bar (Top Tracks | Releases | Related) with sliding indicator
+        // Provider-Adaptive Segmented Sub-Tab Bar (3 tabs YTM, 4 tabs SoundCloud)
         Rectangle {
             id: subTabBar
-
-            readonly property var tabs: [
-                { label: "Top Tracks", count: root.topTracks.length + (root.hasMoreTracks ? "+" : "") },
-                { label: "Releases", count: String(root.releases.length) },
-                { label: "Related", count: String(root.relatedArtists.length) }
-            ]
 
             visible: !!root.profile
             width: parent.width
@@ -465,9 +555,9 @@ Item {
             Rectangle {
                 id: subTabPill
 
-                readonly property real segW: (subTabBar.width - 6) / 3
+                readonly property real segW: (subTabBar.width - 6) / Math.max(1, root.tabCount)
 
-                x: 3 + root.subTab * segW
+                x: 3 + Math.min(root.subTab, root.tabCount - 1) * segW
                 y: 3
                 width: segW
                 height: subTabBar.height - 6
@@ -484,6 +574,14 @@ Item {
                         easing.bezierCurve: Theme.standard
                     }
                 }
+                Behavior on width {
+                    enabled: !root.reducedMotion
+                    NumberAnimation {
+                        duration: 180
+                        easing.type: Easing.BezierSpline
+                        easing.bezierCurve: Theme.standard
+                    }
+                }
             }
 
             Row {
@@ -491,19 +589,19 @@ Item {
                 anchors.margins: 3
 
                 Repeater {
-                    model: subTabBar.tabs
+                    model: root.tabModel
 
                     Item {
                         required property var modelData
                         required property int index
                         readonly property bool active: index === root.subTab
 
-                        width: (subTabBar.width - 6) / 3
+                        width: (subTabBar.width - 6) / Math.max(1, root.tabCount)
                         height: parent.height
 
                         Row {
                             anchors.centerIn: parent
-                            spacing: 6
+                            spacing: 5
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -514,6 +612,7 @@ Item {
                             }
 
                             Rectangle {
+                                visible: modelData.count && modelData.count.length > 0
                                 anchors.verticalCenter: parent.verticalCenter
                                 height: 16
                                 width: tabCountLbl.implicitWidth + 8
@@ -552,20 +651,19 @@ Item {
             width: parent.width
             height: root.listHeight
 
-            // TAB 0: Top Tracks
+            // TAB: Top Tracks
             Item {
                 anchors.fill: parent
-                visible: root.subTab === 0
+                visible: root.subTab === root.tabTracks
 
                 Label {
                     anchors.centerIn: parent
-                    visible: root.topTracks.length === 0
-                    text: "No top tracks found"
+                    visible: root.displayedTopTracks.length === 0
+                    text: root.localFilterOpen && root.localFilterText.trim().length > 0 ? "No matching tracks" : "No top tracks found"
                     font.pixelSize: 13
                     color: Theme.subtext
                 }
 
-                // Scroll edge hairlines
                 Rectangle {
                     anchors.top: parent.top
                     width: parent.width
@@ -593,11 +691,13 @@ Item {
                     clip: true
                     spacing: 2
                     boundsBehavior: Flickable.StopAtBounds
-                    model: root.topTracks.length
+                    model: root.displayedTopTracks.length
+                    onCountChanged: root.applyPendingScroll()
+                    onHeightChanged: root.applyPendingScroll()
                     onAtYEndChanged: {
-                        if (atYEnd && root.visible && count > 0 && root.hasMoreTracks && !root.loading && !root.loadingMore) {
+                        if (atYEnd && root.visible && count > 0 && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore) {
                             Qt.callLater(() => {
-                                if (tracksList.atYEnd && root.visible && tracksList.count > 0 && root.hasMoreTracks && !root.loading && !root.loadingMore)
+                                if (tracksList.atYEnd && root.visible && tracksList.count > 0 && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore)
                                     root.loadMore();
                             });
                         }
@@ -612,44 +712,49 @@ Item {
                         height: tracksList.height - 8
                         width: 6
                         policy: tracksList.contentHeight > tracksList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                        opacity: hovered || pressed || tracksList.moving ? 1 : 0.35
+                        opacity: hovered || pressed || tracksList.moving ? 0.72 : 0
                         Behavior on opacity { NumberAnimation { duration: 150 } }
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
                             radius: 2
-                            color: trackBar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, trackBar.hovered ? 0.7 : 0.42)
+                            color: trackBar.pressed ? Theme.accent : Qt.alpha(Theme.subtext, trackBar.hovered ? 0.75 : 0.48)
                         }
                     }
 
                     delegate: TmusTrackRow {
                         required property int index
-                        readonly property var tr: root.topTracks[index] ?? ({})
+                        readonly property var rowObj: root.displayedTopTracks[index] ?? ({ track: ({}), origIndex: index })
+                        readonly property var tr: rowObj.track
                         readonly property string tKey: Tmus.keyOf(tr?.id)
+                        readonly property bool hasCollab: tr?.artist_refs && tr.artist_refs.length > 1
 
                         width: tracksList.width
                         rowHeight: root.compact ? 46 : 52
                         numberWidth: root.numberWidth
                         entry: tr
-                        rowIndex: index
-                        selected: root.subTab === 0 && index === root.cursor
+                        rowIndex: rowObj.origIndex
+                        selected: root.subTab === root.tabTracks && index === root.cursor
                         playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
                         isPlayingAudio: root.isPlayingAudio
                         compact: root.compact
                         reducedMotion: root.reducedMotion
                         rateable: true
                         showProviderBadge: false
-                        showArtistAction: false
-                        subtitleOverride: tr.album && tr.album.length > 0 ? tr.album : ""
+                        showArtistAction: hasCollab
+                        subtitleOverride: (!hasCollab && tr.album && tr.album.length > 0) ? tr.album : ""
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                         onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
-                        onActivated: root.trackActivated(index)
+                        onActivated: root.trackActivated(rowObj.origIndex)
+                        onArtistClicked: root.trackArtist(tr)
+                        onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
+                        onQueueNextClicked: root.trackQueueNext(tr)
                         onRadioClicked: root.trackRadio(tr)
                         onLikeClicked: root.trackLike(tr)
                         onContextMenuRequested: (lx, ly) => {
                             const p = mapToItem(root, lx, ly);
-                            root.trackContextMenu(tr, index, p.x, p.y);
+                            root.trackContextMenu(tr, rowObj.origIndex, p.x, p.y);
                         }
                     }
 
@@ -668,168 +773,356 @@ Item {
                 }
             }
 
-            // TAB 1: Releases (Albums / Singles / EPs / Playlists) — 2-col Bento Grid
-            Item {
+            // TAB: SoundCloud Reposts & Likes
+            Column {
                 anchors.fill: parent
-                visible: root.subTab === 1
+                visible: root.isSoundCloud && root.subTab === root.tabScFeed
+                spacing: 6
 
-                Label {
-                    anchors.centerIn: parent
-                    visible: root.releases.length === 0
-                    text: "No releases found"
-                    font.pixelSize: 13
-                    color: Theme.subtext
-                }
+                // Compact Reposts | Likes toggle bar
+                Row {
+                    spacing: 6
 
-                GridView {
-                    id: releasesGrid
-
-                    anchors.fill: parent
-                    anchors.rightMargin: 8
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    cellWidth: Math.floor(width / root.gridColumns)
-                    cellHeight: root.compact ? 66 : 74
-                    model: root.releases.length
-
-                    delegate: Item {
-                        id: relCell
-
-                        required property int index
-                        readonly property var rel: root.releases[index] ?? ({})
-                        readonly property bool selected: root.subTab === 1 && index === root.cursor
-                        readonly property string artUrl: rel.art_url ?? ""
-                        readonly property string kindText: {
-                            const k = (rel.kind ?? "album").toString().toLowerCase();
-                            if (k === "ep") return "EP";
-                            return k.charAt(0).toUpperCase() + k.slice(1);
-                        }
-                        readonly property string metaText: {
-                            const parts = [kindText];
-                            if (rel.year) parts.push(String(rel.year));
-                            if (rel.track_count) parts.push(rel.track_count + " tracks");
-                            else if (rel.subtitle && rel.subtitle.length > 0 && !rel.year) parts.push(rel.subtitle);
-                            return parts.join(" · ");
-                        }
-
-                        width: releasesGrid.cellWidth
-                        height: releasesGrid.cellHeight
-
-                        Component.onCompleted: if (artUrl) Art.fetch(artUrl)
-                        onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
+                    Repeater {
+                        model: [
+                            { kind: "reposts", icon: "repeat", label: "Reposts" },
+                            { kind: "likes", icon: "favorite", label: "Likes" }
+                        ]
 
                         Rectangle {
-                            anchors.fill: parent
-                            anchors.margins: 3
-                            radius: 10
-                            color: relCell.selected
-                                ? Qt.alpha(Theme.accent, 0.16)
-                                : Qt.alpha(Theme.surface, relMouse.containsMouse ? 0.92 : 0.72)
-                            border.width: relCell.selected ? 1.5 : 1
-                            border.color: relCell.selected
-                                ? Theme.accent
-                                : Qt.alpha(Theme.text, relMouse.containsMouse ? 0.14 : 0.07)
-                            scale: relMouse.pressed && !root.reducedMotion ? 0.985 : 1
-                            Behavior on scale { NumberAnimation { duration: 90 } }
-                            Behavior on color { ColorAnimation { duration: 140 } }
+                            required property var modelData
+                            readonly property bool active: root.scFeedKind === modelData.kind
 
-                            ClippingRectangle {
-                                id: relArt
-                                x: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: root.compact ? 42 : 48
-                                height: width
-                                radius: 6
-                                color: Qt.alpha(Theme.text, 0.06)
+                            height: 24
+                            width: scChipRow.implicitWidth + 16
+                            radius: 7
+                            color: active ? Qt.alpha("#ff8533", 0.20) : Qt.alpha(Theme.text, scChipMouse.containsMouse ? 0.10 : 0.05)
+                            border.width: 1
+                            border.color: active ? Qt.alpha("#ff8533", 0.50) : Qt.alpha(Theme.text, 0.08)
+
+                            Row {
+                                id: scChipRow
+                                anchors.centerIn: parent
+                                spacing: 5
 
                                 Icon {
-                                    anchors.centerIn: parent
-                                    visible: relImg.status !== Image.Ready
-                                    text: "album"
-                                    font.pixelSize: 20
-                                    color: Qt.alpha(Theme.subtext, 0.5)
-                                }
-
-                                Image {
-                                    id: relImg
-                                    anchors.fill: parent
-                                    source: Art.local(relCell.artUrl)
-                                    sourceSize.width: 112
-                                    sourceSize.height: 112
-                                    fillMode: Image.PreserveAspectCrop
-                                    opacity: status === Image.Ready ? 1 : 0
-                                    Behavior on opacity {
-                                        enabled: !root.reducedMotion
-                                        NumberAnimation { duration: 160 }
-                                    }
-                                }
-
-                                Rectangle {
-                                    anchors.fill: parent
-                                    radius: relArt.radius
-                                    color: "transparent"
-                                    border.width: 1
-                                    border.color: Qt.alpha(Theme.text, 0.10)
-                                }
-                            }
-
-                            Column {
-                                anchors.left: relArt.right
-                                anchors.leftMargin: 10
-                                anchors.right: relChev.left
-                                anchors.rightMargin: 6
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 2
-
-                                Label {
-                                    width: parent.width
-                                    text: relCell.rel.title ?? ""
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.icon
                                     font.pixelSize: 13
-                                    font.weight: Font.DemiBold
-                                    color: relCell.selected ? Theme.accent : Theme.text
-                                    elide: Text.ElideRight
+                                    fill: active ? 1 : 0
+                                    color: active ? "#ff8533" : Theme.subtext
                                 }
 
                                 Label {
-                                    width: parent.width
-                                    text: relCell.metaText
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.label
                                     font.pixelSize: 11
-                                    font.weight: Font.Normal
-                                    color: Theme.subtext
-                                    elide: Text.ElideRight
+                                    font.weight: active ? Font.DemiBold : Font.Medium
+                                    color: active ? "#ff8533" : Theme.subtext
                                 }
                             }
 
-                            Icon {
-                                id: relChev
-                                anchors.right: parent.right
-                                anchors.rightMargin: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "chevron_right"
-                                font.pixelSize: 17
-                                color: relCell.selected ? Theme.accent : Qt.alpha(Theme.subtext, 0.6)
+                            MouseArea {
+                                id: scChipMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.scFeedKindSelected(modelData.kind);
+                                }
                             }
                         }
+                    }
+                }
 
-                        MouseArea {
-                            id: relMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onPositionChanged: mouse => root.rowHovered(relMouse, mouse.x, mouse.y, index)
-                            onClicked: {
-                                Sfx.tap("click");
-                                root.releaseActivated(relCell.rel);
+                Item {
+                    width: parent.width
+                    height: Math.max(80, root.listHeight - 30)
+
+                    TmusSkeleton {
+                        visible: root.scFeedLoading && root.scFeedTracks.length === 0
+                        width: parent.width
+                        mode: "tracks"
+                        rowCount: 4
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                    }
+
+                    Label {
+                        anchors.centerIn: parent
+                        visible: !root.scFeedLoading && root.scFeedTracks.length === 0
+                        text: root.scFeedError.length > 0 ? root.scFeedError : ("No " + root.scFeedKind + " found")
+                        font.pixelSize: 13
+                        color: root.scFeedError.length > 0 ? Theme.urgent : Theme.subtext
+                    }
+
+                    ListView {
+                        id: scFeedList
+
+                        anchors.fill: parent
+                        anchors.rightMargin: 8
+                        visible: root.scFeedTracks.length > 0
+                        clip: true
+                        spacing: 2
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: root.scFeedTracks.length
+                        onCountChanged: root.applyPendingScroll()
+
+                        delegate: TmusTrackRow {
+                            required property int index
+                            readonly property var tr: root.scFeedTracks[index] ?? ({})
+                            readonly property string tKey: Tmus.keyOf(tr?.id)
+
+                            width: scFeedList.width
+                            rowHeight: root.compact ? 46 : 52
+                            numberWidth: root.numberWidth
+                            entry: tr
+                            rowIndex: index
+                            selected: root.subTab === root.tabScFeed && index === root.cursor
+                            playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
+                            isPlayingAudio: root.isPlayingAudio
+                            compact: root.compact
+                            reducedMotion: root.reducedMotion
+                            rateable: true
+                            showProviderBadge: false
+                            showArtistAction: true
+                            badgeGlyph: root.scFeedKind === "likes" ? "favorite" : "repeat"
+                            badgeGlyphColor: "#ff8533"
+                            rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
+
+                            onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                            onActivated: root.feedTrackActivated(index)
+                            onArtistClicked: root.trackArtist(tr)
+                            onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
+                            onQueueNextClicked: root.trackQueueNext(tr)
+                            onRadioClicked: root.trackRadio(tr)
+                            onLikeClicked: root.trackLike(tr)
+                            onContextMenuRequested: (lx, ly) => {
+                                const p = mapToItem(root, lx, ly);
+                                root.trackContextMenu(tr, index, p.x, p.y);
                             }
                         }
                     }
                 }
             }
 
-            // TAB 2: Related Artists — 2-col Circular Avatar Grid
+            // TAB: Releases (Albums / Singles / EPs / Playlists) + Kind Filter Chips
+            Column {
+                anchors.fill: parent
+                visible: root.subTab === root.tabReleases
+                spacing: 6
+
+                // Kind filter chips when >6 releases & mixed kinds
+                Row {
+                    visible: root.showReleaseFilters
+                    spacing: 6
+
+                    Repeater {
+                        model: [
+                            { id: "all", label: "All" },
+                            { id: "album", label: "Albums" },
+                            { id: "single", label: "Singles & EPs" },
+                            { id: "playlist", label: "Playlists" }
+                        ]
+
+                        Rectangle {
+                            required property var modelData
+                            readonly property bool active: root.releaseKindFilter === modelData.id
+
+                            height: 22
+                            width: rfLbl.implicitWidth + 14
+                            radius: 6
+                            color: active ? Qt.alpha(Theme.accent, 0.18) : Qt.alpha(Theme.text, rfMouse.containsMouse ? 0.10 : 0.05)
+                            border.width: 1
+                            border.color: active ? Qt.alpha(Theme.accent, 0.42) : Qt.alpha(Theme.text, 0.07)
+
+                            Label {
+                                id: rfLbl
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                font.pixelSize: 10
+                                font.weight: active ? Font.DemiBold : Font.Medium
+                                color: active ? Theme.accent : Theme.subtext
+                            }
+
+                            MouseArea {
+                                id: rfMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.releaseKindFilter = modelData.id;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width
+                    height: root.showReleaseFilters ? Math.max(80, root.listHeight - 28) : root.listHeight
+
+                    Label {
+                        anchors.centerIn: parent
+                        visible: root.filteredReleases.length === 0
+                        text: "No releases found"
+                        font.pixelSize: 13
+                        color: Theme.subtext
+                    }
+
+                    GridView {
+                        id: releasesGrid
+
+                        anchors.fill: parent
+                        anchors.rightMargin: 8
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        cellWidth: Math.floor(width / root.gridColumns)
+                        cellHeight: root.compact ? 66 : 74
+                        model: root.filteredReleases.length
+                        onCountChanged: root.applyPendingScroll()
+
+                        delegate: Item {
+                            id: relCell
+
+                            required property int index
+                            readonly property var rel: root.filteredReleases[index] ?? ({})
+                            readonly property bool selected: root.subTab === root.tabReleases && index === root.cursor
+                            readonly property string artUrl: rel.art_url ?? ""
+                            readonly property string kindText: {
+                                const k = (rel.kind ?? "album").toString().toLowerCase();
+                                if (k === "ep") return "EP";
+                                return k.charAt(0).toUpperCase() + k.slice(1);
+                            }
+                            readonly property string metaText: {
+                                const parts = [kindText];
+                                if (rel.year) parts.push(String(rel.year));
+                                if (rel.track_count) parts.push(rel.track_count + " tracks");
+                                else if (rel.subtitle && rel.subtitle.length > 0 && !rel.year) parts.push(rel.subtitle);
+                                return parts.join(" · ");
+                            }
+
+                            width: releasesGrid.cellWidth
+                            height: releasesGrid.cellHeight
+
+                            Component.onCompleted: if (artUrl) Art.fetch(artUrl)
+                            onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: 3
+                                radius: 10
+                                color: relCell.selected
+                                    ? Qt.alpha(Theme.accent, 0.16)
+                                    : Qt.alpha(Theme.surface, relMouse.containsMouse ? 0.92 : 0.72)
+                                border.width: relCell.selected ? 1.5 : 1
+                                border.color: relCell.selected
+                                    ? Theme.accent
+                                    : Qt.alpha(Theme.text, relMouse.containsMouse ? 0.14 : 0.07)
+                                scale: relMouse.pressed && !root.reducedMotion ? 0.985 : 1
+                                Behavior on scale { NumberAnimation { duration: 90 } }
+                                Behavior on color { ColorAnimation { duration: 140 } }
+
+                                ClippingRectangle {
+                                    id: relArt
+                                    x: 8
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: root.compact ? 42 : 48
+                                    height: width
+                                    radius: 6
+                                    color: Qt.alpha(Theme.text, 0.06)
+
+                                    Icon {
+                                        anchors.centerIn: parent
+                                        visible: relImg.status !== Image.Ready
+                                        text: "album"
+                                        font.pixelSize: 20
+                                        color: Qt.alpha(Theme.subtext, 0.5)
+                                    }
+
+                                    Image {
+                                        id: relImg
+                                        anchors.fill: parent
+                                        source: Art.local(relCell.artUrl)
+                                        sourceSize.width: 112
+                                        sourceSize.height: 112
+                                        fillMode: Image.PreserveAspectCrop
+                                        opacity: status === Image.Ready ? 1 : 0
+                                        Behavior on opacity {
+                                            enabled: !root.reducedMotion
+                                            NumberAnimation { duration: 160 }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        radius: relArt.radius
+                                        color: "transparent"
+                                        border.width: 1
+                                        border.color: Qt.alpha(Theme.text, 0.10)
+                                    }
+                                }
+
+                                Column {
+                                    anchors.left: relArt.right
+                                    anchors.leftMargin: 10
+                                    anchors.right: relChev.left
+                                    anchors.rightMargin: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+
+                                    Label {
+                                        width: parent.width
+                                        text: relCell.rel.title ?? ""
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
+                                        color: relCell.selected ? Theme.accent : Theme.text
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        width: parent.width
+                                        text: relCell.metaText
+                                        font.pixelSize: 11
+                                        font.weight: Font.Normal
+                                        color: Theme.subtext
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Icon {
+                                    id: relChev
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 8
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "chevron_right"
+                                    font.pixelSize: 17
+                                    color: relCell.selected ? Theme.accent : Qt.alpha(Theme.subtext, 0.6)
+                                }
+                            }
+
+                            MouseArea {
+                                id: relMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onPositionChanged: mouse => root.rowHovered(relMouse, mouse.x, mouse.y, index)
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    root.releaseActivated(relCell.rel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB: Related Artists
             Item {
                 anchors.fill: parent
-                visible: root.subTab === 2
+                visible: root.subTab === root.tabRelated
 
                 Label {
                     anchors.centerIn: parent
@@ -849,13 +1142,14 @@ Item {
                     cellWidth: Math.floor(width / root.gridColumns)
                     cellHeight: root.compact ? 58 : 64
                     model: root.relatedArtists.length
+                    onCountChanged: root.applyPendingScroll()
 
                     delegate: Item {
                         id: simCell
 
                         required property int index
                         readonly property var sim: root.relatedArtists[index] ?? ({})
-                        readonly property bool selected: root.subTab === 2 && index === root.cursor
+                        readonly property bool selected: root.subTab === root.tabRelated && index === root.cursor
                         readonly property string artUrl: sim.art_url ?? ""
 
                         width: relatedGrid.cellWidth
@@ -938,7 +1232,7 @@ Item {
                                 Label {
                                     visible: text.length > 0
                                     width: parent.width
-                                    text: simCell.sim.subtitle ?? "Artist"
+                                    text: String(simCell.sim.subtitle ?? "Artist").replace(/^Artist\s*[•·\-]\s*/i, "")
                                     font.pixelSize: 11
                                     font.weight: Font.Normal
                                     color: Theme.subtext

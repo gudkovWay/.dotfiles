@@ -7,7 +7,8 @@ import qs.services
 Item {
     id: root
 
-    property var artists: [] // [{ provider, id, name, art_url, subtitle }]
+    property var artists: [] // [{ provider, id, name, art_url, subtitle }] or [{ artist: ArtistSummary, reason }]
+    property string headerTitle: "ARTISTS"
     property bool focusedZone: false
     property int cursor: 0
     property bool compact: false
@@ -17,6 +18,15 @@ Item {
     signal cursorHovered(int index)
 
     readonly property bool hasArtists: artists && artists.length > 0
+
+    function cleanSubtitle(raw, provTag) {
+        let s = String(raw ?? "").trim();
+        // Strip redundant "Artist • " / "Artist · " prefix inside an already-labeled Artists strip
+        s = s.replace(/^Artist\s*[•·\-]\s*/i, "").trim();
+        if (s.length > 0)
+            return s;
+        return provTag.length > 0 ? (provTag + " Artist") : "Artist";
+    }
 
     implicitHeight: hasArtists ? col.implicitHeight : 0
     visible: hasArtists
@@ -39,10 +49,10 @@ Item {
         // Quiet uppercase tracked section header
         Row {
             width: parent.width
-            spacing: 6
+            spacing: 8
 
             Label {
-                text: "ARTISTS · " + (root.artists ? root.artists.length : 0)
+                text: root.headerTitle + " · " + (root.artists ? root.artists.length : 0)
                 font.pixelSize: 10
                 font.weight: Font.DemiBold
                 font.letterSpacing: 0.9
@@ -52,7 +62,7 @@ Item {
 
             Label {
                 visible: root.focusedZone && !root.compact
-                text: "←/→ select · Enter profile"
+                text: "←/→ select · Enter / Ctrl+L profile"
                 font.pixelSize: 10
                 font.weight: Font.Normal
                 color: Qt.alpha(Theme.subtext, 0.72)
@@ -75,7 +85,9 @@ Item {
                 id: card
 
                 required property int index
-                readonly property var artist: root.artists[index] ?? ({})
+                readonly property var rawItem: root.artists[index] ?? ({})
+                readonly property var artist: rawItem.artist ? rawItem.artist : rawItem
+                readonly property string reason: rawItem.reason ?? ""
                 readonly property bool selected: root.focusedZone && index === root.cursor
                 readonly property string artUrl: artist.art_url ?? ""
                 readonly property string prov: artist.provider ?? artist.id?.provider ?? ""
@@ -180,9 +192,9 @@ Item {
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: Math.max(0, parent.width - (card.provTag.length > 0 ? 11 : 0))
-                                text: card.artist.subtitle && card.artist.subtitle.length > 0
-                                    ? card.artist.subtitle
-                                    : (card.provTag.length > 0 ? card.provTag + " Artist" : "Artist")
+                                text: card.reason.length > 0
+                                    ? card.reason
+                                    : root.cleanSubtitle(card.artist.subtitle, card.provTag)
                                 font.pixelSize: 11
                                 font.weight: Font.Normal
                                 color: Theme.subtext

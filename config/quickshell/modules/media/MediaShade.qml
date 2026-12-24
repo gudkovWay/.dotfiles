@@ -139,8 +139,11 @@ Scope {
             dropLoader.item?.hide();
             return;
         }
-        if (tabName !== "queue" || !root.hasPreservedSession())
+        if (tabName !== "queue") {
             Tmus.tab = tabName;
+        } else if (!root.hasPreservedSession() && Tmus.tab !== "foryou" && Tmus.tab !== "library" && Tmus.tab !== "queue") {
+            Tmus.tab = "queue";
+        }
         root.sync();
         root.queue = true;
         if (!root.dropOpen)
@@ -183,6 +186,9 @@ Scope {
         function queue(): void {
             root.openListTab("queue");
         }
+        function foryou(): void {
+            root.openListTab("foryou");
+        }
         function library(): void {
             root.openListTab("library");
         }
@@ -194,6 +200,9 @@ Scope {
                 title: root.player?.trackTitle ?? "", tab: Tmus.tab,
                 query: Tmus.query, savedSearchText: Tmus.savedSearchText,
                 searchLoading: Tmus.searchLoading,
+                shuffle: Tmus.shuffle, loopMode: Tmus.loopMode,
+                recommendCount: Tmus.recommendFeed?.personal_mix?.length ?? 0,
+                homeShelves: Tmus.homeShelves ? Tmus.homeShelves.length : 0,
                 viewDepth: Tmus.savedViewStack ? Tmus.savedViewStack.length : 0,
                 queueIndex: Tmus.queueIndex,
                 queueRows: Tmus.queue.length, libraryRows: Tmus.library.length,
@@ -392,6 +401,9 @@ Scope {
                         else if (root.canLikeSpotify)
                             SpotifyLike.toggle();
                     }
+                } else if (bare && (event.key === Qt.Key_Y || scan === 29) && root.isTmus && (Tmus.track || Tmus.trackId)) {
+                    if (!event.isAutoRepeat)
+                        Tmus.copyShareLink(Tmus.track || Tmus.trackId, "track");
                 } else {
                     return;
                 }
