@@ -79,8 +79,13 @@ Item {
             searchInput.selectAll();
     }
 
+    function blurSearch() {
+        searchInput.focus = false;
+    }
+
     function clearAndBlur() {
         searchInput.text = "";
+        searchInput.focus = false;
     }
 
     function resetArmedStates() {
@@ -706,7 +711,7 @@ Item {
                         cursorShape: Qt.PointingHandCursor
                         QQC.ToolTip.visible: containsMouse
                         QQC.ToolTip.delay: 450
-                        QQC.ToolTip.text: "Jump to playing track (G)"
+                        QQC.ToolTip.text: "Jump to playing track (Ctrl+G)"
                         onClicked: {
                             Sfx.tap("click");
                             root.jumpPlayingClicked();
@@ -855,7 +860,7 @@ Item {
 
                         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                             if (!event.isAutoRepeat) {
-                                if (ctrl && !alt && !meta)
+                                if (ctrl && !alt && !meta && !shift)
                                     root.quickPlayFirst();
                                 else if (!alt && !meta)
                                     root.commitSearch();
