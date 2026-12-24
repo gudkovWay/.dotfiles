@@ -353,7 +353,7 @@ Item {
 
             readonly property real prefixW: (glyphMark.visible ? glyphMark.width + 6 : 0) + (provBadge.visible ? provBadge.width + 6 : 0)
             readonly property real availW: Math.max(0, width - prefixW)
-            readonly property real artistBudget: metaSuffixLbl.visible
+            readonly property real artistBudget: (root.metaSuffix.length > 0 && !root.compact)
                 ? Math.max(Math.min(availW, 96), availW - Math.min(availW * 0.44, metaSuffixLbl.implicitWidth + 6))
                 : availW
             readonly property real artistUsedW: collabWrap.visible
