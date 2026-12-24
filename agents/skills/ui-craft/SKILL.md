@@ -1,6 +1,6 @@
 ---
 name: ui-craft
-description: Use for UI/UX architecture, visual redesigns, multi-state concept packs, motion & micro-interactions across Web, Desktop (Tern/stencil_ui/WGSL) and Android APK, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы и прошлые проекты"). Enforces DS-Strict defaults in work repos, interactive multi-state concept packs, workspace/media craft invariants, Design & Motion Wiki + on-demand Refero CLI, and the approved-cases loop.
+description: Use for UI/UX architecture, visual redesigns, interactive concept packs, motion & micro-interactions across Web, Desktop (Tern/stencil_ui/WGSL) and Android APK, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы и прошлые проекты"). Enforces DS-Strict defaults in work repos, Design & Motion Wiki + on-demand Refero CLI, and the approved-cases loop.
 ---
 
 # UI Craft · Design & Motion System
@@ -35,36 +35,33 @@ When the owner explicitly escalates visual quality — e.g. *"выглядит �
 For any non-trivial UI or motion change:
 
 1. **Anatomy & Surface Hierarchy:** Define canvas vs elevated surface vs interactive pill, concentric radii (`inner_r = outer_r - padding`), optical hairlines, and `tabular-nums` for all live metrics/timers/currency.
-2. **State Machine & Interruptibility:** List explicit states (idle, hover/focus, active/charging, in-flight, settled, error) and confirm mid-transition clicks/drags reverse smoothly without snapping or dead-locking.
+2. **State Machine & Interruptibility:** List explicit states (idle, hover/focus, active/charging, in-flight, settled, error) and confirm mid-transition clicks/drags reverse smoothly without snapping or dead-locking. Collapse/close animations must mirror open animations cleanly (never snap or vanish) and must not remount or flicker sibling media/canvas/PDF viewers on container resize.
 3. **Reduced Motion & Accessibility:** Always provide a clean `prefers-reduced-motion` (or Android `ANIMATOR_DURATION_SCALE == 0`) fallback and preserve keyboard/focus navigation and WCAG contrast.
 4. **Platform-Native Implementation:**
    - **Web:** compositor-only CSS/WAAPI (`transform`, `opacity`, `clip-path`, View Transitions); follow `frontend-design-flow.md` when in OMP.
    - **Tern Desktop (`stencil_ui`):** prefer existing `lib/effects` GPU shaders (`perimeter-gradient()`, `flux()`, `color-field()`, `omp-intro()`, `-stencil-text-effect`, `-stencil-follow`, `-stencil-island`) over ad-hoc hacks.
    - **Android APK:** respect API 31+ blur with fail-closed opaque fallback, `ACTION_SCREEN_OFF`/biometric teardown invariants, and battery-safe animator lifecycles.
-5. **Visual Proof:** Verify actual rendered states (desktop + narrow/mobile widths, dark/light if applicable) and visually inspect every captured PNG/GIF before sharing rather than trusting code inspection alone.
+5. **Visual Proof:** Verify actual rendered states (desktop + narrow/mobile widths, dark theme by default — light only if explicitly requested), confirm uniform sibling surface tokens and border-radius scale in DS-Strict repos, visually inspect every captured PNG (and key frames for GIFs) via `read_file` before sharing, and deliver captures as clickable `[name.png](file:///abs/path)` markdown links for Tern's lightbox (never auto-open via `tern open`).
+
+### Dense App Layout Principles
+
+- **Preserve signature product anchors:** Inspect live production CSS and existing components before cleanup; preserve or tastefully adapt beloved brand/anchor visuals instead of flattening everything into generic minimalism.
+- **Proportional split layouts & uniform sibling surfaces:** Keep secondary inspectors proportional to primary content, align paired peer cards to equal grid columns (`minmax(0, 1fr)`), and keep sibling cards inside a view consistent in surface tokens and border-radius scale.
+- **Explicit 1-click compact controls & non-occluding drawers:** Never hide core secondary actions behind double-click in collapsed rails/sidebars; give each action an explicit 1-click hit target and verify expanded drawers never occlude active media or toolbar controls.
 
 ---
 
-## Concept Pack Contract (Redesign Concepts)
+## Concept Pack Contract (Web / Dense App-Screen Redesign Concepts)
 
-When asked for redesign concepts of an application interface:
+Applies when explicitly asked for redesign concepts of a **Web or dense application screen** (not native WGSL shaders or Android Canvas):
 
-1. **Interactive HTML prototypes, never AI image mockups for dense UI:** Build real interactive HTML prototypes using the product's actual typography, dark/light palette, and tokens — never hallucinated text-garbled image-gen renders for dense app screens.
-2. **Full multi-state coverage (never one static frame):** Capture every meaningful state for each concept: default, expanded/collapsed panels, clean/empty or matched (`delta = 0`) vs anomaly/mismatch, tabs, modals/drawers, long-string overflow stress tests, and target responsive breakpoints (`1440`, `1280`, `1024`, `390`).
-3. **Motion & comparison proof:** Record animated GIFs (headless browser + `ffmpeg` with visible cursor and click ripple) demonstrating transitions/micro-interactions, plus side-by-side N-up comparison strips so variants can be evaluated in a single glance.
-4. **Explicit viewport labels & mandatory self-QA:** State exact CSS viewport dimensions on every capture. Visually inspect **every** rendered PNG/GIF yourself before showing the owner — catch header collisions, overlay/drawer occlusion of active controls, text clipping, and unintended scrollbars beforehand.
-5. **Real API fields only — zero hardcoded business alerts:** Never invent or hardcode entity-specific warnings, routing callouts, or highlight heuristics on the frontend (in concepts or production code); render strictly real API fields.
-6. **Break visual loops early:** If a redesign direction misses twice, stop shuffling the same boxes — run a structured multi-angle critique (operator task flow + visual craft + IA challenger) against real production code and screenshots before drawing the next round.
-
----
-
-## Workspace, Identity & Media Craft Invariants
-
-1. **Preserve signature product identity before minimalizing:** Inspect real production CSS and existing visual anchors first. Never blindly delete beloved product-signature anchor cards (e.g., styled cover cards with tilted method, brand, or file plates) during a cleanup pass — preserve or tastefully adapt their authentic styling while decluttering surrounding noise.
-2. **Split-workspace proportion & surface discipline:** Keep inspector/secondary sidebars balanced (`~28–32%` / `360–400px` ceiling on `1440px` desktop — never bloated to `37–54%`) with `0px` vertical scroll for primary verification data above the fold. Kill card-soup and cramped 2-up micro-cages inside narrow panels; prefer one unified focus surface + recessed hairline ledger (or at most two clean full-width bands).
-3. **Equal-width paired peer tiles:** Side-by-side peer entity/route link cards MUST use equal-width grids (`minmax(0, 1fr) minmax(0, 1fr)`) regardless of label or value length, with unmistakable link affordance, clean ellipsis, and full-value tooltip.
-4. **Zero-ambiguity compact / collapsed controls:** Never hide core secondary actions behind double-click when collapsing a sidebar or rail (e.g., previewing an item vs selecting items for a batch action). Give each action an explicit 1-click hit target (such as a split-slot rail with preview thumbnail + dedicated toggle/order slot) and verify expanded drawers never occlude active media or toolbar controls.
-5. **Media / video trim timeline craft:** Use edge-to-edge `object-cover` filmstrips (never `object-contain` black letterbox bars), keep active selected frames 100% crisp and untinted (dim **only** trimmed-out outer regions), use full-height solid tactile trim brackets with accessible hit targets (not hollow floating outlines), render a high-contrast playhead needle, and drop intermediate ruler ticks on mobile so labels never collide.
+1. **Interactive HTML prototypes with real tokens & dark-theme default:** Build real interactive HTML prototypes using the product's actual typography, design tokens, and dark theme by default (light only if explicitly requested) — never AI image-gen renders for dense text/data UI. Store concept artifacts in scratch paths (`<appDataDir>/brain/<conversation-id>/scratch/concepts/` in AGY, `.superpowers/assets/` in OMP — never tracked repo paths).
+2. **2-tier state & motion coverage:**
+   - **Exploration round (`N >= 3` directions):** Make every variant architecturally distinct (different layout/IA structure, never cosmetic reskins). Capture an N-up comparison strip + primary desktop viewport + the 2–3 states that actually differentiate the layouts (e.g., default, expanded/collapsed, empty vs anomaly/edge case).
+   - **Full concept pack (`1–3` shortlisted directions or explicit full-concept request):** Capture all relevant states (default, open/closed, empty vs edge/long-string stress, tabs/modals/drawers, and relevant responsive breakpoints) plus a short animated GIF/MP4 demonstrating real transitions/micro-interactions (visible cursor/ripple optional).
+3. **Explicit viewport, visual self-QA & lightbox delivery:** State exact CSS viewport dimensions on every capture. Visually inspect every rendered PNG (and start/mid/end keyframes for GIFs/MP4s) via `read_file` before presenting to catch header collisions, drawer occlusion, text clipping, or unintended scrollbars. Present all captures as clickable `[label.png](file:///abs/path)` markdown links for Tern's lightbox (never `tern open`).
+4. **Concept-to-Code Fidelity & DS-Strict Translation:** Render real API fields only — no unapproved controls or hardcoded business alerts. Implement only approved controls from the selected concept (no invented extra buttons or badges), and map every prototype color, surface, and border-radius to the repo's semantic tokens instead of copying standalone HTML hex/CSS into production.
+5. **Break visual loops early:** If a redesign direction misses twice, stop shuffling boxes — run a brief 3-angle critique (operator task flow, visual craft, IA challenger) via self-critique or 1 reviewer subagent against real production code/screenshots before drawing the next round (never spin up an unprompted `/swarm`).
 
 ---
 

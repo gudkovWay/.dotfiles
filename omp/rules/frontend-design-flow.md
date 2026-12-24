@@ -53,13 +53,11 @@ Cover every requested region. For tables, enumerate each column's real
 contents, primary/secondary hierarchy, grouping/order, widths/alignment,
 formatters, statuses, links/copy/actions, tooltips, overflow and mobile detail.
 Keep required information and API/permission/money semantics; inspect existing
-production CSS so beloved product-signature visual anchors (e.g., styled cover
-cards with method/brand/file plates) are preserved or tastefully adapted rather
-than stripped during cleanup. Legacy spacing, old cell composition and
-incomplete rollout are not preservation invariants. Name justified unchanged
-regions. Do not invent/remove domain columns simply to make the diff bigger,
-copy another screen's unrelated business fields, or hardcode entity-specific
-business alerts/warnings on the frontend — render strictly real API fields.
+production CSS so existing product-signature visual anchors are preserved or
+tastefully adapted rather than stripped during cleanup. Legacy spacing, old cell
+composition and incomplete rollout are not preservation invariants. Name
+justified unchanged regions. Do not invent/remove domain columns simply to make
+the diff bigger or copy another screen's unrelated business fields.
 
 Commit to a concrete visual/interaction delta for the requested scope before
 implementation. `TheTable` → `TheTableNext`, changing imports, token plumbing
@@ -83,20 +81,10 @@ complete. Review-only requests still stop at findings.
 
 ### Redesign concept packs (dense app UIs)
 
-When asked for redesign concepts of a dense web-app screen, follow
-`skill://ui-craft` (Concept Pack Contract & Workspace/Media Craft Invariants):
-build real interactive HTML prototypes using project tokens/fonts (never
-AI-generated static image mockups), capture all meaningful states (default,
-expanded/collapsed, clean/empty or `delta=0` vs anomaly, tabs, modals/drawers,
-long-string stress tests, and responsive breakpoints with explicit CSS viewport
-sizes), include animated GIFs for transitions/micro-interactions and
-side-by-side N-up comparison strips, and visually inspect every rendered frame
-before presenting. Keep split-workspace inspectors balanced (~28–32% desktop
-ceiling, equal-width `minmax(0, 1fr)` paired peer tiles, explicit 1-click
-collapsed-rail targets without double-click ambiguity). If a concept direction
-misses twice, stop shuffling boxes and run a structured multi-angle critique
-(operator flow, visual craft, IA challenger) against real code/screenshots
-before redrawing.
+When redesign concepts for a web-app screen are explicitly requested, follow
+`skill://ui-craft` (`Concept Pack Contract`) as the single source of truth. Per
+§3 below, apply its tiered multi-state/GIF scope only when redesign concepts
+are requested, never as an automatic tax on routine implementation.
 
 ## 2. Quality pass during implementation
 
