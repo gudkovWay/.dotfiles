@@ -15,7 +15,7 @@ Item {
     property bool reducedMotion: false
     property bool keyboardLocked: false
 
-    signal artistActivated(var artist)
+    signal artistActivated(var artist, int index)
     signal cursorHovered(Item item, real x, real y, int index)
 
     readonly property bool hasArtists: artists && artists.length > 0
@@ -25,6 +25,22 @@ Item {
     property bool _hoverUpdating: false
     property real _pendingScrollX: -1
     property real _scrollTargetX: 0
+    property string _lastFirstArtistKey: ""
+
+    function _firstArtistKey(list) {
+        if (!list || list.length === 0)
+            return "";
+        const raw = list[0] ?? ({});
+        const a = raw.artist ? raw.artist : raw;
+        return Tmus.keyOf(a?.id) || String(a?.id ?? "") || String(a?.name ?? "");
+    }
+
+    function resetScroll() {
+        railScrollAnim.stop();
+        _pendingScrollX = -1;
+        rail.contentX = rail.originX;
+        _scrollTargetX = rail.originX;
+    }
 
     function cleanSubtitle(raw, provTag) {
         let s = String(raw ?? "").trim();
@@ -36,8 +52,12 @@ Item {
     }
 
     function currentScrollX() {
-        if (_pendingScrollX >= 0 || rail.count <= 0 || rail.contentWidth <= 0)
+        if (_pendingScrollX >= 0)
+            return _pendingScrollX;
+        if (rail.count <= 0 || rail.contentWidth <= 0)
             return -1;
+        if (railScrollAnim.running)
+            return Math.max(0, _scrollTargetX - rail.originX);
         return Math.max(0, rail.contentX - rail.originX);
     }
 
@@ -66,6 +86,7 @@ Item {
     }
 
     function scrollRailTo(targetContentX) {
+        _pendingScrollX = -1;
         const maxX = Math.max(0, rail.contentWidth - rail.width);
         const clamped = Math.max(rail.originX, Math.min(rail.originX + maxX, targetContentX));
         _scrollTargetX = clamped;
@@ -82,6 +103,7 @@ Item {
     function scrollRailBy(deltaPx) {
         if (!railOverflow)
             return;
+        _pendingScrollX = -1;
         const base = railScrollAnim.running ? _scrollTargetX : rail.contentX;
         scrollRailTo(base + deltaPx);
     }
@@ -104,6 +126,18 @@ Item {
     implicitHeight: hasArtists ? col.implicitHeight : 0
     visible: hasArtists
 
+    onArtistsChanged: {
+        const fk = _firstArtistKey(artists);
+        if (fk !== _lastFirstArtistKey) {
+            const hadPrev = _lastFirstArtistKey.length > 0;
+            _lastFirstArtistKey = fk;
+            if (hadPrev && _pendingScrollX < 0) {
+                railScrollAnim.stop();
+                rail.contentX = rail.originX;
+                _scrollTargetX = rail.originX;
+            }
+        }
+    }
     onCursorChanged: {
         if (!_hoverUpdating && focusedZone && cursor >= 0 && cursor < rail.count)
             ensureCardVisible(cursor);
@@ -278,6 +312,10 @@ Item {
                 onWidthChanged: root.applyPendingScrollX()
                 onContentWidthChanged: root.applyPendingScrollX()
                 onCountChanged: root.applyPendingScrollX()
+                onMovementStarted: {
+                    railScrollAnim.stop();
+                    root._pendingScrollX = -1;
+                }
 
                 delegate: Item {
                     id: card
@@ -287,10 +325,14 @@ Item {
                     readonly property var artist: rawItem.artist ? rawItem.artist : rawItem
                     readonly property string reason: rawItem.reason ?? ""
                     readonly property bool selected: root.focusedZone && index === root.cursor
-                    readonly property string artUrl: artist.art_url ?? ""
+                    readonly property string artUrl: artist.art_url ?? artist.avatar_url ?? ""
                     readonly property string prov: artist.provider ?? artist.id?.provider ?? ""
                     readonly property string provTag: prov === "ytmusic" ? "YTM" : prov === "soundcloud" ? "SC" : ""
-                    readonly property color provColor: prov === "ytmusic" ? "#ff5c5c" : prov === "soundcloud" ? "#ff8533" : Theme.subtext
+                    readonly property color provColor: prov === "ytmusic"
+                        ? (Theme.light ? "#c92a2a" : "#ff5c5c")
+                        : prov === "soundcloud"
+                            ? (Theme.light ? "#c2410c" : "#ff8533")
+                            : Theme.subtext
 
                     width: root.cardWidth
                     height: rail.height
@@ -428,7 +470,7 @@ Item {
                         }
                         onClicked: {
                             Sfx.tap("click");
-                            root.artistActivated(card.artist);
+                            root.artistActivated(card.artist, card.index);
                         }
                     }
                 }

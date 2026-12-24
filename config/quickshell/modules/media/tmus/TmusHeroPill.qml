@@ -18,7 +18,7 @@ Rectangle {
 
     signal clicked
 
-    activeFocusOnTab: enabled
+    activeFocusOnTab: false
     height: compact ? 26 : 29
     width: label.length > 0 ? (row.implicitWidth + (primary ? 22 : 18)) : height
     radius: height / 2
@@ -50,7 +50,7 @@ Rectangle {
     }
 
     Keys.onPressed: event => {
-        if (!root.enabled)
+        if (!root.enabled || event.isAutoRepeat)
             return;
         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
             event.accepted = true;

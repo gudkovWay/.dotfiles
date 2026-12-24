@@ -46,21 +46,22 @@ Item {
     signal startRadio()
     signal crossProviderClicked()
     signal copyLinkClicked()
-    signal trackActivated(int origIndex)
+    signal trackActivated(int origIndex, int displayIndex)
     signal feedTrackActivated(int index)
+    signal rowSelected(int displayIndex)
     signal trackArtist(var track)
     signal trackArtistRef(var track, var refObj)
     signal trackQueueNext(var track)
     signal trackRadio(var track)
     signal trackLike(var track)
     signal trackContextMenu(var track, int displayIndex, int origIndex, real gx, real gy)
-    signal releaseActivated(var release)
-    signal relatedActivated(var artist)
+    signal releaseActivated(var release, int index)
+    signal relatedActivated(var artist, int index)
     signal loadMore()
     signal rowHovered(Item item, real x, real y, int index)
     signal retryRequested()
 
-    property string _lastProfileKey: ""
+    readonly property int effectiveSubTab: Math.max(0, Math.min(subTab, tabCount - 1))
 
     readonly property string artistProvider: profile?.id?.provider ?? ""
     readonly property bool isSoundCloud: artistProvider === "soundcloud"
@@ -163,14 +164,55 @@ Item {
     }
 
     property real pendingScrollOffset: -1
+    property int pendingScrollTab: -1
+    property bool _restoringScroll: false
+
+    Timer {
+        id: userScrollTimer
+        interval: 380
+    }
+
+    function _activeViewForTab(t) {
+        if (t === tabTracks) return tracksList;
+        if (t === tabScFeed) return scFeedList;
+        if (t === tabReleases) return releasesGrid;
+        return relatedGrid;
+    }
+
+    function _isTabLoading(t) {
+        if (t === tabScFeed) return scFeedLoading;
+        return loading;
+    }
+
+    function noteUserScroll() {
+        if (_restoringScroll)
+            return;
+        pendingScrollOffset = -1;
+        pendingScrollTab = -1;
+        userScrollTimer.restart();
+    }
+
+    function resetScroll() {
+        _restoringScroll = true;
+        try {
+            pendingScrollOffset = -1;
+            pendingScrollTab = -1;
+            tracksList.contentY = tracksList.originY;
+            scFeedList.contentY = scFeedList.originY;
+            releasesGrid.contentY = releasesGrid.originY;
+            relatedGrid.contentY = relatedGrid.originY;
+        } finally {
+            _restoringScroll = false;
+        }
+    }
 
     function maybeTriggerShortPageLoadMore() {
-        if (!root.visible || root.subTab !== root.tabTracks || !tracksList.visible || tracksList.count <= 0 || tracksList.height <= 0)
+        if (!root.visible || root.effectiveSubTab !== root.tabTracks || !tracksList.visible || tracksList.count <= 0 || tracksList.height <= 0)
             return;
         if (!root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore
                 && (tracksList.atYEnd || tracksList.contentHeight <= tracksList.height)) {
             Qt.callLater(() => {
-                if (root.visible && root.subTab === root.tabTracks && tracksList.visible && tracksList.count > 0
+                if (root.visible && root.effectiveSubTab === root.tabTracks && tracksList.visible && tracksList.count > 0
                         && !root.localFilterOpen && root.hasMoreTracks && !root.loading && !root.loadingMore
                         && (tracksList.atYEnd || tracksList.contentHeight <= tracksList.height)) {
                     root.loadMore();
@@ -196,49 +238,55 @@ Item {
     }
 
     function cursorVisualY() {
-        if (subTab === tabTracks) {
-            const it = tracksList.itemAtIndex(cursor);
-            return it ? it.mapToItem(root, 0, it.height).y : 180;
-        }
-        if (subTab === tabScFeed) {
-            const it = scFeedList.itemAtIndex(cursor);
-            return it ? it.mapToItem(root, 0, it.height).y : 180;
-        }
-        return 180;
+        const t = effectiveSubTab;
+        const view = _activeViewForTab(t);
+        const it = view ? view.itemAtIndex(cursor) : null;
+        return it ? it.mapToItem(root, 0, it.height).y : 180;
     }
 
     function positionAtCursor() {
-        if (subTab === tabTracks && cursor >= 0 && cursor < tracksList.count) {
+        pendingScrollOffset = -1;
+        pendingScrollTab = -1;
+        const t = effectiveSubTab;
+        if (t === tabTracks && cursor >= 0 && cursor < tracksList.count) {
             tracksList.positionViewAtIndex(cursor, ListView.Contain);
             if (hasMoreTracks && !localFilterOpen && cursor >= displayedTopTracks.length - 3)
                 root.loadMore();
-        } else if (subTab === tabScFeed && cursor >= 0 && cursor < scFeedList.count) {
+        } else if (t === tabScFeed && cursor >= 0 && cursor < scFeedList.count) {
             scFeedList.positionViewAtIndex(cursor, ListView.Contain);
-        } else if (subTab === tabReleases && cursor >= 0 && cursor < releasesGrid.count) {
+        } else if (t === tabReleases && cursor >= 0 && cursor < releasesGrid.count) {
             releasesGrid.positionViewAtIndex(cursor, GridView.Contain);
-        } else if (subTab === tabRelated && cursor >= 0 && cursor < relatedGrid.count) {
+        } else if (t === tabRelated && cursor >= 0 && cursor < relatedGrid.count) {
             relatedGrid.positionViewAtIndex(cursor, GridView.Contain);
         }
     }
 
     function currentScrollOffset() {
-        if (pendingScrollOffset >= 0)
+        const t = effectiveSubTab;
+        if (pendingScrollOffset >= 0 && (pendingScrollTab < 0 || pendingScrollTab === t))
             return pendingScrollOffset;
-        if (subTab === tabTracks) return Math.max(0, tracksList.contentY - tracksList.originY);
-        if (subTab === tabScFeed) return Math.max(0, scFeedList.contentY - scFeedList.originY);
-        if (subTab === tabReleases) return Math.max(0, releasesGrid.contentY - releasesGrid.originY);
-        return Math.max(0, relatedGrid.contentY - relatedGrid.originY);
+        const view = _activeViewForTab(t);
+        return view ? Math.max(0, view.contentY - view.originY) : 0;
     }
 
     function applyPendingScroll() {
-        if (pendingScrollOffset < 0 || !root.visible)
+        if (pendingScrollOffset < 0 || !root.visible || _restoringScroll)
             return;
-        const isList = (subTab === tabTracks || subTab === tabScFeed);
-        const view = subTab === tabTracks ? tracksList
-            : subTab === tabScFeed ? scFeedList
-            : subTab === tabReleases ? releasesGrid
-            : relatedGrid;
-        if (!view || !view.visible || view.count <= 0 || view.height <= 0 || view.contentHeight <= 0)
+        const t = effectiveSubTab;
+        if (pendingScrollTab >= 0 && pendingScrollTab !== t)
+            return;
+        const isList = (t === tabTracks || t === tabScFeed);
+        const view = _activeViewForTab(t);
+        if (!view || !view.visible)
+            return;
+        if (view.count <= 0) {
+            if (!_isTabLoading(t) && !!root.profile) {
+                pendingScrollOffset = -1;
+                pendingScrollTab = -1;
+            }
+            return;
+        }
+        if (view.height <= 0 || view.contentHeight <= 0)
             return;
         const estContentH = isList
             ? Math.max(0, view.count * ((root.compact ? 46 : 52) + 2) - 2)
@@ -249,30 +297,31 @@ Item {
         if (pendingScrollOffset > 0 && ((view.contentHeight <= view.height && estContentH > view.height)
                 || view.contentHeight + 4 < neededH))
             return;
-        const maxOff = Math.max(0, view.contentHeight - view.height);
-        view.contentY = view.originY + Math.min(pendingScrollOffset, maxOff);
-        pendingScrollOffset = -1;
+        _restoringScroll = true;
+        try {
+            const maxOff = Math.max(0, view.contentHeight - view.height);
+            view.contentY = view.originY + Math.min(pendingScrollOffset, maxOff);
+            pendingScrollOffset = -1;
+            pendingScrollTab = -1;
+        } finally {
+            _restoringScroll = false;
+        }
     }
 
-    function restoreScrollOffset(offset) {
+    function restoreScrollOffset(offset, targetTab) {
+        pendingScrollTab = (targetTab !== undefined && targetTab !== null) ? targetTab : effectiveSubTab;
         pendingScrollOffset = Math.max(0, offset || 0);
+        applyPendingScroll();
         Qt.callLater(applyPendingScroll);
     }
 
     onVisibleChanged: if (visible) Qt.callLater(applyPendingScroll)
     onSubTabChanged: if (pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
-    onProfileChanged: {
-        const k = Tmus.keyOf(profile?.id);
-        if (k !== _lastProfileKey) {
-            _lastProfileKey = k;
-            if (releaseKindFilter !== "all")
-                releaseKindFilterSelected("all");
-        }
-    }
+    onLoadingChanged: if (!loading && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
+    onScFeedLoadingChanged: if (!scFeedLoading && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
     onAvatarUrlChanged: if (avatarUrl) Art.fetch(avatarUrl)
     onBannerUrlChanged: if (bannerUrl) Art.fetch(bannerUrl)
     Component.onCompleted: {
-        _lastProfileKey = Tmus.keyOf(profile?.id);
         if (avatarUrl) Art.fetch(avatarUrl);
         if (bannerUrl) Art.fetch(bannerUrl);
     }
@@ -450,7 +499,7 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, parent.width - (heroProvBadge.visible ? heroProvBadge.width + 8 : 0))
+                        width: Math.max(0, Math.min(implicitWidth, parent.width - (heroProvBadge.visible ? heroProvBadge.width + 8 : 0)))
                         text: root.profile?.name ?? ""
                         font.pixelSize: root.compact ? 16 : 20
                         font.weight: Font.DemiBold
@@ -534,12 +583,14 @@ Item {
 
                 // Action Pills: Play All | Radio | Shuffle | Filter | On SC/YTM ↗ | Copy Link
                 Row {
-                    spacing: 6
+                    width: parent.width
+                    clip: true
+                    spacing: root.compact ? 5 : 6
 
                     TmusHeroPill {
                         primary: true
                         icon: "play_arrow"
-                        label: "Play All"
+                        label: root.compact ? "Play" : "Play All"
                         enabled: root.hasPlayableTracks
                         compact: root.compact
                         reducedMotion: root.reducedMotion
@@ -569,7 +620,7 @@ Item {
 
                     // Local Filter toggle pill (Top Tracks tab)
                     TmusHeroPill {
-                        visible: root.subTab === root.tabTracks
+                        visible: root.effectiveSubTab === root.tabTracks
                         icon: "filter_list"
                         label: ""
                         active: root.localFilterOpen
@@ -666,7 +717,7 @@ Item {
 
                 readonly property real segW: (subTabBar.width - 6) / Math.max(1, root.tabCount)
 
-                x: 3 + Math.min(root.subTab, root.tabCount - 1) * segW
+                x: 3 + root.effectiveSubTab * segW
                 y: 3
                 width: segW
                 height: subTabBar.height - 6
@@ -703,24 +754,29 @@ Item {
                     Item {
                         required property var modelData
                         required property int index
-                        readonly property bool active: index === root.subTab
+                        readonly property bool active: index === root.effectiveSubTab
 
                         width: (subTabBar.width - 6) / Math.max(1, root.tabCount)
                         height: parent.height
+                        clip: true
 
                         Row {
                             anchors.centerIn: parent
-                            spacing: 5
+                            width: Math.min(implicitWidth, parent.width - 6)
+                            spacing: 4
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(implicitWidth, Math.max(0, parent.width - (tabCountPill.visible ? tabCountPill.width + 4 : 0)))
                                 text: modelData.label
                                 font.pixelSize: root.compact ? 11 : 12
                                 font.weight: active ? Font.DemiBold : Font.Medium
                                 color: active ? Theme.text : (subTabMouse.containsMouse ? Theme.text : Theme.subtext)
+                                elide: Text.ElideRight
                             }
 
                             Rectangle {
+                                id: tabCountPill
                                 visible: modelData.count && modelData.count.length > 0
                                 anchors.verticalCenter: parent.verticalCenter
                                 height: 16
@@ -763,7 +819,7 @@ Item {
             // TAB: Top Tracks
             Item {
                 anchors.fill: parent
-                visible: root.subTab === root.tabTracks
+                visible: root.effectiveSubTab === root.tabTracks
 
                 Label {
                     anchors.centerIn: parent
@@ -818,6 +874,15 @@ Item {
                         if (atYEnd)
                             root.maybeTriggerShortPageLoadMore();
                     }
+                    onMovementStarted: root.noteUserScroll()
+
+                    WheelHandler {
+                        target: null
+                        onWheel: event => {
+                            root.noteUserScroll();
+                            event.accepted = false;
+                        }
+                    }
 
                     QQC.ScrollBar.vertical: QQC.ScrollBar {
                         id: trackBar
@@ -828,8 +893,9 @@ Item {
                         height: tracksList.height - 8
                         width: 6
                         policy: tracksList.contentHeight > tracksList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                        opacity: hovered || pressed || tracksList.moving ? 0.72 : 0
+                        opacity: hovered || pressed || tracksList.moving || userScrollTimer.running ? 0.72 : 0
                         Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                        onPressedChanged: if (pressed) root.noteUserScroll()
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -850,7 +916,7 @@ Item {
                         numberWidth: root.numberWidth
                         entry: tr
                         rowIndex: rowObj.origIndex
-                        selected: root.subTab === root.tabTracks && index === root.cursor
+                        selected: root.effectiveSubTab === root.tabTracks && index === root.cursor
                         playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
                         isPlayingAudio: root.isPlayingAudio
                         compact: root.compact
@@ -862,7 +928,8 @@ Item {
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                         onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
-                        onActivated: root.trackActivated(rowObj.origIndex)
+                        onRowSelected: root.rowSelected(index)
+                        onActivated: root.trackActivated(rowObj.origIndex, index)
                         onArtistClicked: root.trackArtist(tr)
                         onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
                         onQueueNextClicked: root.trackQueueNext(tr)
@@ -925,7 +992,7 @@ Item {
             // TAB: SoundCloud Reposts & Likes
             Column {
                 anchors.fill: parent
-                visible: root.isSoundCloud && root.subTab === root.tabScFeed
+                visible: root.isSoundCloud && root.effectiveSubTab === root.tabScFeed
                 spacing: 6
 
                 // Compact Reposts | Likes toggle bar
@@ -1078,6 +1145,15 @@ Item {
                         onCountChanged: root.applyPendingScroll()
                         onHeightChanged: root.applyPendingScroll()
                         onContentHeightChanged: root.applyPendingScroll()
+                        onMovementStarted: root.noteUserScroll()
+
+                        WheelHandler {
+                            target: null
+                            onWheel: event => {
+                                root.noteUserScroll();
+                                event.accepted = false;
+                            }
+                        }
 
                         QQC.ScrollBar.vertical: QQC.ScrollBar {
                             id: scFeedBar
@@ -1088,8 +1164,9 @@ Item {
                             height: scFeedList.height - 8
                             width: 6
                             policy: scFeedList.contentHeight > scFeedList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                            opacity: hovered || pressed || scFeedList.moving ? 0.72 : 0
+                            opacity: hovered || pressed || scFeedList.moving || userScrollTimer.running ? 0.72 : 0
                             Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                            onPressedChanged: if (pressed) root.noteUserScroll()
                             background: null
                             contentItem: Rectangle {
                                 implicitWidth: 4
@@ -1108,7 +1185,7 @@ Item {
                             numberWidth: root.scFeedNumberWidth
                             entry: tr
                             rowIndex: index
-                            selected: root.subTab === root.tabScFeed && index === root.cursor
+                            selected: root.effectiveSubTab === root.tabScFeed && index === root.cursor
                             playing: root.playingTrackId.length > 0 && tKey === root.playingTrackId
                             isPlayingAudio: root.isPlayingAudio
                             compact: root.compact
@@ -1121,6 +1198,7 @@ Item {
                             rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                             onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                            onRowSelected: root.rowSelected(index)
                             onActivated: root.feedTrackActivated(index)
                             onArtistClicked: root.trackArtist(tr)
                             onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
@@ -1139,7 +1217,7 @@ Item {
             // TAB: Releases (Albums / Singles / EPs / Playlists) + Dynamic Non-Empty Kind Filter Chips
             Column {
                 anchors.fill: parent
-                visible: root.subTab === root.tabReleases
+                visible: root.effectiveSubTab === root.tabReleases
                 spacing: 6
 
                 // Kind filter chips when >6 releases & >=2 non-empty kinds
@@ -1242,6 +1320,15 @@ Item {
                         onCountChanged: root.applyPendingScroll()
                         onHeightChanged: root.applyPendingScroll()
                         onContentHeightChanged: root.applyPendingScroll()
+                        onMovementStarted: root.noteUserScroll()
+
+                        WheelHandler {
+                            target: null
+                            onWheel: event => {
+                                root.noteUserScroll();
+                                event.accepted = false;
+                            }
+                        }
 
                         QQC.ScrollBar.vertical: QQC.ScrollBar {
                             id: releasesBar
@@ -1252,8 +1339,9 @@ Item {
                             height: releasesGrid.height - 8
                             width: 6
                             policy: releasesGrid.contentHeight > releasesGrid.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                            opacity: hovered || pressed || releasesGrid.moving ? 0.72 : 0
+                            opacity: hovered || pressed || releasesGrid.moving || userScrollTimer.running ? 0.72 : 0
                             Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                            onPressedChanged: if (pressed) root.noteUserScroll()
                             background: null
                             contentItem: Rectangle {
                                 implicitWidth: 4
@@ -1267,7 +1355,7 @@ Item {
 
                             required property int index
                             readonly property var rel: root.filteredReleases[index] ?? ({})
-                            readonly property bool selected: root.subTab === root.tabReleases && index === root.cursor
+                            readonly property bool selected: root.effectiveSubTab === root.tabReleases && index === root.cursor
                             readonly property string artUrl: rel.art_url ?? ""
                             readonly property string kindText: {
                                 const k = (rel.kind ?? "album").toString().toLowerCase();
@@ -1389,7 +1477,7 @@ Item {
                                 onPositionChanged: mouse => root.rowHovered(relMouse, mouse.x, mouse.y, index)
                                 onClicked: {
                                     Sfx.tap("click");
-                                    root.releaseActivated(relCell.rel);
+                                    root.releaseActivated(relCell.rel, index);
                                 }
                             }
                         }
@@ -1400,7 +1488,7 @@ Item {
             // TAB: Related Artists
             Item {
                 anchors.fill: parent
-                visible: root.subTab === root.tabRelated
+                visible: root.effectiveSubTab === root.tabRelated
 
                 Label {
                     anchors.centerIn: parent
@@ -1443,6 +1531,15 @@ Item {
                     onCountChanged: root.applyPendingScroll()
                     onHeightChanged: root.applyPendingScroll()
                     onContentHeightChanged: root.applyPendingScroll()
+                    onMovementStarted: root.noteUserScroll()
+
+                    WheelHandler {
+                        target: null
+                        onWheel: event => {
+                            root.noteUserScroll();
+                            event.accepted = false;
+                        }
+                    }
 
                     QQC.ScrollBar.vertical: QQC.ScrollBar {
                         id: relatedBar
@@ -1453,8 +1550,9 @@ Item {
                         height: relatedGrid.height - 8
                         width: 6
                         policy: relatedGrid.contentHeight > relatedGrid.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                        opacity: hovered || pressed || relatedGrid.moving ? 0.72 : 0
+                        opacity: hovered || pressed || relatedGrid.moving || userScrollTimer.running ? 0.72 : 0
                         Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                        onPressedChanged: if (pressed) root.noteUserScroll()
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -1468,8 +1566,8 @@ Item {
 
                         required property int index
                         readonly property var sim: root.relatedArtists[index] ?? ({})
-                        readonly property bool selected: root.subTab === root.tabRelated && index === root.cursor
-                        readonly property string artUrl: sim.art_url ?? ""
+                        readonly property bool selected: root.effectiveSubTab === root.tabRelated && index === root.cursor
+                        readonly property string artUrl: sim.art_url ?? sim.avatar_url ?? ""
 
                         width: relatedGrid.cellWidth
                         height: relatedGrid.cellHeight
@@ -1578,7 +1676,7 @@ Item {
                             onPositionChanged: mouse => root.rowHovered(simMouse, mouse.x, mouse.y, index)
                             onClicked: {
                                 Sfx.tap("click");
-                                root.relatedActivated(simCell.sim);
+                                root.relatedActivated(simCell.sim, index);
                             }
                         }
                     }

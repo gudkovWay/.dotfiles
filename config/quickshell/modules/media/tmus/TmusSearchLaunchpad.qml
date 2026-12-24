@@ -76,8 +76,16 @@ Item {
     }
 
     onCursorChanged: {
-        if (keyboardActive && cursor >= 0 && cursor < artistRail.count)
+        if (keyboardActive && cursor >= 0 && cursor < artistRail.count) {
+            artistRailAnim.stop();
             artistRail.positionViewAtIndex(cursor, ListView.Contain);
+        }
+    }
+    onKeyboardActiveChanged: {
+        if (keyboardActive && cursor >= 0 && cursor < artistRail.count) {
+            artistRailAnim.stop();
+            artistRail.positionViewAtIndex(cursor, ListView.Contain);
+        }
     }
 
     visible: hasContent
@@ -160,6 +168,7 @@ Item {
                     cacheBuffer: 320
                     boundsBehavior: Flickable.StopAtBounds
                     model: root.displayedArtists.length
+                    onMovementStarted: artistRailAnim.stop()
 
                     delegate: Rectangle {
                         id: chip
@@ -167,8 +176,12 @@ Item {
                         required property int index
                         readonly property var art: root.unwrapArtist(root.displayedArtists[index])
                         readonly property string prov: art.provider ?? art.id?.provider ?? ""
-                        readonly property color provColor: prov === "ytmusic" ? "#ff5c5c" : prov === "soundcloud" ? "#ff8533" : Theme.subtext
-                        readonly property string artUrl: art.art_url ?? ""
+                        readonly property color provColor: prov === "ytmusic"
+                            ? (Theme.light ? "#c92a2a" : "#ff5c5c")
+                            : prov === "soundcloud"
+                                ? (Theme.light ? "#c2410c" : "#ff8533")
+                                : Theme.subtext
+                        readonly property string artUrl: art.art_url ?? art.avatar_url ?? ""
                         readonly property bool kbSelected: root.keyboardActive && root.cursor === index
                         readonly property bool hovered: chipHover.hovered || chipMouse.containsMouse || rmArtMouse.containsMouse
                         readonly property bool canRemove: !root.showingFallbackArtists

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell.Widgets
 import qs.config
 import qs.components
@@ -13,12 +14,14 @@ Item {
 
     signal artistClicked()
     signal trackClicked()
+    signal interacted()
 
     property real scrubPreview: -1
 
     readonly property var track: Tmus.track ?? null
     readonly property bool hasTrack: !!track && !!(track.title)
-    readonly property string artUrl: track?.art_url ?? ""
+    readonly property bool canJumpQueue: Tmus.queueIndex >= 0
+    readonly property string artUrl: track?.art_url ?? track?.art ?? ""
     readonly property real pos: Math.max(0, Tmus.position || 0)
     readonly property real dur: Math.max(0, Tmus.duration || 0)
     readonly property real frac: dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0
@@ -126,11 +129,26 @@ Item {
                 id: miniCoverMouse
                 anchors.fill: parent
                 hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                cursorShape: root.canJumpQueue ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
-                    Sfx.tap("click");
-                    root.trackClicked();
+                    if (root.canJumpQueue) {
+                        Sfx.tap("click");
+                        root.trackClicked();
+                    } else {
+                        root.interacted();
+                    }
                 }
+            }
+
+            QQC.ToolTip {
+                id: miniCoverTip
+                visible: root.canJumpQueue && miniCoverMouse.containsMouse && !miniCoverMouse.pressed
+                delay: 450
+                timeout: 3500
+                text: "Show in Queue (Ctrl+G)"
+                leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                contentItem: Label { text: miniCoverTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
             }
         }
 
@@ -160,8 +178,8 @@ Item {
                     text: Tmus.title
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
-                    font.underline: miniTitleMouse.containsMouse
-                    color: miniTitleMouse.containsMouse ? Theme.accent : Theme.text
+                    font.underline: root.canJumpQueue && miniTitleMouse.containsMouse
+                    color: root.canJumpQueue && miniTitleMouse.containsMouse ? Theme.accent : Theme.text
                     elide: Text.ElideRight
                 }
 
@@ -169,11 +187,26 @@ Item {
                     id: miniTitleMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: root.canJumpQueue ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: {
-                        Sfx.tap("click");
-                        root.trackClicked();
+                        if (root.canJumpQueue) {
+                            Sfx.tap("click");
+                            root.trackClicked();
+                        } else {
+                            root.interacted();
+                        }
                     }
+                }
+
+                QQC.ToolTip {
+                    id: miniTitleTip
+                    visible: root.canJumpQueue && miniTitleMouse.containsMouse && !miniTitleMouse.pressed
+                    delay: 450
+                    timeout: 3500
+                    text: "Show in Queue (Ctrl+G)"
+                    leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                    contentItem: Label { text: miniTitleTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                    background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
                 }
             }
 
@@ -213,6 +246,17 @@ Item {
                         root.artistClicked();
                     }
                 }
+
+                QQC.ToolTip {
+                    id: miniArtistTip
+                    visible: miniArtistMouse.containsMouse && !miniArtistMouse.pressed
+                    delay: 450
+                    timeout: 3500
+                    text: "Open artist profile"
+                    leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
+                    contentItem: Label { text: miniArtistTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
+                    background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
+                }
             }
         }
 
@@ -247,7 +291,10 @@ Item {
                 reducedMotion: root.reducedMotion
                 icon: "skip_previous"
                 tooltip: "Previous"
-                onClicked: Tmus.send(["prev"])
+                onClicked: {
+                    Tmus.send(["prev"]);
+                    root.interacted();
+                }
             }
             TmusIconButton {
                 anchors.verticalCenter: parent.verticalCenter
@@ -259,7 +306,10 @@ Item {
                 icon: Tmus.playing ? "pause" : "play_arrow"
                 accented: true
                 tooltip: Tmus.playing ? "Pause" : "Play"
-                onClicked: Tmus.send(["toggle"])
+                onClicked: {
+                    Tmus.send(["toggle"]);
+                    root.interacted();
+                }
             }
             TmusIconButton {
                 anchors.verticalCenter: parent.verticalCenter
@@ -270,7 +320,10 @@ Item {
                 reducedMotion: root.reducedMotion
                 icon: "skip_next"
                 tooltip: "Next"
-                onClicked: Tmus.send(["next"])
+                onClicked: {
+                    Tmus.send(["next"]);
+                    root.interacted();
+                }
             }
             TmusIconButton {
                 anchors.verticalCenter: parent.verticalCenter
@@ -284,7 +337,11 @@ Item {
                 filled: root.liked
                 accented: root.liked
                 tooltip: root.liked ? "Unlike" : "Like"
-                onClicked: if (Tmus.trackId.length > 0) Tmus.toggleLike(Tmus.trackId)
+                onClicked: {
+                    if (Tmus.trackId.length > 0)
+                        Tmus.toggleLike(Tmus.trackId);
+                    root.interacted();
+                }
             }
         }
 
@@ -387,6 +444,7 @@ Item {
                         root.seekToFraction(f);
                         root.scrubPreview = -1;
                     }
+                    root.interacted();
                 }
                 onCanceled: root.scrubPreview = -1
                 onEnabledChanged: if (!enabled) root.scrubPreview = -1

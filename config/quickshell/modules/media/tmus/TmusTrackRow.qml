@@ -28,6 +28,7 @@ Item {
     property string rating: "none" // "none" | "liked" | "disliked"
 
     signal hovered(Item item, real x, real y)
+    signal rowSelected()
     signal activated()
     signal artistClicked()
     signal artistRefClicked(var refObj)
@@ -185,7 +186,7 @@ Item {
         }
     }
 
-    // Base row MouseArea (left-click activates; clicking already-playing row toggles play/pause)
+    // Base row MouseArea (left-click activates; clicking already-playing row toggles play/pause & syncs cursor/focus)
     MouseArea {
         id: rowMouse
 
@@ -193,10 +194,10 @@ Item {
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton
         cursorShape: Qt.PointingHandCursor
-        onPositionChanged: mouse => root.hovered(rowMouse, mouse.x, mouse.y)
         onClicked: {
             if (root.playing) {
                 Sfx.tap("click");
+                root.rowSelected();
                 Tmus.send(["toggle"]);
             } else {
                 root.activated();
@@ -267,6 +268,7 @@ Item {
                     SequentialAnimation on height {
                         running: root.playing && root.isPlayingAudio && !root.reducedMotion && root.visible
                         loops: Animation.Infinite
+                        onRunningChanged: if (!running) eqBar.height = eqBar.modelData.pausedH
 
                         NumberAnimation {
                             to: eqBar.modelData.maxH
@@ -353,7 +355,7 @@ Item {
 
             readonly property real prefixW: (glyphMark.visible ? glyphMark.width + 6 : 0) + (provBadge.visible ? provBadge.width + 6 : 0)
             readonly property real availW: Math.max(0, width - prefixW)
-            readonly property real artistBudget: (root.metaSuffix.length > 0 && !root.compact)
+            readonly property real artistBudget: (root.metaSuffix.length > 0 && !root.compact && availW > 120)
                 ? Math.max(Math.min(availW, 96), availW - Math.min(availW * 0.44, metaSuffixLbl.implicitWidth + 6))
                 : availW
             readonly property real artistUsedW: collabWrap.visible
@@ -459,10 +461,10 @@ Item {
                                     hoverEnabled: true
                                     acceptedButtons: Qt.LeftButton
                                     cursorShape: Qt.PointingHandCursor
-                                    onPositionChanged: mouse => root.hovered(collabMouse, mouse.x, mouse.y)
                                     onClicked: mouse => {
                                         mouse.accepted = true;
                                         Sfx.tap("click");
+                                        root.rowSelected();
                                         root.artistRefClicked(refObj);
                                     }
                                 }
@@ -506,10 +508,10 @@ Item {
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton
                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onPositionChanged: mouse => root.hovered(artistMouse, mouse.x, mouse.y)
                     onClicked: mouse => {
                         mouse.accepted = true;
                         Sfx.tap("click");
+                        root.rowSelected();
                         root.artistClicked();
                     }
                 }
@@ -587,9 +589,9 @@ Item {
                         acceptedButtons: Qt.LeftButton
                         enabled: root.showHoverActions
                         cursorShape: Qt.PointingHandCursor
-                        onPositionChanged: mouse => root.hovered(nextMouse, mouse.x, mouse.y)
                         onClicked: {
                             Sfx.tap("click");
+                            root.rowSelected();
                             root.queueNextClicked();
                         }
                     }
@@ -632,9 +634,9 @@ Item {
                         acceptedButtons: Qt.LeftButton
                         enabled: root.showHoverActions
                         cursorShape: Qt.PointingHandCursor
-                        onPositionChanged: mouse => root.hovered(goArtistMouse, mouse.x, mouse.y)
                         onClicked: {
                             Sfx.tap("click");
+                            root.rowSelected();
                             root.artistClicked();
                         }
                     }
@@ -676,9 +678,9 @@ Item {
                         acceptedButtons: Qt.LeftButton
                         enabled: root.showHoverActions
                         cursorShape: Qt.PointingHandCursor
-                        onPositionChanged: mouse => root.hovered(radioMouse, mouse.x, mouse.y)
                         onClicked: {
                             Sfx.tap("click");
+                            root.rowSelected();
                             root.radioClicked();
                         }
                     }
@@ -720,9 +722,9 @@ Item {
                         acceptedButtons: Qt.LeftButton
                         enabled: root.showHoverActions
                         cursorShape: Qt.PointingHandCursor
-                        onPositionChanged: mouse => root.hovered(rmMouse, mouse.x, mouse.y)
                         onClicked: {
                             Sfx.tap("click");
+                            root.rowSelected();
                             root.removeClicked();
                         }
                     }
@@ -746,10 +748,22 @@ Item {
             id: heartBtn
 
             readonly property bool shown: root.rateable && (root.rating !== "none" || root.showHoverActions)
+            readonly property string trackKey: Tmus.keyOf(root.track?.id)
             property real heartScale: 1.0
             property bool readyForPop: false
+            property string _lastPopKey: ""
 
-            Component.onCompleted: readyForPop = true
+            Component.onCompleted: {
+                _lastPopKey = trackKey;
+                readyForPop = true;
+            }
+            onTrackKeyChanged: {
+                readyForPop = false;
+                Qt.callLater(() => {
+                    _lastPopKey = trackKey;
+                    readyForPop = true;
+                });
+            }
 
             visible: root.rateable
             width: shown ? 28 : 0
@@ -796,7 +810,7 @@ Item {
             Connections {
                 target: root
                 function onRatingChanged() {
-                    if (heartBtn.readyForPop && !root.reducedMotion && root.visible && root.rating !== "none")
+                    if (heartBtn.readyForPop && !root.reducedMotion && root.visible && root.rating !== "none" && heartBtn.trackKey.length > 0 && heartBtn.trackKey === heartBtn._lastPopKey)
                         heartPop.restart();
                 }
             }
@@ -808,9 +822,9 @@ Item {
                 hoverEnabled: true
                 acceptedButtons: Qt.LeftButton
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onPositionChanged: mouse => root.hovered(heartMouse, mouse.x, mouse.y)
                 onClicked: {
                     Sfx.tap("click");
+                    root.rowSelected();
                     root.likeClicked();
                 }
             }

@@ -90,6 +90,15 @@ Item {
             }
         }
 
+        // Artist sub-tab bar skeleton stub (matches 34px TmusArtistProfile subTabBar height)
+        Rectangle {
+            visible: root.mode === "artist"
+            width: parent.width
+            height: 34
+            radius: 10
+            color: Qt.alpha(Theme.text, root.baseAlpha * 0.62)
+        }
+
         // For You artist strip skeleton stub (matches TmusArtistStrip height to prevent ~88px pop-in)
         Column {
             visible: root.mode === "foryou"

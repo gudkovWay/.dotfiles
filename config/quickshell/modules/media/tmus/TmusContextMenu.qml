@@ -75,7 +75,7 @@ Rectangle {
         }
 
         // Down: Down / Tab / j / Ctrl+j / Ctrl+n
-        if ((event.key === Qt.Key_Down && !ctrl && !alt && !meta) ||
+        if ((event.key === Qt.Key_Down && !ctrl && !alt && !meta && !shift) ||
             (event.key === Qt.Key_Tab && !ctrl && !alt && !meta && !shift) ||
             (bare && (event.key === Qt.Key_J || scan === 44 || ch === "о")) ||
             (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_J || scan === 44 || ch === "о" || event.key === Qt.Key_N || scan === 57 || ch === "т"))) {
@@ -85,7 +85,7 @@ Rectangle {
         }
 
         // Up: Up / Backtab / Shift+Tab / k / Ctrl+k / Ctrl+p
-        if ((event.key === Qt.Key_Up && !ctrl && !alt && !meta) ||
+        if ((event.key === Qt.Key_Up && !ctrl && !alt && !meta && !shift) ||
             event.key === Qt.Key_Backtab ||
             (event.key === Qt.Key_Tab && shift && !ctrl && !alt && !meta) ||
             (bare && (event.key === Qt.Key_K || scan === 45 || ch === "л")) ||
@@ -155,6 +155,7 @@ Rectangle {
 
     MouseArea {
         anchors.fill: parent
+        enabled: root.open
         acceptedButtons: Qt.AllButtons
     }
 
@@ -193,13 +194,17 @@ Rectangle {
                 height: visible ? 24 : 0
 
                 Label {
-                    x: 10
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.headerText
                     font.pixelSize: 10
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.7
                     color: Theme.subtext
+                    elide: Text.ElideRight
                 }
             }
 
@@ -215,6 +220,7 @@ Rectangle {
 
                     width: column.width
                     height: 34
+                    enabled: root.open
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
 

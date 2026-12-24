@@ -34,7 +34,8 @@ Item {
     signal copyLinkClicked()
     signal filterToggleClicked()
     signal artistClicked()
-    signal trackActivated(int origIndex)
+    signal trackActivated(int origIndex, int displayIndex)
+    signal rowSelected(int displayIndex)
     signal trackArtist(var track)
     signal trackArtistRef(var track, var refObj)
     signal trackQueueNext(var track)
@@ -148,6 +149,29 @@ Item {
     readonly property int numberWidth: Math.max(22, String(Math.max(1, tracks ? tracks.length : 1)).length * 9 + 4)
 
     property real pendingScrollOffset: -1
+    property bool _restoringScroll: false
+
+    Timer {
+        id: userScrollTimer
+        interval: 380
+    }
+
+    function noteUserScroll() {
+        if (_restoringScroll)
+            return;
+        pendingScrollOffset = -1;
+        userScrollTimer.restart();
+    }
+
+    function resetScroll() {
+        _restoringScroll = true;
+        try {
+            pendingScrollOffset = -1;
+            releaseList.contentY = releaseList.originY;
+        } finally {
+            _restoringScroll = false;
+        }
+    }
 
     function fetchMosaicArt() {
         const urls = mosaicUrls;
@@ -192,6 +216,7 @@ Item {
     }
 
     function positionAtCursor() {
+        pendingScrollOffset = -1;
         if (cursor >= 0 && cursor < releaseList.count) {
             releaseList.positionViewAtIndex(cursor, ListView.Contain);
             if (hasMore && !localFilterOpen && cursor >= displayedRows.length - 3)
@@ -206,9 +231,19 @@ Item {
     }
 
     function applyPendingScroll() {
-        if (pendingScrollOffset < 0)
+        if (pendingScrollOffset < 0 || !root.visible || _restoringScroll)
             return;
-        if (!root.visible || !releaseList.visible || releaseList.count <= 0 || releaseList.height <= 0 || releaseList.contentHeight <= 0)
+        if (!releaseList.visible) {
+            if (!loading && displayedRows.length === 0)
+                pendingScrollOffset = -1;
+            return;
+        }
+        if (releaseList.count <= 0) {
+            if (!loading)
+                pendingScrollOffset = -1;
+            return;
+        }
+        if (releaseList.height <= 0 || releaseList.contentHeight <= 0)
             return;
         const rowStep = (root.compact ? 46 : 52) + 2;
         const estContentH = Math.max(0, releaseList.count * rowStep - 2);
@@ -218,17 +253,24 @@ Item {
         if (pendingScrollOffset > 0 && ((releaseList.contentHeight <= releaseList.height && estContentH > releaseList.height)
                 || releaseList.contentHeight + 4 < neededH))
             return;
-        const maxOff = Math.max(0, releaseList.contentHeight - releaseList.height);
-        releaseList.contentY = releaseList.originY + Math.min(pendingScrollOffset, maxOff);
-        pendingScrollOffset = -1;
+        _restoringScroll = true;
+        try {
+            const maxOff = Math.max(0, releaseList.contentHeight - releaseList.height);
+            releaseList.contentY = releaseList.originY + Math.min(pendingScrollOffset, maxOff);
+            pendingScrollOffset = -1;
+        } finally {
+            _restoringScroll = false;
+        }
     }
 
     function restoreScrollOffset(offset) {
         pendingScrollOffset = Math.max(0, offset || 0);
+        applyPendingScroll();
         Qt.callLater(applyPendingScroll);
     }
 
     onVisibleChanged: if (visible) Qt.callLater(applyPendingScroll)
+    onLoadingChanged: if (!loading && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
     onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
     onMosaicUrlsChanged: fetchMosaicArt()
     Component.onCompleted: {
@@ -314,6 +356,7 @@ Item {
 
                     Icon {
                         anchors.centerIn: parent
+                        visible: !relCover.mosaicMode
                         text: root.isLikedMusic ? "favorite" : (root.kindText === "Album" || root.kindText === "Single" || root.kindText === "EP" ? "album" : "queue_music")
                         font.pixelSize: root.compact ? 26 : 34
                         fill: 1
@@ -418,7 +461,7 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, parent.width - kindPill.width - 10)
+                        width: Math.max(0, Math.min(implicitWidth, parent.width - kindPill.width - 10))
                         text: root.titleText
                         font.pixelSize: root.compact ? 15 : 19
                         font.weight: Font.DemiBold
@@ -671,6 +714,15 @@ Item {
                     if (atYEnd)
                         root.maybeTriggerShortPageLoadMore();
                 }
+                onMovementStarted: root.noteUserScroll()
+
+                WheelHandler {
+                    target: null
+                    onWheel: event => {
+                        root.noteUserScroll();
+                        event.accepted = false;
+                    }
+                }
 
                 QQC.ScrollBar.vertical: QQC.ScrollBar {
                     id: relBar
@@ -681,8 +733,9 @@ Item {
                     height: releaseList.height - 8
                     width: 6
                     policy: releaseList.contentHeight > releaseList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                    opacity: hovered || pressed || releaseList.moving ? 0.72 : 0
+                    opacity: hovered || pressed || releaseList.moving || userScrollTimer.running ? 0.72 : 0
                     Behavior on opacity { enabled: !root.reducedMotion; NumberAnimation { duration: 150 } }
+                    onPressedChanged: if (pressed) root.noteUserScroll()
                     background: null
                     contentItem: Rectangle {
                         implicitWidth: 4
@@ -713,7 +766,8 @@ Item {
                     rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                     onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
-                    onActivated: root.trackActivated(rowObj.origIndex)
+                    onRowSelected: root.rowSelected(index)
+                    onActivated: root.trackActivated(rowObj.origIndex, index)
                     onArtistClicked: root.trackArtist(tr)
                     onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
                     onQueueNextClicked: root.trackQueueNext(tr)

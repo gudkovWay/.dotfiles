@@ -21,7 +21,7 @@ Rectangle {
 
     signal clicked
 
-    activeFocusOnTab: enabled
+    activeFocusOnTab: false
     width: size
     height: size
     radius: cornerRadius
@@ -51,7 +51,7 @@ Rectangle {
     }
 
     Keys.onPressed: event => {
-        if (!root.enabled)
+        if (!root.enabled || event.isAutoRepeat)
             return;
         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
             event.accepted = true;

@@ -320,6 +320,7 @@ Item {
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.open
             acceptedButtons: Qt.AllButtons
             onClicked: root.dismiss()
         }
@@ -344,6 +345,7 @@ Item {
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.open
             acceptedButtons: Qt.AllButtons
             onClicked: filterInput.forceActiveFocus()
         }
@@ -419,6 +421,7 @@ Item {
                     MouseArea {
                         id: closeSheetMouse
                         anchors.fill: parent
+                        enabled: root.open
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.dismiss()
@@ -467,6 +470,7 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
                         visible: !filterInput.text.length
                         text: root.renameMode
                             ? "New playlist name…"
@@ -476,6 +480,7 @@ Item {
                         font.pixelSize: 12
                         font.weight: Font.Normal
                         color: Qt.alpha(Theme.subtext, 0.72)
+                        elide: Text.ElideRight
                     }
                 }
             }
@@ -492,7 +497,7 @@ Item {
 
             // Playlist list (Add-to-Playlist mode)
             Item {
-                visible: !root.isInputOnlyMode
+                visible: !root.isInputOnlyMode && (root.filteredPlaylists.length > 0 || !root.showCreateRow)
                 width: parent.width
                 height: Math.min(root.compact ? 124 : 204, Math.max(36, root.filteredPlaylists.length * 34))
 
@@ -620,6 +625,7 @@ Item {
                         MouseArea {
                             id: plMouse
                             anchors.fill: parent
+                            enabled: root.open
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onPositionChanged: mouse => {
@@ -702,6 +708,7 @@ Item {
                 MouseArea {
                     id: createMouse
                     anchors.fill: parent
+                    enabled: root.open
                     hoverEnabled: true
                     cursorShape: ctaRow.ctaEnabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onPositionChanged: mouse => {

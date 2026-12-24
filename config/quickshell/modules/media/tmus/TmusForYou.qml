@@ -34,15 +34,15 @@ Item {
     property real listHeight: 330
     property string activeSource: ""
     property bool keyboardLocked: false
-    property bool mouseActive: false
 
     signal subTabSelected(int tab)
     signal discoverModeSelected(bool discover)
     signal refreshRecommendRequested()
     signal refreshHomeRequested()
     signal loadMoreHomeRequested()
-    signal artistActivated(var artist)
+    signal artistActivated(var artist, int index)
     signal artistCursorHovered(Item item, real x, real y, int idx)
+    signal rowSelected(int index)
     signal trackActivated(var listTracks, int index)
     signal trackArtist(var track)
     signal trackArtistRef(var track, var refObj)
@@ -151,6 +151,31 @@ Item {
         return vaultList.moving || vaultList.dragging || vaultList.flicking || vaultBar.pressed || vaultUserScrollTimer.running;
     }
 
+    function _noteTasteUserScroll() {
+        if (_restoringScroll)
+            return;
+        const tk = _tasteKey();
+        if (_pendingScrolls[tk] >= 0)
+            _setPending(tk, -1);
+        tasteUserScrollTimer.restart();
+    }
+
+    function _noteHomeUserScroll() {
+        if (_restoringScroll)
+            return;
+        if (_pendingScrolls.home >= 0)
+            _setPending("home", -1);
+        homeUserScrollTimer.restart();
+    }
+
+    function _noteVaultUserScroll() {
+        if (_restoringScroll)
+            return;
+        if (_pendingScrolls.vault >= 0)
+            _setPending("vault", -1);
+        vaultUserScrollTimer.restart();
+    }
+
     function _tasteKey() {
         return discoverMode ? "discover" : "mix";
     }
@@ -191,42 +216,54 @@ Item {
             const rowStep = (root.compact ? 46 : 52) + 2;
             const tk = _tasteKey();
             const pendingT = _pendingScrolls[tk];
-            if (subTab === 0 && tasteList.visible && tasteList.count > 0 && tasteList.height > 0 && tasteList.contentHeight > 0 && pendingT >= 0) {
-                const estT = Math.max(0, tasteList.count * rowStep - 2);
-                const neededT = Math.max(0, Math.min(estT, pendingT + tasteList.height) - 4);
-                if (pendingT === 0 || tasteList.contentHeight >= neededT) {
-                    const maxOff = Math.max(0, tasteList.contentHeight - tasteList.height);
-                    const clamped = Math.max(0, Math.min(pendingT, maxOff));
-                    tasteList.contentY = tasteList.originY + clamped;
-                    _setCached(tk, clamped);
+            if (subTab === 0 && pendingT >= 0) {
+                if (!recommendLoading && tasteItems.length === 0) {
                     _setPending(tk, -1);
+                } else if (tasteList.visible && tasteList.count > 0 && tasteList.height > 0 && tasteList.contentHeight > 0) {
+                    const estT = Math.max(0, tasteList.count * rowStep - 2);
+                    const neededT = Math.max(0, Math.min(estT, pendingT + tasteList.height) - 4);
+                    if (pendingT === 0 || tasteList.contentHeight >= neededT) {
+                        const maxOff = Math.max(0, tasteList.contentHeight - tasteList.height);
+                        const clamped = Math.max(0, Math.min(pendingT, maxOff));
+                        tasteList.contentY = tasteList.originY + clamped;
+                        _setCached(tk, clamped);
+                        _setPending(tk, -1);
+                    }
                 }
             }
             const pendingH = _pendingScrolls.home;
-            if (subTab === 1 && homeFlick.visible && homeFlick.height > 0 && homeFlick.contentHeight > 0 && pendingH >= 0) {
-                const hasHomeContent = renderedQuickTracks.length > 0 || homeCardShelves.length > 0;
-                const estH = 22
-                    + (renderedQuickTracks.length > 0 ? (10 + renderedQuickTracks.length * rowStep) : 0)
-                    + homeCardShelves.length * 94;
-                const neededH = Math.max(0, Math.min(estH, pendingH + homeFlick.height) - 8);
-                if (!hasHomeContent || pendingH === 0 || homeFlick.contentHeight >= neededH) {
-                    const maxH = Math.max(0, homeFlick.contentHeight - homeFlick.height);
-                    const clampedH = Math.max(0, Math.min(pendingH, maxH));
-                    homeFlick.contentY = homeFlick.originY + clampedH;
-                    _setCached("home", clampedH);
+            if (subTab === 1 && pendingH >= 0) {
+                if (!homeLoading && homeShelves.length === 0) {
                     _setPending("home", -1);
+                } else if (homeFlick.visible && homeFlick.height > 0 && homeFlick.contentHeight > 0) {
+                    const hasHomeContent = renderedQuickTracks.length > 0 || homeCardShelves.length > 0;
+                    const estH = 22
+                        + (renderedQuickTracks.length > 0 ? (10 + renderedQuickTracks.length * rowStep) : 0)
+                        + homeCardShelves.length * 94;
+                    const neededH = Math.max(0, Math.min(estH, pendingH + homeFlick.height) - 8);
+                    if (!hasHomeContent || pendingH === 0 || homeFlick.contentHeight >= neededH) {
+                        const maxH = Math.max(0, homeFlick.contentHeight - homeFlick.height);
+                        const clampedH = Math.max(0, Math.min(pendingH, maxH));
+                        homeFlick.contentY = homeFlick.originY + clampedH;
+                        _setCached("home", clampedH);
+                        _setPending("home", -1);
+                    }
                 }
             }
             const pendingV = _pendingScrolls.vault;
-            if (subTab === 2 && vaultList.visible && vaultList.count > 0 && vaultList.height > 0 && vaultList.contentHeight > 0 && pendingV >= 0) {
-                const estV = Math.max(0, vaultList.count * rowStep - 2);
-                const neededV = Math.max(0, Math.min(estV, pendingV + vaultList.height) - 4);
-                if (pendingV === 0 || vaultList.contentHeight >= neededV) {
-                    const maxV = Math.max(0, vaultList.contentHeight - vaultList.height);
-                    const clampedV = Math.max(0, Math.min(pendingV, maxV));
-                    vaultList.contentY = vaultList.originY + clampedV;
-                    _setCached("vault", clampedV);
+            if (subTab === 2 && pendingV >= 0) {
+                if (!recommendLoading && vaultItems.length === 0) {
                     _setPending("vault", -1);
+                } else if (vaultList.visible && vaultList.count > 0 && vaultList.height > 0 && vaultList.contentHeight > 0) {
+                    const estV = Math.max(0, vaultList.count * rowStep - 2);
+                    const neededV = Math.max(0, Math.min(estV, pendingV + vaultList.height) - 4);
+                    if (pendingV === 0 || vaultList.contentHeight >= neededV) {
+                        const maxV = Math.max(0, vaultList.contentHeight - vaultList.height);
+                        const clampedV = Math.max(0, Math.min(pendingV, maxV));
+                        vaultList.contentY = vaultList.originY + clampedV;
+                        _setCached("vault", clampedV);
+                        _setPending("vault", -1);
+                    }
                 }
             }
         } finally {
@@ -287,6 +324,16 @@ Item {
             Qt.callLater(applyPendingScrolls);
     }
 
+    onRecommendLoadingChanged: {
+        if (!recommendLoading)
+            Qt.callLater(applyPendingScrolls);
+    }
+
+    onHomeLoadingChanged: {
+        if (!homeLoading)
+            Qt.callLater(applyPendingScrolls);
+    }
+
     onFeedChanged: {
         // Preserve scroll offset across in-place Refresh instead of snapping to top
         const tk = _tasteKey();
@@ -326,10 +373,15 @@ Item {
 
     function positionAtCursor() {
         if (subTab === 0 && focusZone === "tracks" && cursor >= 0 && cursor < tasteList.count) {
+            const tk = _tasteKey();
+            if (_pendingScrolls[tk] >= 0)
+                _setPending(tk, -1);
             tasteList.positionViewAtIndex(cursor, ListView.Contain);
             if (tasteList.contentHeight > 0)
-                _setCached(_tasteKey(), tasteList.contentY - tasteList.originY);
+                _setCached(tk, tasteList.contentY - tasteList.originY);
         } else if (subTab === 1 && cursor >= 0 && cursor < homeQuickList.count) {
+            if (_pendingScrolls.home >= 0)
+                _setPending("home", -1);
             homeQuickList.positionViewAtIndex(cursor, ListView.Contain);
             const it = homeQuickList.itemAtIndex(cursor);
             if (it && homeFlick.height > 0) {
@@ -345,6 +397,8 @@ Item {
                     _setCached("home", homeFlick.contentY - homeFlick.originY);
             }
         } else if (subTab === 2 && cursor >= 0 && cursor < vaultList.count) {
+            if (_pendingScrolls.vault >= 0)
+                _setPending("vault", -1);
             vaultList.positionViewAtIndex(cursor, ListView.Contain);
             if (vaultList.contentHeight > 0)
                 _setCached("vault", vaultList.contentY - vaultList.originY);
@@ -669,7 +723,7 @@ Item {
             Item {
                 visible: root.recommendLoading && root.tasteItems.length === 0 && root.artistsForYou.length === 0
                 width: parent.width
-                height: Math.max(150, root.listHeight - 36 - (tasteErrBanner.visible ? tasteErrBanner.height + 8 : 0))
+                height: Math.max(80, root.listHeight - 38 - (tasteErrBanner.visible ? tasteErrBanner.height + 8 : 0))
                 clip: true
 
                 TmusSkeleton {
@@ -695,7 +749,7 @@ Item {
                 keyboardLocked: root.keyboardLocked
 
                 onCursorHovered: (item, x, y, idx) => root.artistCursorHovered(item, x, y, idx)
-                onArtistActivated: art => root.artistActivated(art)
+                onArtistActivated: (art, idx) => root.artistActivated(art, idx)
             }
 
             // Taste Tracks List
@@ -703,9 +757,9 @@ Item {
                 visible: !(root.recommendLoading && root.tasteItems.length === 0 && root.artistsForYou.length === 0)
                 width: parent.width
                 height: Math.max(
-                    150,
+                    80,
                     root.listHeight
-                        - (fyArtistStrip.visible ? fyArtistStrip.implicitHeight + 42 : 36)
+                        - (fyArtistStrip.visible ? fyArtistStrip.implicitHeight + 46 : 38)
                         - (tasteErrBanner.visible ? tasteErrBanner.height + 8 : 0)
                 )
 
@@ -811,7 +865,7 @@ Item {
                     onHeightChanged: root.applyPendingScrolls()
                     onContentHeightChanged: root.applyPendingScrolls()
                     onCountChanged: root.applyPendingScrolls()
-                    onMovementStarted: tasteUserScrollTimer.restart()
+                    onMovementStarted: root._noteTasteUserScroll()
                     onContentYChanged: {
                         if (!root._restoringScroll && root._tasteUserScrolling() && visible && count > 0 && height > 0 && contentHeight > 0)
                             root._setCached(root._tasteKey(), contentY - originY);
@@ -820,7 +874,7 @@ Item {
                     WheelHandler {
                         target: null
                         onWheel: event => {
-                            tasteUserScrollTimer.restart();
+                            root._noteTasteUserScroll();
                             event.accepted = false;
                         }
                     }
@@ -834,11 +888,12 @@ Item {
                         height: tasteList.height - 8
                         width: 6
                         policy: tasteList.contentHeight > tasteList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                        opacity: hovered || pressed || tasteList.moving ? 0.72 : 0
+                        opacity: hovered || pressed || root._tasteUserScrolling() ? 0.72 : 0
                         Behavior on opacity {
                             enabled: !root.reducedMotion
                             NumberAnimation { duration: 150 }
                         }
+                        onPressedChanged: if (pressed) root._noteTasteUserScroll()
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -870,6 +925,7 @@ Item {
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                         onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                        onRowSelected: root.rowSelected(index)
                         onActivated: root.trackActivated(root.activeTrackList(), index)
                         onArtistClicked: root.trackArtist(tr)
                         onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
@@ -984,7 +1040,7 @@ Item {
                 onVisibleChanged: if (visible) root.applyPendingScrolls()
                 onHeightChanged: root.applyPendingScrolls()
                 onContentHeightChanged: root.applyPendingScrolls()
-                onMovementStarted: homeUserScrollTimer.restart()
+                onMovementStarted: root._noteHomeUserScroll()
                 onContentYChanged: {
                     if (!root._restoringScroll && root._homeUserScrolling() && visible && height > 0 && contentHeight > 0)
                         root._setCached("home", contentY - originY);
@@ -993,7 +1049,7 @@ Item {
                 WheelHandler {
                     target: null
                     onWheel: event => {
-                        homeUserScrollTimer.restart();
+                        root._noteHomeUserScroll();
                         event.accepted = false;
                     }
                 }
@@ -1015,11 +1071,12 @@ Item {
                     height: homeFlick.height - 8
                     width: 6
                     policy: homeFlick.contentHeight > homeFlick.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                    opacity: hovered || pressed || homeFlick.moving ? 0.72 : 0
+                    opacity: hovered || pressed || root._homeUserScrolling() ? 0.72 : 0
                     Behavior on opacity {
                         enabled: !root.reducedMotion
                         NumberAnimation { duration: 150 }
                     }
+                    onPressedChanged: if (pressed) root._noteHomeUserScroll()
                     background: null
                     contentItem: Rectangle {
                         implicitWidth: 4
@@ -1211,6 +1268,7 @@ Item {
                             rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                             onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                            onRowSelected: root.rowSelected(index)
                             onActivated: root.trackActivated(root.renderedQuickTracks, index)
                             onArtistClicked: root.trackArtist(tr)
                             onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
@@ -1359,19 +1417,18 @@ Item {
                                         }
                                         const dx = event.angleDelta.x;
                                         const dy = event.angleDelta.y;
+                                        const explicitHoriz = (Math.abs(dx) > Math.abs(dy)) || !!(event.modifiers & Qt.ShiftModifier);
+                                        if (!explicitHoriz) {
+                                            event.accepted = false;
+                                            return;
+                                        }
                                         const primary = Math.abs(dx) > Math.abs(dy) ? -dx : -dy;
                                         if (primary === 0) {
                                             event.accepted = false;
                                             return;
                                         }
-                                        const explicitHoriz = (Math.abs(dx) > Math.abs(dy)) || !!(event.modifiers & Qt.ShiftModifier);
-                                        const canMove = (primary > 0 && !shelfList.atXEnd) || (primary < 0 && !shelfList.atXBeginning);
-                                        if (explicitHoriz || canMove) {
-                                            shelfCol.scrollShelfBy(primary * 0.85);
-                                            event.accepted = true;
-                                            return;
-                                        }
-                                        event.accepted = false;
+                                        shelfCol.scrollShelfBy(primary * 0.85);
+                                        event.accepted = true;
                                     }
                                 }
 
@@ -1385,13 +1442,14 @@ Item {
                                     cacheBuffer: 420
                                     boundsBehavior: Flickable.StopAtBounds
                                     model: (modelData.items ?? []).length
+                                    onMovementStarted: shelfAnim.stop()
 
                                     delegate: Rectangle {
                                         id: shCard
 
                                         required property int index
                                         readonly property var shItem: (modelData.items ?? [])[index] ?? ({})
-                                        readonly property string imgUrl: shItem.art_url ?? shItem.track?.art_url ?? ""
+                                        readonly property string imgUrl: shItem.art_url ?? shItem.avatar_url ?? shItem.track?.art_url ?? shItem.track?.art ?? ""
                                         readonly property string titleStr: shItem.title ?? shItem.name ?? shItem.track?.title ?? ""
                                         readonly property string subStr: shItem.subtitle ?? (Array.isArray(shItem.artists) ? shItem.artists.join(", ") : "") ?? ""
                                         readonly property bool isArtistCard: shItem.kind === "artist"
@@ -1402,6 +1460,11 @@ Item {
                                         color: Qt.alpha(Theme.surface, shMouse.containsMouse ? 0.94 : 0.78)
                                         border.width: 1
                                         border.color: Qt.alpha(Theme.text, shMouse.containsMouse ? 0.16 : 0.08)
+                                        scale: shMouse.pressed && !root.reducedMotion ? 0.985 : 1
+                                        Behavior on scale {
+                                            enabled: !root.reducedMotion
+                                            NumberAnimation { duration: 90 }
+                                        }
 
                                         Component.onCompleted: if (imgUrl) Art.fetch(imgUrl)
                                         onImgUrlChanged: if (imgUrl) Art.fetch(imgUrl)
@@ -1431,6 +1494,10 @@ Item {
                                                 sourceSize.height: 96
                                                 fillMode: Image.PreserveAspectCrop
                                                 opacity: status === Image.Ready ? 1 : 0
+                                                Behavior on opacity {
+                                                    enabled: !root.reducedMotion
+                                                    NumberAnimation { duration: 160 }
+                                                }
                                             }
 
                                             Rectangle {
@@ -1589,7 +1656,11 @@ Item {
                         height: 24
                         width: vpRow.implicitWidth + 16
                         radius: 12
-                        color: Theme.accent
+                        color: vaultPlayMouse.pressed
+                            ? Qt.darker(Theme.accent, 1.15)
+                            : (vaultPlayMouse.containsMouse ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
+                        scale: vaultPlayMouse.pressed && !root.reducedMotion ? 0.96 : 1
+                        Behavior on scale { enabled: !root.reducedMotion; NumberAnimation { duration: 90 } }
 
                         Row {
                             id: vpRow
@@ -1613,7 +1684,9 @@ Item {
                         }
 
                         MouseArea {
+                            id: vaultPlayMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 Sfx.tap("click");
@@ -1786,7 +1859,7 @@ Item {
             Item {
                 width: parent.width
                 height: Math.max(
-                    150,
+                    80,
                     root.listHeight - 44 - (vaultErrBanner.visible ? vaultErrBanner.height + 8 : 0)
                 )
 
@@ -1890,7 +1963,7 @@ Item {
                     onHeightChanged: root.applyPendingScrolls()
                     onContentHeightChanged: root.applyPendingScrolls()
                     onCountChanged: root.applyPendingScrolls()
-                    onMovementStarted: vaultUserScrollTimer.restart()
+                    onMovementStarted: root._noteVaultUserScroll()
                     onContentYChanged: {
                         if (!root._restoringScroll && root._vaultUserScrolling() && visible && count > 0 && height > 0 && contentHeight > 0)
                             root._setCached("vault", contentY - originY);
@@ -1899,7 +1972,7 @@ Item {
                     WheelHandler {
                         target: null
                         onWheel: event => {
-                            vaultUserScrollTimer.restart();
+                            root._noteVaultUserScroll();
                             event.accepted = false;
                         }
                     }
@@ -1913,11 +1986,12 @@ Item {
                         height: vaultList.height - 8
                         width: 6
                         policy: vaultList.contentHeight > vaultList.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
-                        opacity: hovered || pressed || vaultList.moving ? 0.72 : 0
+                        opacity: hovered || pressed || root._vaultUserScrolling() ? 0.72 : 0
                         Behavior on opacity {
                             enabled: !root.reducedMotion
                             NumberAnimation { duration: 150 }
                         }
+                        onPressedChanged: if (pressed) root._noteVaultUserScroll()
                         background: null
                         contentItem: Rectangle {
                             implicitWidth: 4
@@ -1949,6 +2023,7 @@ Item {
                         rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 
                         onHovered: (item, x, y) => root.rowHovered(item, x, y, index)
+                        onRowSelected: root.rowSelected(index)
                         onActivated: root.trackActivated(root.activeTrackList(), index)
                         onArtistClicked: root.trackArtist(tr)
                         onArtistRefClicked: refObj => root.trackArtistRef(tr, refObj)
