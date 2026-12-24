@@ -26,6 +26,8 @@ Singleton {
     property int index: -1
     property real pos: 0
     property var cache: ({})
+    // Optional plain-lyrics source credit when filled via YTMusic fallback
+    property string sourceCredit: ""
     // Why the last fetch of this track came back empty, and how many attempts it took (`lyrics state`)
     property string error: ""
     property int attempts: 0
@@ -41,8 +43,11 @@ Singleton {
         index = -1;
         pos = player?.position ?? 0;
         error = "";
+        sourceCredit = "";
         attempts = 0;
         retry.stop();
+        if (tmusFetch.running)
+            tmusFetch.running = false;
         if (!key.trim())
             return;
         if (!(key in cache))
@@ -154,12 +159,95 @@ Singleton {
                     root.fetchFailed(errOut.text.trim() || "no output");
                     return;
                 }
+                if (lines.length === 0 && Tmus.isTmusPlayer(root.player) && Tmus.trackId.startsWith("ytmusic:")) {
+                    root.fetchTmusLyrics(fetch.reqKey, Tmus.trackId);
+                    return;
+                }
                 root.stored(fetch.reqKey, lines);
             }
         }
         // Почему скрипт промолчал: traceback или текст ошибки
         stderr: StdioCollector {
             id: errOut
+        }
+    }
+
+    function fetchTmusLyrics(reqKey, trackId) {
+        if (!trackId) {
+            root.stored(reqKey, []);
+            return;
+        }
+        tmusFetch.reqKey = reqKey;
+        tmusFetch.reqTrackId = trackId;
+        tmusFetch.outDone = false;
+        tmusFetch.exited = false;
+        tmusFetch.exitCode = 0;
+        tmusFetch.outText = "";
+        tmusFetch.running = false;
+        tmusFetch.command = [Tmus.bin, "lyrics", trackId, "--json"];
+        tmusFetch.running = true;
+    }
+
+    Process {
+        id: tmusFetch
+        property string reqKey: ""
+        property string reqTrackId: ""
+        property bool outDone: false
+        property bool exited: false
+        property int exitCode: 0
+        property string outText: ""
+
+        function finish() {
+            if (!outDone || !exited)
+                return;
+            if (reqKey !== root.key)
+                return;
+            if (exitCode !== 0 || !outText.trim().length) {
+                root.stored(reqKey, []);
+                return;
+            }
+            try {
+                const v = JSON.parse(outText);
+                const raw = (v && typeof v.text === "string") ? v.text.trim() : "";
+                if (!raw.length) {
+                    root.stored(reqKey, []);
+                    return;
+                }
+                const split = raw.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+                if (!split.length) {
+                    root.stored(reqKey, []);
+                    return;
+                }
+                const dur = Math.max(30, (root.player && isFinite(root.player.length) && root.player.length > 0)
+                    ? root.player.length
+                    : (Tmus.duration > 0 ? Tmus.duration : split.length * 4));
+                const start = Math.min(8, dur * 0.04);
+                const span = Math.max(10, dur * 0.88 - start);
+                const step = span / Math.max(1, split.length);
+                const converted = [];
+                for (let i = 0; i < split.length; ++i)
+                    converted.push({ time: start + i * step, text: split[i] });
+                const credit = (v && typeof v.source === "string" && v.source.trim().length > 0)
+                    ? v.source.trim()
+                    : "YouTube Music";
+                root.sourceCredit = credit;
+                root.stored(reqKey, converted);
+            } catch (e) {
+                root.stored(reqKey, []);
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                tmusFetch.outText = text;
+                tmusFetch.outDone = true;
+                tmusFetch.finish();
+            }
+        }
+        onExited: code => {
+            tmusFetch.exitCode = code;
+            tmusFetch.exited = true;
+            tmusFetch.finish();
         }
     }
 
