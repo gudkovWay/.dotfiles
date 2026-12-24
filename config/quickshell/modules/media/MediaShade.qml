@@ -128,20 +128,24 @@ Scope {
 
     function hasPreservedSession() {
         const sess = Tmus.savedSession;
-        const savedSearch = (sess?.searchText ?? Tmus.savedSearchText ?? "").trim();
-        const savedStack = sess?.viewStack ?? Tmus.savedViewStack ?? [];
+        const savedSearch = (sess?.searchText ?? "").trim();
+        const savedStack = sess?.viewStack ?? [];
         return savedSearch.length > 0 || (Array.isArray(savedStack) && savedStack.length > 0);
     }
 
     function clearPreservedSessionForTab(tabName) {
-        Tmus.savedViewStack = [];
-        Tmus.savedSearchText = "";
-        if (Tmus.savedSession && typeof Tmus.savedSession === "object") {
-            Tmus.savedSession = Object.assign({}, Tmus.savedSession, {
-                rootTab: tabName,
-                viewStack: [],
-                searchText: ""
-            });
+        const next = Object.assign({}, Tmus.savedSession || ({}), {
+            rootTab: tabName,
+            viewStack: [],
+            searchText: ""
+        });
+        if (typeof Tmus.saveSession === "function") {
+            Tmus.saveSession(next);
+            Tmus.flushSessionToDisk();
+        } else {
+            Tmus.savedViewStack = [];
+            Tmus.savedSearchText = "";
+            Tmus.savedSession = next;
         }
         Tmus.tab = tabName;
     }
@@ -168,7 +172,8 @@ Scope {
             dropLoader.item?.hide();
             return;
         }
-        if (tabName !== "queue" && root.dropOpen && root.queue && Tmus.tab === tabName && !root.hasPreservedSession()) {
+        const activeTab = dropLoader.item?.tmusView?.rootTab ?? Tmus.savedSession?.rootTab ?? Tmus.tab;
+        if (tabName !== "queue" && root.dropOpen && root.queue && activeTab === tabName && !root.hasPreservedSession()) {
             dropLoader.item?.hide();
             return;
         }
@@ -253,20 +258,25 @@ Scope {
         function state(): string {
             const tv = dropLoader.item?.tmusView;
             const sess = Tmus.savedSession;
+            const liveScroll = tv
+                ? (typeof tv.activeScrollOffset === "function" ? tv.activeScrollOffset() : (tv.scrollOffset ?? 0))
+                : 0;
             return JSON.stringify({
                 open: root.dropOpen, queue: root.queue, hasTrack: root.hasTrack,
-                title: root.player?.trackTitle ?? "", tab: Tmus.tab,
-                query: Tmus.query, savedSearchText: Tmus.savedSearchText,
+                title: root.player?.trackTitle ?? "",
+                tab: tv ? (tv.rootTab ?? Tmus.tab) : (sess?.rootTab ?? Tmus.tab),
+                query: Tmus.query, savedSearchText: sess?.searchText ?? Tmus.savedSearchText,
                 searchLoading: Tmus.searchLoading,
                 shuffle: Tmus.shuffle, loopMode: Tmus.loopMode,
                 recommendCount: Tmus.recommendFeed?.personal_mix?.length ?? 0,
                 homeShelves: Tmus.homeShelves ? Tmus.homeShelves.length : 0,
-                viewDepth: Tmus.savedViewStack ? Tmus.savedViewStack.length : 0,
+                viewDepth: tv ? (tv.stackDepth ?? 0) : (Array.isArray(sess?.viewStack) ? sess.viewStack.length : 0),
+                sessionLoaded: !!Tmus.sessionLoaded,
                 queueIndex: Tmus.queueIndex,
                 queueRows: Tmus.queue.length, libraryRows: Tmus.library.length,
                 tracks: Tmus.playlistTracks.length,
-                scrollOffset: Math.round(tv?.scrollOffset ?? 0),
-                queueScrollManual: tv?.queueScrollManual ?? false,
+                scrollOffset: Math.round(liveScroll),
+                queueScrollManual: tv?.queueScrollManual ?? (sess?.queueScrollManual ?? false),
                 playingInView: tv?.playingInView ?? false,
                 forYouSubTab: tv ? (tv.forYouSubTab ?? 0) : (sess?.forYouSubTab ?? 0),
                 forYouDiscover: tv ? (tv.forYouDiscover ?? false) : (sess?.forYouDiscover ?? false),
@@ -325,14 +335,14 @@ Scope {
         DropShade {
             id: drop
 
-            readonly property alias tmusView: tmusView
+            readonly property alias tmusView: tmusViewItem
             readonly property alias keysItem: keys
 
             namespace: "mediashade"
             followMotion: true
             closeOnBackdropClick: false
             onBackdropClicked: {
-                if (root.queue && typeof tmusView.dismissTransientOverlay === "function" && tmusView.dismissTransientOverlay())
+                if (root.queue && typeof tmusViewItem.dismissTransientOverlay === "function" && tmusViewItem.dismissTransientOverlay())
                     return;
                 drop.hide();
             }
@@ -434,16 +444,18 @@ Scope {
                 const meta = !!(event.modifiers & Qt.MetaModifier);
                 const bare = !ctrl && !alt && !meta && !shift;
                 const scan = event.nativeScanCode;
-                if (root.canSetVolume && ctrl && !alt && !meta && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+                const ch = (event.text || "").toLowerCase();
+                if (root.canSetVolume && ctrl && !shift && !alt && !meta && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
                     const step = event.key === Qt.Key_Up ? 1 : -1;
                     volumeControl.reveal();
                     root.setVolume((Math.round(root.volume * 100) + step) / 100);
                 } else if (event.key === Qt.Key_Escape) {
                     if (!event.isAutoRepeat) {
-                        if (root.queue && root.hasTrack)
-                            root.queue = false;
-                        else
-                            drop.hide();
+                        if (root.queue && typeof tmusViewItem.dismissTransientOverlay === "function" && tmusViewItem.dismissTransientOverlay()) {
+                            event.accepted = true;
+                            return;
+                        }
+                        drop.hide();
                     }
                 } else if (root.queue) {
                     return;
@@ -456,24 +468,24 @@ Scope {
                     p.previous();
                 } else if (event.key === Qt.Key_Right && bare && p?.canGoNext) {
                     p.next();
-                } else if ((!ctrl && !alt && !meta && (event.key === Qt.Key_Slash || scan === 61))
-                        || (ctrl && !alt && !meta && (event.key === Qt.Key_F || scan === 41))) {
+                } else if ((bare && (event.key === Qt.Key_Slash || scan === 61))
+                        || (ctrl && !shift && !alt && !meta && (event.key === Qt.Key_F || scan === 41 || ch === "а"))) {
                     if (!event.isAutoRepeat)
                         root.openSearchView();
-                } else if (bare && (event.key === Qt.Key_Q || scan === 24 || event.key === Qt.Key_Tab)) {
+                } else if (bare && (event.key === Qt.Key_Q || scan === 24 || ch === "й" || event.key === Qt.Key_Tab)) {
                     if (!event.isAutoRepeat)
                         root.queue = true;
-                } else if (bare && (event.key === Qt.Key_A || scan === 38) && root.isTmus && (Tmus.track || Tmus.trackId)) {
+                } else if (bare && (event.key === Qt.Key_A || scan === 38 || ch === "ф") && root.isTmus && (Tmus.track || Tmus.trackId)) {
                     if (!event.isAutoRepeat)
                         root.openCurrentArtistView();
-                } else if (bare && (event.key === Qt.Key_L || scan === 46) && (root.canLikeTmus || root.canLikeSpotify)) {
+                } else if (bare && (event.key === Qt.Key_L || scan === 46 || ch === "д") && (root.canLikeTmus || root.canLikeSpotify)) {
                     if (!event.isAutoRepeat) {
                         if (root.canLikeTmus)
                             Tmus.toggleLike(Tmus.trackId);
                         else if (root.canLikeSpotify)
                             SpotifyLike.toggle();
                     }
-                } else if (bare && (event.key === Qt.Key_Y || scan === 29) && root.isTmus && (Tmus.track || Tmus.trackId)) {
+                } else if (bare && (event.key === Qt.Key_Y || scan === 29 || ch === "н") && root.isTmus && (Tmus.track || Tmus.trackId)) {
                     if (!event.isAutoRepeat)
                         Tmus.copyShareLink(Tmus.track || Tmus.trackId, "track");
                 } else {
@@ -965,7 +977,7 @@ Scope {
         }
 
         TmusView {
-            id: tmusView
+            id: tmusViewItem
             parent: keys
             anchors.centerIn: parent
             anchors.verticalCenterOffset: Theme.barHeight / 2
@@ -973,8 +985,9 @@ Scope {
             active: root.queue && drop.open
             enabled: root.queue && drop.open
             opacity: root.queue ? 1 : 0
-            visible: opacity > 0
+            visible: root.queue || opacity > 0
             Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            onCloseRequested: drop.hide()
             onBack: {
                 if (!root.hasTrack) {
                     drop.hide();

@@ -143,6 +143,11 @@ Item {
     }
 
     Keys.onPressed: event => {
+        const ctrl = !!(event.modifiers & Qt.ControlModifier);
+        const shift = !!(event.modifiers & Qt.ShiftModifier);
+        const alt = !!(event.modifiers & Qt.AltModifier);
+        const meta = !!(event.modifiers & Qt.MetaModifier);
+        const bare = !ctrl && !shift && !alt && !meta;
         if (event.key === Qt.Key_Escape) {
             if (!event.isAutoRepeat) {
                 if (root.fx)
@@ -152,14 +157,16 @@ Item {
                 else
                     popouts.close();
             }
-        } else if (event.key === Qt.Key_Space && player?.canTogglePlaying) {
+        } else if (root.queue || root.lyrics) {
+            return;
+        } else if (event.key === Qt.Key_Space && bare && player?.canTogglePlaying) {
             if (!event.isAutoRepeat)
                 player.togglePlaying();
-        } else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && (event.modifiers & Qt.ShiftModifier) && seekable)
+        } else if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && shift && !ctrl && !alt && !meta && seekable)
             seekTo(Math.max(0, Math.min(length, position + (event.key === Qt.Key_Left ? -5 : 5))) / length);
-        else if (event.key === Qt.Key_Left && (event.modifiers & Qt.ControlModifier) && player?.canGoPrevious)
+        else if (event.key === Qt.Key_Left && ctrl && !shift && !alt && !meta && player?.canGoPrevious)
             player.previous();
-        else if (event.key === Qt.Key_Right && (event.modifiers & Qt.ControlModifier) && player?.canGoNext)
+        else if (event.key === Qt.Key_Right && ctrl && !shift && !alt && !meta && player?.canGoNext)
             player.next();
         else
             return;
@@ -849,8 +856,17 @@ Item {
         active: root.queue || opacity > 0
         enabled: root.queue
         opacity: root.queue ? 1 : 0
-        visible: opacity > 0
+        visible: root.queue || opacity > 0
         Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+
+        onLoaded: {
+            if (root.queue && root.keyboard && item && !item.inSearchMode) {
+                Qt.callLater(() => {
+                    if (root.queue && root.keyboard && queueLoader.item && !queueLoader.item.inSearchMode)
+                        queueLoader.item.forceActiveFocus();
+                });
+            }
+        }
 
         sourceComponent: root.isTmus ? tmusQueueComp : spotifyQueueComp
     }
@@ -863,6 +879,7 @@ Item {
             compact: true
             persistSession: false
             active: root.queue && root.here
+            onCloseRequested: popouts.close()
             onBack: {
                 root.queue = false;
                 if (root.keyboard)

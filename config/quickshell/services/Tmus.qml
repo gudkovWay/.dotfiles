@@ -116,20 +116,26 @@ Singleton {
     property var recentSearches: []
     property var recentArtists: []
 
-    // --- сохранённое состояние UI (переживает скрытие и выгрузку LazyLoader шторки) ---
+    // --- сохранённое состояние UI (переживает скрытие, выгрузку LazyLoader и перезапуск Quickshell via tmus-session.json) ---
     property string savedSearchText: ""
     property var savedViewStack: []
     property string savedSearchZone: "tracks"
     property int savedRootCursor: 0
     property real savedRootScroll: 0
+    property bool sessionLoaded: false
+    property bool hasActivePersistentView: false
+    property bool _sessionDirty: false
+    property string _lastWrittenSessionJson: ""
     property var savedSession: ({
+        v: 1,
         rootTab: "queue",
         searchText: "",
         searchScope: "all",
         searchZone: "tracks",
         artistStripCursor: 0,
         rootCursors: ({ queue: 0, library: 0, search: 0 }),
-        scrollMemory: ({}),
+        scrollMemory: ({ queue: 0, library: 0, search: 0, searchGrid: 0 }),
+        rootSnapshot: ({ cursor: 0, artistCursor: 0, searchZone: "tracks", scroll: 0, fromSearch: false }),
         queueScrollManual: false,
         queueManualTrackKey: "",
         forYouSubTab: 0,
@@ -147,6 +153,7 @@ Singleton {
     signal altFound(var track, var matches)
     signal sourceSwitched(string src)
     signal queueContentChanged(string kind)
+    signal sessionHydrated()
 
     readonly property string title: track && track.title ? track.title : ""
     readonly property string artists: track && track.artists ? track.artists.join(", ") : ""
@@ -761,6 +768,295 @@ Singleton {
             id: historyAdapter
             property list<string> searches: []
             property string artistsJson: "[]"
+        }
+    }
+
+    // --- дисковая персистенция UI-сессии (tmus-session.json) ---
+    function _nonNegNumber(val, fallback) {
+        return (typeof val === "number" && isFinite(val) && val >= 0) ? val : (fallback || 0);
+    }
+
+    function _nonNegInt(val, fallback) {
+        return Math.floor(root._nonNegNumber(val, fallback));
+    }
+
+    function _slimMeta(meta) {
+        if (!meta || typeof meta !== "object")
+            return null;
+        const out = {};
+        if (meta.id !== undefined && meta.id !== null) {
+            if (typeof meta.id === "object") {
+                out.id = {
+                    provider: String(meta.id.provider || ""),
+                    id: String(meta.id.id || "")
+                };
+            } else {
+                out.id = String(meta.id);
+            }
+        }
+        const strFields = ["browse_id", "provider", "title", "artist", "kind", "art_url", "page_url", "subtitle"];
+        for (let i = 0; i < strFields.length; ++i) {
+            const f = strFields[i];
+            if (typeof meta[f] === "string" && meta[f].length > 0)
+                out[f] = meta[f];
+        }
+        if (Array.isArray(meta.artists) && meta.artists.length > 0) {
+            const arr = [];
+            for (let i = 0; i < meta.artists.length && i < 8; ++i)
+                arr.push(String(meta.artists[i] ?? ""));
+            out.artists = arr;
+        } else if (typeof meta.artists === "string" && meta.artists.length > 0) {
+            out.artists = meta.artists;
+        }
+        if (meta.year !== undefined && meta.year !== null && String(meta.year).length > 0)
+            out.year = meta.year;
+        if (typeof meta.track_count === "number" && isFinite(meta.track_count) && meta.track_count >= 0)
+            out.track_count = Math.floor(meta.track_count);
+        return out;
+    }
+
+    function _slimSubTabState(st) {
+        const out = {};
+        if (!st || typeof st !== "object")
+            return out;
+        for (const k in st) {
+            const v = st[k];
+            if (v && typeof v === "object") {
+                out[String(k)] = {
+                    cursor: root._nonNegInt(v.cursor, 0),
+                    scrollOffset: root._nonNegNumber(v.scrollOffset, 0)
+                };
+            }
+        }
+        return out;
+    }
+
+    function _slimFrame(f) {
+        if (!f || typeof f !== "object")
+            return null;
+        if (f.type !== "artist" && f.type !== "release" && f.type !== "playlist")
+            return null;
+        const prov = typeof f.provider === "string" ? f.provider : "";
+        const aid = f.artistId !== undefined && f.artistId !== null ? String(f.artistId) : "";
+        const key = (typeof f.key === "string" && f.key.length > 0)
+            ? f.key
+            : ((f.type === "artist" && prov && aid) ? (prov + ":" + aid) : root.keyOf(f.meta));
+        if (!key)
+            return null;
+        return {
+            type: f.type,
+            key: key,
+            provider: prov,
+            artistId: aid,
+            title: typeof f.title === "string" ? f.title : "",
+            meta: root._slimMeta(f.meta),
+            artistName: typeof f.artistName === "string" ? f.artistName : "",
+            subTab: root._nonNegInt(f.subTab, 0),
+            cursor: root._nonNegInt(f.cursor, 0),
+            scrollOffset: root._nonNegNumber(f.scrollOffset, 0),
+            scFeedKind: f.scFeedKind === "likes" ? "likes" : "reposts",
+            releaseKindFilter: (f.releaseKindFilter === "album" || f.releaseKindFilter === "single" || f.releaseKindFilter === "playlist")
+                ? f.releaseKindFilter : "all",
+            subTabState: root._slimSubTabState(f.subTabState)
+        };
+    }
+
+    function _normalizeSession(raw) {
+        const src = (raw && typeof raw === "object") ? raw : ({});
+        const rootTab = (src.rootTab === "foryou" || src.rootTab === "queue" || src.rootTab === "library")
+            ? src.rootTab : "queue";
+        const searchScope = (src.searchScope === "all" || src.searchScope === "tracks"
+            || src.searchScope === "artists" || src.searchScope === "albums" || src.searchScope === "playlists")
+            ? src.searchScope : "all";
+        const searchZone = src.searchZone === "artists" ? "artists" : "tracks";
+        const forYouZone = src.forYouZone === "artists" ? "artists" : "tracks";
+        const rc = (src.rootCursors && typeof src.rootCursors === "object") ? src.rootCursors : ({});
+        const sm = (src.scrollMemory && typeof src.scrollMemory === "object") ? src.scrollMemory : ({});
+        const snap = (src.rootSnapshot && typeof src.rootSnapshot === "object") ? src.rootSnapshot : ({});
+        const fyc = (src.forYouCursors && typeof src.forYouCursors === "object") ? src.forYouCursors : ({});
+        const fys = (src.forYouScroll && typeof src.forYouScroll === "object") ? src.forYouScroll : ({});
+
+        const stack = [];
+        if (Array.isArray(src.viewStack)) {
+            const start = Math.max(0, src.viewStack.length - 16);
+            for (let i = start; i < src.viewStack.length; ++i) {
+                const slim = root._slimFrame(src.viewStack[i]);
+                if (slim)
+                    stack.push(slim);
+            }
+        }
+
+        const searchText = typeof src.searchText === "string" ? src.searchText : "";
+        const rkFallback = searchText.trim().length > 0 ? "search" : rootTab;
+        const rootCursors = {
+            queue: root._nonNegInt(rc.queue, 0),
+            library: root._nonNegInt(rc.library, 0),
+            search: root._nonNegInt(rc.search, 0)
+        };
+        const scrollMemory = {
+            queue: root._nonNegNumber(sm.queue, 0),
+            library: root._nonNegNumber(sm.library, 0),
+            search: root._nonNegNumber(sm.search, 0),
+            searchGrid: root._nonNegNumber(sm.searchGrid, 0)
+        };
+        return {
+            v: 1,
+            rootTab: rootTab,
+            searchText: searchText,
+            searchScope: searchScope,
+            searchZone: searchZone,
+            artistStripCursor: root._nonNegInt(src.artistStripCursor, 0),
+            rootCursors: rootCursors,
+            scrollMemory: scrollMemory,
+            rootSnapshot: {
+                cursor: root._nonNegInt(snap.cursor, rootCursors[rkFallback] ?? 0),
+                artistCursor: root._nonNegInt(snap.artistCursor, root._nonNegInt(src.artistStripCursor, 0)),
+                searchZone: snap.searchZone === "artists" ? "artists" : searchZone,
+                scroll: root._nonNegNumber(snap.scroll, scrollMemory[rkFallback] ?? 0),
+                fromSearch: typeof snap.fromSearch === "boolean" ? snap.fromSearch : (searchText.trim().length > 0)
+            },
+            queueScrollManual: !!src.queueScrollManual,
+            queueManualTrackKey: typeof src.queueManualTrackKey === "string" ? src.queueManualTrackKey : "",
+            forYouSubTab: Math.max(0, Math.min(2, root._nonNegInt(src.forYouSubTab, 0))),
+            forYouDiscover: !!src.forYouDiscover,
+            forYouZone: forYouZone,
+            forYouArtistCursor: root._nonNegInt(src.forYouArtistCursor, 0),
+            forYouCursors: {
+                mix: root._nonNegInt(fyc.mix, 0),
+                discover: root._nonNegInt(fyc.discover, 0),
+                home: root._nonNegInt(fyc.home, 0),
+                vault: root._nonNegInt(fyc.vault, 0)
+            },
+            forYouScroll: {
+                mix: root._nonNegNumber(fys.mix, 0),
+                discover: root._nonNegNumber(fys.discover, 0),
+                home: root._nonNegNumber(fys.home, 0),
+                vault: root._nonNegNumber(fys.vault, 0),
+                artistsX: root._nonNegNumber(fys.artistsX, 0)
+            },
+            viewStack: stack
+        };
+    }
+
+    function _syncLegacySessionScalars(s) {
+        if (!s || typeof s !== "object")
+            return;
+        root.savedSearchText = s.searchText || "";
+        root.savedViewStack = Array.isArray(s.viewStack) ? s.viewStack : [];
+        root.savedSearchZone = s.searchZone || "tracks";
+        const rk = (s.searchText || "").trim().length > 0 && root.savedViewStack.length === 0 ? "search" : s.rootTab;
+        root.savedRootCursor = s.rootCursors?.[rk] ?? 0;
+        root.savedRootScroll = s.scrollMemory?.[rk] ?? 0;
+    }
+
+    function saveSession(obj) {
+        const normalized = root._normalizeSession(obj);
+        root.savedSession = normalized;
+        root._syncLegacySessionScalars(normalized);
+        root._sessionDirty = true;
+        if (root.sessionLoaded)
+            sessionSaveDebounce.restart();
+    }
+
+    function flushSessionToDisk() {
+        sessionSaveDebounce.stop();
+        if (!root.sessionLoaded)
+            return;
+        let serialized = "";
+        try {
+            serialized = JSON.stringify(root.savedSession);
+        } catch (e) {
+            return;
+        }
+        root._sessionDirty = false;
+        if (serialized === root._lastWrittenSessionJson)
+            return;
+        root._lastWrittenSessionJson = serialized;
+        sessionAdapter.sessionJson = serialized;
+        sessionFile.writeAdapter();
+    }
+
+    function _appendResolvedArtistToSession(provider, artistId, name) {
+        if (!provider || !artistId)
+            return;
+        const key = provider + ":" + artistId;
+        const cur = root._normalizeSession(root.savedSession);
+        const stack = cur.viewStack.slice();
+        const top = stack.length > 0 ? stack[stack.length - 1] : null;
+        if (!top || top.type !== "artist" || top.key !== key) {
+            stack.push({
+                type: "artist",
+                key: key,
+                provider: String(provider),
+                artistId: String(artistId),
+                title: String(name || "Artist"),
+                meta: null,
+                artistName: "",
+                subTab: 0,
+                cursor: 0,
+                scrollOffset: 0,
+                scFeedKind: "reposts",
+                releaseKindFilter: "all",
+                subTabState: ({})
+            });
+            cur.viewStack = stack;
+            root.saveSession(cur);
+            root.flushSessionToDisk();
+        }
+    }
+
+    Timer {
+        id: sessionSaveDebounce
+        interval: 400
+        repeat: false
+        onTriggered: root.flushSessionToDisk()
+    }
+
+    FileView {
+        id: sessionFile
+        path: Quickshell.statePath("tmus-session.json")
+        onLoaded: {
+            if (root.sessionLoaded)
+                return;
+            const rawStr = sessionAdapter.sessionJson || "";
+            if (!root._sessionDirty && rawStr.length > 0) {
+                try {
+                    const parsed = JSON.parse(rawStr);
+                    if (parsed && typeof parsed === "object") {
+                        const norm = root._normalizeSession(parsed);
+                        root.savedSession = norm;
+                        root._syncLegacySessionScalars(norm);
+                        if (norm.rootTab === "foryou" || norm.rootTab === "queue" || norm.rootTab === "library")
+                            root.tab = norm.rootTab;
+                        root._lastWrittenSessionJson = JSON.stringify(norm);
+                    }
+                } catch (e) {}
+            }
+            root.sessionLoaded = true;
+            root.sessionHydrated();
+            if (root._sessionDirty)
+                root.flushSessionToDisk();
+        }
+        onLoadFailed: err => {
+            if (root.sessionLoaded)
+                return;
+            root.sessionLoaded = true;
+            if (err === FileViewError.FileNotFound) {
+                try {
+                    const serialized = JSON.stringify(root.savedSession);
+                    root._lastWrittenSessionJson = serialized;
+                    sessionAdapter.sessionJson = serialized;
+                    writeAdapter();
+                } catch (e) {}
+            }
+            root.sessionHydrated();
+            if (root._sessionDirty)
+                root.flushSessionToDisk();
+        }
+
+        JsonAdapter {
+            id: sessionAdapter
+            property string sessionJson: ""
         }
     }
 
@@ -1420,7 +1716,6 @@ Singleton {
         root.cancelSlot("suggest");
         root.query = "";
         root.lastSearchSource = "";
-        root.savedSearchText = "";
         root.searchArtists = [];
         root.searchTracks = [];
         root.searchAlbums = [];
@@ -1450,7 +1745,6 @@ Singleton {
         const gen = ++root.searchGen;
         root.query = trimmed;
         root.lastSearchSource = src;
-        root.savedSearchText = trimmed;
         root.resultsKind = effectiveKind;
         root.searchLoading = true;
         root.searchError = "";
@@ -2031,7 +2325,8 @@ Singleton {
         }, 25000);
     }
 
-    function openArtistForTrack(trackOrEntry) {
+    function openArtistForTrack(trackOrEntry, persistent) {
+        const isPersistent = !!persistent;
         const t = trackOrEntry?.track || trackOrEntry;
         if (!t)
             return false;
@@ -2065,6 +2360,8 @@ Singleton {
             root.cancelSlot("artistResolve");
             root.artistResolving = false;
             root.openArtist(prov, directId, name, false);
+            if (isPersistent && !root.hasActivePersistentView)
+                root._appendResolvedArtistToSession(prov, directId, name);
             root.openArtistRequested(prov, directId, name);
             return true;
         }
@@ -2084,11 +2381,12 @@ Singleton {
         const rgen = ++root.artistResolveGen;
         root.artistResolving = true;
         root.artistError = "";
-        root._runArtistResolve(rgen, args, name, prov, "");
+        root._runArtistResolve(rgen, args, name, prov, "", isPersistent);
         return true;
     }
 
-    function openArtistOnOtherProvider(artistName, currentProvider) {
+    function openArtistOnOtherProvider(artistName, currentProvider, persistent) {
+        const isPersistent = !!persistent;
         const name = (artistName || "").trim();
         if (!name)
             return false;
@@ -2098,11 +2396,12 @@ Singleton {
         const rgen = ++root.artistResolveGen;
         root.artistResolving = true;
         const args = [root.bin, "artist-resolve", "--name", name, "--provider", other, "--json"];
-        root._runArtistResolve(rgen, args, name, other, otherLabel);
+        root._runArtistResolve(rgen, args, name, other, otherLabel, isPersistent);
         return true;
     }
 
-    function _runArtistResolve(rgen, args, fallbackName, fallbackProv, bridgeLabel) {
+    function _runArtistResolve(rgen, args, fallbackName, fallbackProv, bridgeLabel, persistent) {
+        const isPersistent = !!persistent;
         root.spawnJob("artistResolve", args, function(code, outText, errText) {
             if (rgen !== root.artistResolveGen)
                 return;
@@ -2122,6 +2421,8 @@ Singleton {
                 const rName = summary?.name || fallbackName || "";
                 if (rProv && rId) {
                     root.openArtist(rProv, rId, rName, false);
+                    if (isPersistent && !root.hasActivePersistentView)
+                        root._appendResolvedArtistToSession(rProv, rId, rName);
                     root.openArtistRequested(rProv, rId, rName);
                 } else if (bridgeLabel) {
                     root.toast("Not found on " + bridgeLabel, "search_off");
