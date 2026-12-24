@@ -9,7 +9,10 @@ local BRAIN_DIR = HOME ~= "" and (HOME .. "/.gemini/antigravity-cli/brain") or "
 
 local ACTIVE_POLL_MS = 2000
 local IDLE_POLL_MS = 5000
-local DISCOVERY_MIN_MS = 10000
+local BACKGROUND_POLL_MS = 15000
+local PRIMARY_BOARD_FALLBACK_MS = 20000
+local DISCOVERY_OPEN_MS = 15000
+local DISCOVERY_IDLE_MS = 30000
 local MAX_FILE_BYTES = 4 * 1024 * 1024
 local TAIL_SLICE_BYTES = 256 * 1024
 local MAX_STORED_MESSAGES = 80
@@ -24,6 +27,9 @@ local state = {
 	last_refresh_ms = 0,
 	error = nil,
 	blocks = {},
+	block_swarms = {},
+	widget_swarm_ref = false,
+	widget_view = nil,
 }
 
 local function now_ms()
@@ -31,20 +37,93 @@ local function now_ms()
 end
 
 local function trim(s)
-	if type(s) ~= "string" then return "" end
-	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+	if type(s) ~= "string" or s == "" then return "" end
+	local first = s:find("%S")
+	if not first then return "" end
+	local last = #s
+	while last >= first do
+		local b = s:byte(last)
+		if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then
+			break
+		end
+		last -= 1
+	end
+	return s:sub(first, last)
 end
 
-local function truncate(s, max_len)
-	if type(s) ~= "string" then return "" end
-	if #s <= max_len then return s end
-	return s:sub(1, math.max(1, max_len - 1)) .. "…"
+local function utf8_prefix_bytes(s, max_chars)
+	if type(s) ~= "string" or max_chars <= 0 then return "" end
+	if #s <= max_chars then return s end
+	if utf8 and utf8.offset then
+		local ok, pos = pcall(utf8.offset, s, max_chars + 1)
+		if ok then
+			if not pos then return s end
+			return s:sub(1, pos - 1)
+		end
+	end
+	local n = math.min(#s, max_chars)
+	while n > 0 do
+		local b = s:byte(n)
+		if b < 0x80 then
+			break
+		elseif b >= 0xC0 then
+			n -= 1
+			break
+		end
+		n -= 1
+	end
+	return s:sub(1, n)
 end
 
-local function one_line(s, max_len)
-	if type(s) ~= "string" then return "" end
-	local flat = trim(s:gsub("[\r\n\t]+", " "):gsub("  +", " "))
-	return truncate(flat, max_len)
+local function truncate(s, max_chars)
+	if type(s) ~= "string" or max_chars <= 0 then return "" end
+	if #s <= max_chars then return s end
+	if utf8 and utf8.offset then
+		local ok, over = pcall(utf8.offset, s, max_chars + 1)
+		if ok then
+			if not over then return s end
+			if max_chars == 1 then return "…" end
+			local ok2, cut = pcall(utf8.offset, s, max_chars)
+			if ok2 and cut then
+				return s:sub(1, cut - 1) .. "…"
+			end
+		end
+	end
+	return utf8_prefix_bytes(s, math.max(1, max_chars - 1)) .. "…"
+end
+
+local function one_line(s, max_chars)
+	if type(s) ~= "string" or s == "" or max_chars <= 0 then return "" end
+	local first = s:find("%S")
+	if not first then return "" end
+	-- Bound slice before whitespace collapsing so multi-KB messages stay O(max_chars).
+	local head_limit = math.min(#s, first + max_chars * 6 + 64)
+	local head = s:sub(first, head_limit)
+	if head_limit < #s then
+		local len = #head
+		while len > 0 do
+			local b = head:byte(len)
+			if b < 0x80 then
+				break
+			elseif b >= 0xC0 then
+				len -= 1
+				break
+			end
+			len -= 1
+		end
+		head = head:sub(1, len)
+	end
+	local flat = trim(head:gsub("[\r\n\t]+", " "):gsub("  +", " "))
+	if head_limit < #s and utf8 and utf8.len then
+		local ok, nchars = pcall(utf8.len, flat)
+		if ok and nchars and nchars <= max_chars then
+			if nchars == max_chars then
+				return truncate(flat, max_chars)
+			end
+			return flat .. "…"
+		end
+	end
+	return truncate(flat, max_chars)
 end
 
 local function short_model(m)
@@ -180,28 +259,7 @@ local function parse_board_tail(raw)
 	return msgs, head, last_time
 end
 
-local function load_swarm(conv_id)
-	local dir = BRAIN_DIR .. "/" .. conv_id .. "/.system_generated/swarm"
-	local swarm_raw = safe_read(dir .. "/swarm.json")
-	if not swarm_raw then return nil end
-
-	local members_raw = safe_read(dir .. "/members.json") or ""
-	local plan_raw = safe_read(dir .. "/plan.json") or ""
-	local board_raw = safe_read(dir .. "/board.jsonl") or ""
-
-	local tail_sig = #board_raw > 96 and board_raw:sub(-96) or board_raw
-	local sig = tostring(#swarm_raw)
-		.. ":" .. tostring(#members_raw)
-		.. ":" .. tostring(#plan_raw)
-		.. ":" .. tostring(#board_raw)
-		.. ":" .. tail_sig
-
-	local cached = state.cache[conv_id]
-	if cached and cached.sig == sig then
-		return cached.data
-	end
-
-	local swarm_meta = safe_json(swarm_raw) or {}
+local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t)
 	local members_doc = safe_json(members_raw) or {}
 	local plan_doc = safe_json(plan_raw)
 	local messages, head, last_post_time = parse_board_tail(board_raw)
@@ -300,8 +358,81 @@ local function load_swarm(conv_id)
 		messages = messages,
 	}
 
-	state.cache[conv_id] = { sig = sig, data = data }
+	local board_len = #board_raw
+	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
+	state.cache[conv_id] = {
+		swarm_meta = swarm_meta,
+		members_raw = members_raw,
+		plan_raw = plan_raw,
+		board_len = board_len,
+		board_tail = board_tail,
+		last_checked_ms = t,
+		last_board_ms = t,
+		data = data,
+	}
 	return data
+end
+
+local function load_swarm(conv_id, opts)
+	local dir = BRAIN_DIR .. "/" .. conv_id .. "/.system_generated/swarm"
+	local cached = state.cache[conv_id]
+	local force = opts and opts.force == true
+	local is_open = opts and opts.is_open == true
+	local is_primary = opts and opts.is_primary == true
+	local t = (opts and opts.now) or now_ms()
+
+	if cached and not force then
+		local hot = is_primary or is_open
+		if not hot and (t - cached.last_checked_ms) < BACKGROUND_POLL_MS then
+			return cached.data, false
+		end
+
+		local members_raw = safe_read(dir .. "/members.json") or ""
+		local plan_raw = safe_read(dir .. "/plan.json") or ""
+		cached.last_checked_ms = t
+
+		local meta_changed = (members_raw ~= cached.members_raw) or (plan_raw ~= cached.plan_raw)
+		local need_board = meta_changed or (hot and (t - cached.last_board_ms) >= PRIMARY_BOARD_FALLBACK_MS)
+		if not need_board then
+			return cached.data, false
+		end
+
+		local board_raw = safe_read(dir .. "/board.jsonl") or ""
+		cached.last_board_ms = t
+		local board_len = #board_raw
+		local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
+		if not meta_changed and board_len == cached.board_len and board_tail == cached.board_tail then
+			return cached.data, false
+		end
+		return parse_and_cache_swarm(conv_id, cached.swarm_meta, members_raw, plan_raw, board_raw, t), true
+	end
+
+	local swarm_meta = cached and cached.swarm_meta or nil
+	if not swarm_meta then
+		local swarm_raw = safe_read(dir .. "/swarm.json")
+		if not swarm_raw then return nil, false end
+		swarm_meta = safe_json(swarm_raw) or {}
+	end
+
+	local members_raw = safe_read(dir .. "/members.json") or ""
+	local plan_raw = safe_read(dir .. "/plan.json") or ""
+	local board_raw = safe_read(dir .. "/board.jsonl") or ""
+
+	local board_len = #board_raw
+	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
+
+	if cached
+		and cached.members_raw == members_raw
+		and cached.plan_raw == plan_raw
+		and cached.board_len == board_len
+		and cached.board_tail == board_tail
+	then
+		cached.last_checked_ms = t
+		cached.last_board_ms = t
+		return cached.data, false
+	end
+
+	return parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t), true
 end
 
 local function has_open_blocks()
@@ -318,87 +449,10 @@ local function has_open_blocks()
 			any = true
 		else
 			state.blocks[id] = nil
+			state.block_swarms[id] = nil
 		end
 	end
 	return any
-end
-
-local function notify_views()
-	tern.chrome.refresh()
-	for id, block_cx in pairs(state.blocks) do
-		if block_cx then
-			local ok = pcall(function() block_cx:render() end)
-			if not ok then
-				state.blocks[id] = nil
-			end
-		else
-			state.blocks[id] = nil
-		end
-	end
-end
-
-local function sort_swarms(list)
-	table.sort(list, function(a, b)
-		local a_run = a.working > 0
-		local b_run = b.working > 0
-		if a_run ~= b_run then return a_run end
-		local a_live = a.alive_workers > 0
-		local b_live = b.alive_workers > 0
-		if a_live ~= b_live then return a_live end
-		if a.sort_time ~= b.sort_time then
-			return a.sort_time > b.sort_time
-		end
-		return a.id > b.id
-	end)
-end
-
-local function refresh_swarms(force_discovery)
-	if BRAIN_DIR == "" then
-		state.error = "HOME не задан"
-		return
-	end
-	local t = now_ms()
-	local need_discovery = force_discovery or #state.swarms == 0 or (t - state.last_discovery_ms >= DISCOVERY_MIN_MS)
-
-	local ids = {}
-	if need_discovery then
-		state.last_discovery_ms = t
-		local ok, entries = pcall(tern.fs.list, BRAIN_DIR)
-		if not ok or type(entries) ~= "table" then
-			state.error = nil
-			state.swarms = {}
-			state.by_id = {}
-			state.last_refresh_ms = t
-			notify_views()
-			return
-		end
-		for _, entry in ipairs(entries) do
-			if tern.fs.exists(BRAIN_DIR .. "/" .. entry .. "/.system_generated/swarm/swarm.json") then
-				ids[#ids + 1] = entry
-			end
-		end
-	else
-		for _, s in ipairs(state.swarms) do
-			ids[#ids + 1] = s.id
-		end
-	end
-
-	local list = {}
-	local by_id = {}
-	for _, conv_id in ipairs(ids) do
-		local sw = load_swarm(conv_id)
-		if sw then
-			list[#list + 1] = sw
-			by_id[conv_id] = sw
-		end
-	end
-	sort_swarms(list)
-
-	state.swarms = list
-	state.by_id = by_id
-	state.error = nil
-	state.last_refresh_ms = t
-	notify_views()
 end
 
 local function primary_swarm()
@@ -473,7 +527,7 @@ local function build_widget_card()
 		local include = m.state ~= "killed" or (sw.working == 0 and sw.waiting == 0 and shown_members < 4)
 		if include and #rows < 24 then
 			rows[#rows + 1] = {
-				label = m.name .. " · " .. m.short_model,
+				label = truncate(m.name .. " · " .. m.short_model, 64),
 				text = m.state .. " · #" .. tostring(m.last_read_seq),
 				tone = m.state == "working" and "accent" or "muted",
 			}
@@ -490,16 +544,17 @@ local function build_widget_card()
 			if #rows >= 30 then break end
 			local msg = sw.messages[i]
 			rows[#rows + 1] = {
-				label = "#" .. tostring(msg.seq) .. " · " .. msg.agent,
+				label = truncate("#" .. tostring(msg.seq) .. " · " .. msg.agent, 48),
 				text = one_line(msg.text, 56),
 				tone = "muted",
 			}
 		end
 	end
 
+	local time_label = short_time(sw.last_post_time)
 	rows[#rows + 1] = {
 		id = "ctrl",
-		label = short_time(sw.last_post_time) ~= "" and short_time(sw.last_post_time) or sw.short_id,
+		label = time_label ~= "" and time_label or sw.short_id,
 		text = "",
 		tone = "muted",
 		actions = {
@@ -511,19 +566,156 @@ local function build_widget_card()
 	return rows
 end
 
+local function build_widget_view()
+	local text, tone, val = widget_summary()
+	return {
+		text = text,
+		tone = tone,
+		value = val,
+		card = build_widget_card(),
+	}
+end
+
+local function notify_views(swarms_changed, force)
+	local new_primary = primary_swarm()
+	local primary_ref = new_primary or false
+	if force or state.widget_view == nil or primary_ref ~= state.widget_swarm_ref then
+		state.widget_swarm_ref = primary_ref
+		state.widget_view = build_widget_view()
+		tern.chrome.refresh()
+	end
+	if force or swarms_changed then
+		for id, block_cx in pairs(state.blocks) do
+			if block_cx then
+				local ok = pcall(function() block_cx:render() end)
+				if not ok then
+					state.blocks[id] = nil
+					state.block_swarms[id] = nil
+				end
+			else
+				state.blocks[id] = nil
+				state.block_swarms[id] = nil
+			end
+		end
+	end
+end
+
+local function sort_swarms(list)
+	table.sort(list, function(a, b)
+		local a_run = a.working > 0
+		local b_run = b.working > 0
+		if a_run ~= b_run then return a_run end
+		local a_live = a.alive_workers > 0
+		local b_live = b.alive_workers > 0
+		if a_live ~= b_live then return a_live end
+		if a.sort_time ~= b.sort_time then
+			return a.sort_time > b.sort_time
+		end
+		return a.id > b.id
+	end)
+end
+
+local function refresh_swarms(force_discovery)
+	if BRAIN_DIR == "" then
+		state.error = "HOME не задан"
+		return
+	end
+	local t = now_ms()
+	local open_swarm_ids = {}
+	local any_open = false
+	for id, sid in pairs(state.block_swarms) do
+		if state.blocks[id] then
+			any_open = true
+			if sid then open_swarm_ids[sid] = true end
+		else
+			state.block_swarms[id] = nil
+		end
+	end
+	local discovery_min = any_open and DISCOVERY_OPEN_MS or DISCOVERY_IDLE_MS
+	local need_discovery = force_discovery or #state.swarms == 0 or (t - state.last_discovery_ms >= discovery_min)
+
+	local ids = {}
+	if need_discovery then
+		state.last_discovery_ms = t
+		local ok, entries = pcall(tern.fs.list, BRAIN_DIR)
+		if not ok or type(entries) ~= "table" then
+			local had_swarms = #state.swarms > 0
+			state.error = nil
+			state.swarms = {}
+			state.by_id = {}
+			state.last_refresh_ms = t
+			notify_views(had_swarms, force_discovery)
+			return
+		end
+		for _, entry in ipairs(entries) do
+			if tern.fs.exists(BRAIN_DIR .. "/" .. entry .. "/.system_generated/swarm/swarm.json") then
+				ids[#ids + 1] = entry
+			end
+		end
+	else
+		for _, s in ipairs(state.swarms) do
+			ids[#ids + 1] = s.id
+		end
+	end
+
+	local prev_primary_id = state.swarms[1] and state.swarms[1].id or nil
+	local list = {}
+	local by_id = {}
+	local any_changed = false
+	for _, conv_id in ipairs(ids) do
+		local sw, changed = load_swarm(conv_id, {
+			force = force_discovery,
+			is_open = open_swarm_ids[conv_id] == true,
+			is_primary = conv_id == prev_primary_id,
+			now = t,
+		})
+		if sw then
+			list[#list + 1] = sw
+			by_id[conv_id] = sw
+			if changed then any_changed = true end
+		end
+	end
+	sort_swarms(list)
+
+	if need_discovery then
+		for conv_id in pairs(state.cache) do
+			if not by_id[conv_id] then
+				state.cache[conv_id] = nil
+				any_changed = true
+			end
+		end
+	end
+
+	if not any_changed then
+		if #list ~= #state.swarms then
+			any_changed = true
+		else
+			for i = 1, #list do
+				if list[i] ~= state.swarms[i] then
+					any_changed = true
+					break
+				end
+			end
+		end
+	end
+
+	state.swarms = list
+	state.by_id = by_id
+	state.error = nil
+	state.last_refresh_ms = t
+	notify_views(any_changed, force_discovery)
+end
+
+-- Prebuild initial empty widget view so `render` stays strictly O(1) with zero allocations.
+state.widget_view = build_widget_view()
+
 tern.chrome.widget("swarm", {
 	name = "Swarm Board",
 	description = "Живой статус Antigravity /swarm: воркеры, план и последние сообщения борды",
 	icon = "layers",
 	styles = { "text", "ring" },
 	render = function()
-		local text, tone, val = widget_summary()
-		return {
-			text = text,
-			tone = tone,
-			value = val,
-			card = build_widget_card(),
-		}
+		return state.widget_view
 	end,
 })
 
@@ -544,11 +736,13 @@ end)
 
 local function resolve_swarm(bstate)
 	if bstate.swarm_id and state.by_id[bstate.swarm_id] then
+		state.block_swarms[bstate.id] = bstate.swarm_id
 		return state.by_id[bstate.swarm_id]
 	end
 	local sw = state.swarms[1]
 	if sw then
 		bstate.swarm_id = sw.id
+		state.block_swarms[bstate.id] = sw.id
 	end
 	return sw
 end
@@ -567,12 +761,19 @@ local function truncate_message_body(text)
 		total += 1
 		if total <= PREVIEW_LINES then
 			lines[#lines + 1] = line
+		else
+			break
 		end
 	end
 	local joined = table.concat(lines, "\n")
-	local cut = total > PREVIEW_LINES or #joined > PREVIEW_CHARS
-	if #joined > PREVIEW_CHARS then
-		joined = joined:sub(1, PREVIEW_CHARS) .. "…"
+	local char_len = #joined
+	if utf8 and utf8.len then
+		local ok, n = pcall(utf8.len, joined)
+		if ok and n then char_len = n end
+	end
+	local cut = total > PREVIEW_LINES or char_len > PREVIEW_CHARS
+	if char_len > PREVIEW_CHARS then
+		joined = truncate(joined, PREVIEW_CHARS + 1)
 	elseif total > PREVIEW_LINES then
 		joined = joined .. "\n…"
 	end
@@ -907,6 +1108,7 @@ local function handle_action(bstate, act, cx)
 			local idx = swarm_index(bstate.swarm_id)
 			local nxt = math.min(#state.swarms, idx + 1)
 			bstate.swarm_id = state.swarms[nxt].id
+			state.block_swarms[bstate.id] = bstate.swarm_id
 			bstate.agent_filter = nil
 			bstate.expanded = {}
 		end
@@ -916,6 +1118,7 @@ local function handle_action(bstate, act, cx)
 			local idx = swarm_index(bstate.swarm_id)
 			local prev = math.max(1, idx - 1)
 			bstate.swarm_id = state.swarms[prev].id
+			state.block_swarms[bstate.id] = bstate.swarm_id
 			bstate.agent_filter = nil
 			bstate.expanded = {}
 		end
