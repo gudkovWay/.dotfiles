@@ -9,3 +9,10 @@ cleanup = "python3 ~/.config/worktrunk/projects/post-merge-cleanup {{ args }}"
 deps = "sh ~/.config/worktrunk/projects/deps-bootstrap {{ args }}"
 env = "python3 ~/.config/worktrunk/projects/project-environment {{ args }}"
 ship = "python3 ~/.config/worktrunk/projects/personal-ship {{ args }}"
+squash = "python3 ~/.config/worktrunk/projects/history-hygiene {{ args }}"
+
+[pre-merge]
+history-hygiene = "python3 ~/.config/worktrunk/projects/history-hygiene --audit --gate --base {{ target }}"
+
+[pre-remove]
+stop-dev = "python3 ~/.config/worktrunk/projects/stop-worktree-dev --worktree {{ worktree_path }}"

@@ -10,6 +10,10 @@ HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --no-private >/de
 test -f "$TMP/config/worktrunk/config.toml"
 test -L "$TMP/config/worktrunk/projects/guarded-run"
 test -L "$TMP/config/worktrunk/projects/resource_guard.py"
+test -L "$TMP/config/worktrunk/projects/history-hygiene"
+test -x "$TMP/config/worktrunk/projects/history-hygiene"
+test -L "$TMP/config/worktrunk/projects/stop-worktree-dev"
+test -x "$TMP/config/worktrunk/projects/stop-worktree-dev"
 test -L "$TMP/config/hypr/scripts/apps-open.py"
 test -L "$TMP/config/hypr/scripts/app_picker_overlay.py"
 test -L "$TMP/config/tern/plugins/tg-post"
@@ -62,5 +66,5 @@ printf '[aliases]\ncleanup = "python3 /opt/custom/cleanup {{ args }}"\nfoo = "ec
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" DOTFILES_PRIVATE="$TMP/priv" "$REPO/install.sh" >/dev/null
 test -L "$TMP/config/systemd/user/sample.service.d/10-test.conf"
 test ! -e "$TMP/config/user/sample.service.d/10-test.conf"
-python3 -c "import tomllib, sys; d = tomllib.load(open('$TMP/config/worktrunk/config.toml', 'rb')); assert d['aliases']['cleanup'].startswith('python3 /opt/custom/'); assert d['aliases']['foo'] == 'echo ok'; assert 'deps' in d['aliases']"
+python3 -c "import tomllib, sys; d = tomllib.load(open('$TMP/config/worktrunk/config.toml', 'rb')); assert d['aliases']['cleanup'].startswith('python3 /opt/custom/'); assert d['aliases']['foo'] == 'echo ok'; assert 'deps' in d['aliases']; assert 'squash' in d['aliases']; assert 'history-hygiene' in d['pre-merge']; assert 'stop-dev' in d['pre-remove']; assert '\"{{' not in d['pre-remove']['stop-dev'] and '\"{{' not in d['pre-merge']['history-hygiene']"
 echo "install-smoke: OK"

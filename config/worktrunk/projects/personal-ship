@@ -723,6 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rebase", action="store_true", help="Rebase branch onto target if behind before merging")
     p.add_argument("--local-only", action="store_true", help="Skip fetch/push (for local-only repos without origin)")
     p.add_argument("--no-verify", action="store_true", help="Skip [ship].verify commands (explicit override)")
+    p.add_argument("--no-squash", action="store_true", help="Skip Stage 2 automatic history-hygiene squash on bloat")
     p.add_argument("--no-deploy", action="store_true", help="Skip Stage 4 live deploy hook")
     p.add_argument("--no-cleanup", action="store_true", help="Skip Stage 5 automatic worktree cleanup")
     p.add_argument(
@@ -881,6 +882,102 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         prev_sha = git(primary, "rev-parse", default_branch)
+
+        # Stage 2b: History-hygiene gate (before --ff-only merge; never mutates HEAD during --dry-run)
+        hygiene_info: dict[str, Any] = {"status": "skipped", "reason": "history-hygiene script not found"}
+        hygiene_script = Path(__file__).resolve().parent / "history-hygiene"
+        if not hygiene_script.is_file():
+            hygiene_script = Path.home() / ".config/worktrunk/projects/history-hygiene"
+        if hygiene_script.is_file():
+            audit_res = run(
+                [
+                    sys.executable,
+                    str(hygiene_script),
+                    "--cwd",
+                    str(worktree),
+                    "--audit",
+                    "--base",
+                    base_ref,
+                    "--json",
+                ],
+                check=False,
+            )
+            if audit_res.returncode != 0:
+                raise ShipError(
+                    f"history-hygiene --audit failed ({audit_res.returncode}): "
+                    f"{audit_res.stderr.strip() or audit_res.stdout.strip()}"
+                )
+            try:
+                audit_data = json.loads(audit_res.stdout)
+            except ValueError as exc:
+                raise ShipError(f"Invalid JSON from history-hygiene --audit: {audit_res.stdout!r}") from exc
+
+            verdict = str(audit_data.get("verdict") or "clean")
+            buckets = audit_data.get("topic_buckets") or {}
+            hygiene_info = {
+                "verdict": verdict,
+                "commit_count": audit_data.get("commit_count", 0),
+                "churn_ratio": audit_data.get("churn_ratio", 0.0),
+                "noise_commits": audit_data.get("noise_commits", 0),
+                "topic_count": len(buckets),
+                "action": verdict,
+            }
+            if verdict == "warn" and not args.json:
+                print(
+                    f"WARN [hygiene]: {branch} has {hygiene_info['commit_count']} commits "
+                    f"(churn={hygiene_info['churn_ratio']}, noise={hygiene_info['noise_commits']})",
+                    file=sys.stderr,
+                )
+            elif verdict == "bloat":
+                if args.no_squash:
+                    hygiene_info["action"] = "bypassed(--no-squash)"
+                elif audit_data.get("remote_branch_exists"):
+                    rsha = str(audit_data.get("remote_sha") or "")
+                    raise GuardRefused(
+                        f"History bloat detected on '{branch}' ({hygiene_info['commit_count']} commits), "
+                        f"and origin/{branch} already exists ({rsha[:10]}). "
+                        "Refusing auto-squash on a pushed branch; run explicit `wt squash -- --plan <plan.json>` "
+                        f"(then push with `--force-with-lease=refs/heads/{branch}:{rsha}`) or pass `--no-squash`."
+                    )
+                elif len(buckets) <= 1:
+                    auto_cmd = [
+                        sys.executable,
+                        str(hygiene_script),
+                        "--cwd",
+                        str(worktree),
+                        "--auto",
+                        "--base",
+                        base_ref,
+                        "--json",
+                    ]
+                    if args.dry_run:
+                        auto_cmd.append("--dry-run")
+                    sq_res = run(auto_cmd, check=False)
+                    if sq_res.returncode == EXIT_GUARD_REFUSED:
+                        err_detail = sq_res.stderr.strip() or sq_res.stdout.strip()
+                        raise GuardRefused(f"History-hygiene auto-squash refused: {err_detail}")
+                    if sq_res.returncode != 0:
+                        err_detail = sq_res.stderr.strip() or sq_res.stdout.strip()
+                        raise ShipError(f"History-hygiene auto-squash failed: {err_detail}")
+                    sq_data = json.loads(sq_res.stdout)
+                    if args.dry_run:
+                        hygiene_info["action"] = "would-auto-squash"
+                    else:
+                        if not sq_data.get("tree_match"):
+                            raise ShipError("history-hygiene --auto did not confirm 0-byte tree match")
+                        hygiene_info["action"] = "auto-squashed"
+                        hygiene_info["backup_ref"] = sq_data.get("backup_ref")
+                        hygiene_info["old_head"] = sq_data.get("old_head")
+                        hygiene_info["new_head"] = sq_data.get("new_head")
+                else:
+                    plan_json = json.dumps(audit_data.get("suggested_plan", {"commits": []}), indent=2)
+                    raise GuardRefused(
+                        f"History bloat detected across {len(buckets)} topic buckets "
+                        f"({', '.join(sorted(buckets))}); refusing silent multi-topic squash.\n"
+                        f"Run `wt squash -- --plan <plan.json>` then `wt ship` (or pass `--no-squash`).\n"
+                        f"Suggested plan skeleton:\n{plan_json}"
+                    )
+
         tip_sha = git(worktree, "rev-parse", "HEAD")
 
         # Stage 3: Integrate into default branch & push
@@ -986,6 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
             "target": default_branch,
             "manifest": str(manifest_path) if manifest_path else None,
             "verify": verify_steps,
+            "hygiene": hygiene_info,
             "integrate": integrate_info,
             "deploy": deploy_info,
             "cleanup": cleanup_info,

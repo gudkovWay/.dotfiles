@@ -212,8 +212,50 @@ def is_uninspectable_helper(process: Path) -> bool:
     return False
 
 
-def ensure_idle(tree: Path) -> None:
-    """Block if any non-ancestor user process has cwd inside the target worktree."""
+def find_stop_dev_script() -> Path | None:
+    sibling = HOOKS_BASE / "stop-worktree-dev"
+    if sibling.is_file():
+        return sibling
+    installed = Path.home() / ".config/worktrunk/projects/stop-worktree-dev"
+    if installed.is_file():
+        return installed
+    return None
+
+
+def ensure_idle(tree: Path, *, keep_dev: bool = False) -> list[dict[str, Any]]:
+    """Block if any non-dev, non-ancestor user process has cwd inside the target worktree.
+
+    When `keep_dev` is False and `stop-worktree-dev` is available, disposable dev servers
+    are classified and returned so cleanup can proceed to merge-proof verification and
+    only stop them after merge proof succeeds.
+    """
+    if not keep_dev:
+        stop_dev = find_stop_dev_script()
+        if stop_dev is not None:
+            res = run(
+                [sys.executable, str(stop_dev), "--worktree", str(tree), "--dry-run", "--json"],
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                try:
+                    data = json.loads(res.stdout)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    non_dev = data.get("non_dev") or []
+                    if non_dev:
+                        first = non_dev[0]
+                        raise Deferred(
+                            f"worktree is in use by PID {first.get('pid')} ({first.get('comm')})"
+                        )
+                    uninspectable = data.get("uninspectable") or []
+                    if uninspectable:
+                        first = uninspectable[0]
+                        raise Deferred(
+                            f"cannot establish process ownership for PID {first.get('pid')}"
+                        )
+                    return list(data.get("matched") or [])
+
     anc = own_ancestors()
     root = tree.resolve()
     my_uid = os.getuid()
@@ -239,6 +281,7 @@ def ensure_idle(tree: Path) -> None:
             if is_uninspectable_helper(process):
                 continue
             raise Deferred(f"cannot establish process ownership for PID {pid}") from exc
+    return []
 
 
 def is_ancestor(primary: Path, commit: str, target_ref: str) -> bool:
@@ -465,6 +508,7 @@ def cleanup_flow(args: argparse.Namespace) -> dict[str, Any]:
     if len(matches) > 1:
         raise Deferred(f"branch {branch!r} is checked out in multiple worktrees")
     target_tree: Path | None = None
+    detected_dev_servers: list[dict[str, Any]] = []
     if matches:
         target_tree = Path(matches[0]["worktree"]).resolve()
         if target_tree == primary:
@@ -476,7 +520,7 @@ def cleanup_flow(args: argparse.Namespace) -> dict[str, Any]:
             sample = ", ".join(dirty[:8])
             more = f" (+{len(dirty) - 8} more)" if len(dirty) > 8 else ""
             raise Deferred(f"worktree has uncommitted/untracked changes: {sample}{more}")
-        ensure_idle(target_tree)
+        detected_dev_servers = ensure_idle(target_tree, keep_dev=args.keep_dev)
 
     local_sha = local_tip(primary, branch)
     if local_sha is None:
@@ -526,7 +570,26 @@ def cleanup_flow(args: argparse.Namespace) -> dict[str, Any]:
             "merge_proof": proof,
             "remote": remote_result,
             "cleanup_mode": cleanup_mode,
+            "dev_servers_detected": detected_dev_servers,
+            "dev_servers_stopped": [],
         }
+
+    # Stop disposable dev servers only after merge-proof succeeds (never on --dry-run).
+    dev_servers_stopped: list[dict[str, Any]] = []
+    if target_tree and detected_dev_servers and not args.keep_dev:
+        stop_dev = find_stop_dev_script()
+        if stop_dev is not None:
+            stop_res = run(
+                [sys.executable, str(stop_dev), "--worktree", str(target_tree), "--json"],
+                check=False,
+            )
+            if stop_res.returncode == 0 and stop_res.stdout.strip():
+                try:
+                    stop_data = json.loads(stop_res.stdout)
+                    if isinstance(stop_data, dict):
+                        dev_servers_stopped = list(stop_data.get("stopped") or [])
+                except ValueError:
+                    pass
 
     # Move out of the target worktree before removing it.
     os.chdir(primary)
@@ -575,6 +638,7 @@ def cleanup_flow(args: argparse.Namespace) -> dict[str, Any]:
         "branch_outcome": branch_outcome,
         "merge_proof": proof,
         "remote": remote_result,
+        "dev_servers_stopped": dev_servers_stopped,
         "primary_ff": primary_ff,
     }
     post_hooks = run_post_hooks(primary, branch, meta)
@@ -591,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cwd", help="working directory (defaults to current directory)")
     parser.add_argument("--dry-run", action="store_true", help="verify merge and print plan without deleting")
     parser.add_argument("--keep-remote", action="store_true", help="keep remote origin/<branch>")
+    parser.add_argument("--keep-dev", action="store_true", help="do not stop disposable dev servers (defer if running)")
     parser.add_argument("--no-ff-primary", action="store_true", help="do not fast-forward primary checkout")
     parser.add_argument("--no-fetch", action="store_true", help="skip git fetch --prune origin")
     parser.add_argument("--no-forge", action="store_true", help="skip glab/gh API lookup, use git ancestry only")

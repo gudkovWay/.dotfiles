@@ -180,6 +180,86 @@ class PersonalShipTests(unittest.TestCase):
         refused = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(self.work_repo), "--doctor"], env=self.base_env)
         self.assertEqual(refused.returncode, 2, refused.stderr)
 
+    def test_stage2_hygiene_single_topic_auto_squash_and_dry_run_safety(self) -> None:
+        bare = self.tmp / "remote-sq.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "squash-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        wt = repo / ".worktrees" / "feat-bloat"
+        run_cmd(["git", "worktree", "add", "-b", "feat-bloat", str(wt)], cwd=repo)
+        for i in range(7):
+            (wt / "src").mkdir(exist_ok=True)
+            (wt / "src" / "app.py").write_text(f"v={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "src/app.py"], cwd=wt)
+            msg = "feat(src): add app" if i == 0 else f"fix(src): tweak {i}"
+            run_cmd(["git", "commit", "-m", msg], cwd=wt)
+
+        head_before = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        tree_before = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt).stdout.strip()
+
+        # --dry-run MUST NOT mutate HEAD
+        dry = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--dry-run", "--json"], env=self.base_env)
+        self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+        dry_data = json.loads(dry.stdout)
+        self.assertEqual(dry_data["hygiene"]["verdict"], "bloat")
+        self.assertEqual(dry_data["hygiene"]["action"], "would-auto-squash")
+        self.assertEqual(run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip(), head_before)
+
+        # Real ship auto-squashes single-topic bloat into 1 commit with 0-byte tree proof
+        ship = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(ship.returncode, 0, ship.stderr + ship.stdout)
+        ship_data = json.loads(ship.stdout)
+        self.assertEqual(ship_data["hygiene"]["action"], "auto-squashed")
+        self.assertEqual(run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=repo).stdout.strip(), tree_before)
+        # Main now has only 2 commits total (init + 1 squashed commit)
+        count = len(run_cmd(["git", "rev-list", "HEAD"], cwd=repo).stdout.strip().splitlines())
+        self.assertEqual(count, 2)
+
+    def test_stage2_hygiene_multi_topic_and_pushed_fail_closed_with_no_squash_opt_out(self) -> None:
+        bare = self.tmp / "remote-multi.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "multi-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        wt = repo / ".worktrees" / "feat-multi-bloat"
+        run_cmd(["git", "worktree", "add", "-b", "feat-multi-bloat", str(wt)], cwd=repo)
+        (wt / "mod_a").mkdir()
+        (wt / "mod_b").mkdir()
+        for i in range(7):
+            p = (wt / "mod_a" / "a.py") if i % 2 == 0 else (wt / "mod_b" / "b.py")
+            p.write_text(f"v={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", str(p.relative_to(wt))], cwd=wt)
+            run_cmd(["git", "commit", "-m", f"feat: step {i}"], cwd=wt)
+
+        # Multi-topic bloat fails closed (exit 2) with plan skeleton
+        res = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt)], env=self.base_env)
+        self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+        self.assertIn("Suggested plan skeleton", res.stderr)
+
+        # --no-squash opt-out bypasses gate cleanly
+        res_bypass = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--no-squash", "--dry-run", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(res_bypass.returncode, 0, res_bypass.stderr + res_bypass.stdout)
+        self.assertEqual(json.loads(res_bypass.stdout)["hygiene"]["action"], "bypassed(--no-squash)")
+
+        # Single-topic bloat already pushed to origin/<branch> fails closed (exit 2)
+        wt2 = repo / ".worktrees" / "feat-pushed-bloat"
+        run_cmd(["git", "worktree", "add", "-b", "feat-pushed-bloat", str(wt2)], cwd=repo)
+        for i in range(7):
+            (wt2 / "only.py").write_text(f"v={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "only.py"], cwd=wt2)
+            run_cmd(["git", "commit", "-m", f"feat: step {i}"], cwd=wt2)
+        run_cmd(["git", "push", "-u", "origin", "feat-pushed-bloat"], cwd=wt2)
+
+        res_pushed = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt2)], env=self.base_env)
+        self.assertEqual(res_pushed.returncode, 2, res_pushed.stderr + res_pushed.stdout)
+        self.assertIn("already exists", res_pushed.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
