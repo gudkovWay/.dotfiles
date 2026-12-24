@@ -294,9 +294,10 @@ Scope {
         const row = resultsView.currentItem;
         const p = pos ?? (row ? row.mapToItem(null, row.width - menu.width - 8, row.height - 4) : Qt.point(0, 0));
         const win = menu.parent;
-        menu.flipped = p.y + menu.height > win.height - 8;
+        const expectedHeight = items.length * 36 + 12;
+        menu.flipped = p.y + expectedHeight > win.height - 8;
         menu.x = Math.max(8, Math.min(p.x, win.width - menu.width - 8));
-        menu.y = menu.flipped ? p.y - menu.height : p.y;
+        menu.y = menu.flipped ? Math.max(8, p.y - expectedHeight) : p.y;
         menuOpen = true;
     }
 
@@ -322,16 +323,20 @@ Scope {
 
     function menuKey(event) {
         const n = menuItems.length;
-        if (event.key === Qt.Key_Escape)
-            closeMenu();
-        else if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab)
+        if (event.key === Qt.Key_Escape) {
+            if (!event.isAutoRepeat)
+                closeMenu();
+        } else if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab) {
             menu.current = (menu.current + 1) % n;
-        else if (event.key === Qt.Key_Up)
+        } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Backtab) {
             menu.current = (Math.max(menu.current, 0) - 1 + n) % n;
-        else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && menu.current >= 0)
-            runMenu(menuItems[menu.current].action);
-        else if (event.key === Qt.Key_Menu)
-            closeMenu();
+        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && menu.current >= 0) {
+            if (!event.isAutoRepeat)
+                runMenu(menuItems[menu.current].action);
+        } else if (event.key === Qt.Key_Menu) {
+            if (!event.isAutoRepeat)
+                closeMenu();
+        }
         // Everything else is swallowed so it doesn't reach the search field
         event.accepted = true;
     }
@@ -393,12 +398,12 @@ Scope {
     }
 
     function handleKey(event) {
-        const ctrl = event.modifiers & Qt.ControlModifier;
+        const ctrl = !!(event.modifiers & Qt.ControlModifier);
         // P on any layout: Qt reports the RU layout's "З" as a different key, the scancode is the same
         const isP = event.key === Qt.Key_P || event.nativeScanCode === 33;
         const isH = event.key === Qt.Key_H || event.nativeScanCode === 43;
-        const shift = event.modifiers & Qt.ShiftModifier;
-        const up = event.key === Qt.Key_Up;
+        const shift = !!(event.modifiers & Qt.ShiftModifier);
+        const up = event.key === Qt.Key_Up || event.key === Qt.Key_Backtab;
         const down = event.key === Qt.Key_Down;
         const navigate = up || down || event.key === Qt.Key_Tab;
 
@@ -411,30 +416,39 @@ Scope {
         }
 
         if (event.key === Qt.Key_Escape) {
-            hide();
+            if (!event.isAutoRepeat)
+                hide();
         } else if (mode && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-            activateItem(modeView.currentItem?.modelData ?? null, ctrl);
+            if (!event.isAutoRepeat)
+                activateItem(modeView.currentItem?.modelData ?? null, ctrl);
         } else if (mode && navigate) {
             selectRow(modeView, modeView.currentIndex + (up ? -1 : 1));
         } else if (mode) {
             return;
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            if (answer)
-                copyAnswer();
-            else
-                launch(resultsView.currentItem?.modelData ?? null);
-        } else if (event.key === Qt.Key_Menu || shift && event.key === Qt.Key_F10) {
-            openMenu(resultsView.currentItem?.modelData ?? null);
+            if (!event.isAutoRepeat) {
+                if (answer)
+                    copyAnswer();
+                else
+                    launch(resultsView.currentItem?.modelData ?? null);
+            }
+        } else if (event.key === Qt.Key_Menu || (shift && event.key === Qt.Key_F10)) {
+            if (!event.isAutoRepeat)
+                openMenu(resultsView.currentItem?.modelData ?? null);
         } else if (event.key === Qt.Key_F2) {
-            startRename(resultsView.currentItem?.modelData ?? null);
+            if (!event.isAutoRepeat)
+                startRename(resultsView.currentItem?.modelData ?? null);
         } else if (ctrl && isP) {
-            togglePin(resultsView.currentItem?.modelData ?? null);
+            if (!event.isAutoRepeat)
+                togglePin(resultsView.currentItem?.modelData ?? null);
         } else if (ctrl && shift && isH) {
-            showHidden = !showHidden;
+            if (!event.isAutoRepeat)
+                showHidden = !showHidden;
         } else if (ctrl && isH) {
-            toggleHidden(resultsView.currentItem?.modelData ?? null);
-        } else if (ctrl && (up || down)) {
-            movePin(resultsView.currentItem?.modelData, up ? -1 : 1);
+            if (!event.isAutoRepeat)
+                toggleHidden(resultsView.currentItem?.modelData ?? null);
+        } else if (ctrl && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+            movePin(resultsView.currentItem?.modelData, event.key === Qt.Key_Up ? -1 : 1);
         } else if (navigate) {
             selectRow(resultsView, resultsView.currentIndex + (up ? -1 : 1));
         } else {
@@ -791,8 +805,14 @@ Scope {
                     highlightMoveDuration: 160
                     highlightMoveVelocity: -1
                     currentIndex: 0
-                    // A new list starts from its top
+                    // A new or reordered list starts from its top
                     onCountChanged: currentIndex = 0
+                    Connections {
+                        target: modes
+                        function onItemsChanged() {
+                            modeView.currentIndex = 0;
+                        }
+                    }
 
                     model: ScriptModel {
                         values: modes.items

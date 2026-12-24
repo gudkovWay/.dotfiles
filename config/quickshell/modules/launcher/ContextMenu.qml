@@ -12,6 +12,23 @@ Rectangle {
     property bool open: false
     // Opens upwards when there's no room below
     property bool flipped: false
+    property point lastCursor: Qt.point(-1, -1)
+
+    onOpenChanged: if (open) lastCursor = Qt.point(-1, -1)
+
+    function cursorMoved(item, x, y) {
+        const p = item.mapToGlobal(x, y);
+        if (lastCursor.x < 0) {
+            lastCursor = p;
+            return false;
+        }
+        const dx = p.x - lastCursor.x;
+        const dy = p.y - lastCursor.y;
+        if (dx * dx + dy * dy < 9)
+            return false;
+        lastCursor = p;
+        return true;
+    }
 
     signal triggered(string action)
 
@@ -56,7 +73,10 @@ Rectangle {
                 height: 36
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onPositionChanged: root.current = index
+                onPositionChanged: mouse => {
+                    if (root.cursorMoved(item, mouse.x, mouse.y))
+                        root.current = index;
+                }
                 onClicked: root.triggered(modelData.action)
 
                 Rectangle {
