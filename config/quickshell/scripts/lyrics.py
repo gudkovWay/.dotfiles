@@ -67,14 +67,19 @@ def similarity(a, b):
 
 
 def kugou_search(artist, title, duration):
+    if duration <= 0:
+        return []
     artist = artist.split(",")[0].strip()
     found = get("https://lyrics.kugou.com/search", {
         "ver": 1, "man": "yes", "client": "pc",
         "keyword": f"{artist} - {re.sub(r' - .*$', '', title)}",
         "duration": int(duration * 1000), "hash": "",
     })
+    nt = norm(title)
+    if not nt:
+        return []
     return [c for c in found.get("candidates", [])
-            if abs(c["duration"] / 1000 - duration) <= 3 and norm(c["song"]) == norm(title)][:6]
+            if abs(c["duration"] / 1000 - duration) <= 3 and norm(c["song"]) == nt][:6]
 
 
 def kugou_download(c):
@@ -167,15 +172,25 @@ def stretch_of(title):
 # Returns (path, tags, lines, k): k is the stretch from the file to this track
 def local_source(artist, title, duration):
     stretched = None
+    norm_artist = norm(artist.split(",")[0])
+    norm_title = norm(title)
+    if not norm_title:
+        return None
     for path in glob.glob(os.path.join(LOCAL, "*.lrc")):
-        with open(path, encoding="utf-8") as f:
-            lines, tags = parse_lrc(f.read())
-        if norm(tags.get("ar", "").split(",")[0]) != norm(artist.split(",")[0]) or norm(tags.get("ti", "")) != norm(title):
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines, tags = parse_lrc(f.read())
+        except OSError:
             continue
-        if tags["ti"].strip().lower() == title.strip().lower():
+        ti = tags.get("ti", "")
+        if not ti:
+            continue
+        if norm(tags.get("ar", "").split(",")[0]) != norm_artist or norm(ti) != norm_title:
+            continue
+        if ti.strip().lower() == title.strip().lower():
             return path, tags, lines, 1
         length = seconds(tags.get("length", ""))
-        if length and duration and stretch_of(tags["ti"]) and stretch_of(title):
+        if length and duration and stretch_of(ti) and stretch_of(title):
             stretched = path, tags, lines, duration / length
     return stretched
 
@@ -208,17 +223,21 @@ def lrclib(artist, title, album, duration):
     items = [i for i in items if i.get("syncedLyrics")]
     if not items:
         return [], False, plain
-    items.sort(key=lambda i: abs((i.get("duration") or 0) - duration))
-    exact = abs((items[0].get("duration") or 0) - duration) <= 3
+    if duration > 0:
+        items.sort(key=lambda i: abs((i.get("duration") or 0) - duration))
+        exact = abs((items[0].get("duration") or 0) - duration) <= 3
+    else:
+        exact = False
     return parse_lrc(items[0]["syncedLyrics"])[0], exact, plain
 
 
 # Returns (lines, plain): plain is lrclib's unsynced text, if it has any.
 # Raises when nothing was found and a source failed, so a miss isn't mistaken for "no lyrics"
-def fetch(artist, title, album, duration):
-    mine = local(artist, title, duration)
-    if mine:
-        return mine, True
+def fetch(artist, title, album, duration, check_local=True):
+    if check_local:
+        mine = local(artist, title, duration)
+        if mine:
+            return mine, True
     error = None
     with ThreadPoolExecutor(8) as pool:
         synced = pool.submit(lrclib, artist, title, album, duration)
@@ -253,12 +272,55 @@ def cached(path):
     return lines if age < (HIT_TTL if lines else MISS_TTL) else None
 
 
+CACHE_MAX_FILES = 500
+
+
+def prune_cache(max_files=CACHE_MAX_FILES):
+    now = time.time()
+    kept = []
+    try:
+        with os.scandir(CACHE) as it:
+            for entry in it:
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                age = now - st.st_mtime
+                if entry.name.endswith(".part"):
+                    if age > 300:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                    continue
+                if not entry.name.endswith(".json"):
+                    continue
+                # Expired misses ("[]", <= 4 bytes) or expired hits (> HIT_TTL)
+                if (st.st_size <= 4 and age > MISS_TTL) or age > HIT_TTL:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+                    continue
+                kept.append((st.st_mtime, entry.path))
+    except OSError:
+        return
+    if len(kept) > max_files:
+        kept.sort(key=lambda item: item[0])
+        for _, p in kept[:len(kept) - max_files]:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def store(path, lines):
     try:
         os.makedirs(CACHE, exist_ok=True)
         with open(path + ".part", "w", encoding="utf-8") as f:
             json.dump(lines, f, ensure_ascii=False)
         os.replace(path + ".part", path)
+        prune_cache()
     except OSError:
         pass
 
@@ -283,7 +345,7 @@ def main():
         lines = cached(path)
         if lines is None:
             try:
-                lines, _ = fetch(artist, title, album, duration)
+                lines, _ = fetch(artist, title, album, duration, check_local=False)
             except Exception:
                 sys.exit(1)
             store(path, lines)
