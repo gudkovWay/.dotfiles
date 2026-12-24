@@ -1021,20 +1021,36 @@ Item {
             }
         }
 
-        // Shared neon bloom behind crisp glowing words: 2 shared MultiEffects per line slot,
-        // kept alive while glow effect is enabled (toggled by visibility, not destroyed/recreated every line).
-        readonly property bool glowActive: host.has("glow") && line.current && line.visible && line.opacity > 0
+        // Shared neon bloom behind the line: one padded ShaderEffectSource feeds both MultiEffects
+        // with autoPaddingEnabled: false. Avoids setting layer.enabled directly on glowPlane, where
+        // MultiEffect's auto-padding mutates glowPlane.layer.sourceRect and squishes its visible
+        // quad into a thin horizontal bar through the middle of the text.
+        readonly property bool glowActive: host.active && host.has("glow") && line.current && line.visible && line.opacity > 0
+        readonly property bool glowReady: host.active && host.has("glow") && (line.keepLayer || line.glowActive)
+        readonly property int glowPad: 56
 
         Loader {
-            z: 1
+            id: glowLoader
+            z: -1
             anchors.fill: glowPlane
-            active: glowPlane.layer.enabled
+            anchors.margins: -line.glowPad
+            active: line.glowReady
             visible: line.glowActive
             sourceComponent: Item {
                 anchors.fill: parent
+                ShaderEffectSource {
+                    id: glowSource
+                    anchors.fill: parent
+                    visible: false
+                    hideSource: true
+                    sourceItem: glowPlane
+                    sourceRect: Qt.rect(-line.glowPad, -line.glowPad, glowPlane.width + line.glowPad * 2, glowPlane.height + line.glowPad * 2)
+                    live: line.glowActive
+                }
                 MultiEffect {
                     anchors.fill: parent
-                    source: glowPlane
+                    source: glowSource
+                    autoPaddingEnabled: false
                     blurEnabled: true
                     blur: 1
                     blurMax: 16
@@ -1042,7 +1058,8 @@ Item {
                 }
                 MultiEffect {
                     anchors.fill: parent
-                    source: glowPlane
+                    source: glowSource
+                    autoPaddingEnabled: false
                     blurEnabled: true
                     blur: 1
                     blurMax: 56
@@ -1052,13 +1069,12 @@ Item {
             }
         }
 
-        // Above the halo and bloom, so the crisp glowing words sit cleanly on top
+        // Source item for glow bloom; hidden from direct rendering via glowSource.hideSource
+        // (keeping scenegraph dirty-propagation active for word.glow animations).
         Item {
             id: glowPlane
-            z: 2
             anchors.fill: parent
-            visible: line.glowActive
-            layer.enabled: host.active && host.has("glow") && (line.keepLayer || line.glowActive)
+            visible: line.glowActive && glowLoader.status === Loader.Ready
         }
     }
 
