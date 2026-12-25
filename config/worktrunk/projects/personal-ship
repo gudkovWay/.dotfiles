@@ -593,7 +593,19 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
                 dirnames[:] = []
 
     repo_findings: list[dict[str, Any]] = []
+    findings: list[dict[str, str]] = []
     total_wts = 0
+
+    def add_finding(code: str, severity: str, evidence: str, fix_hint: str) -> None:
+        findings.append(
+            {
+                "code": code,
+                "severity": severity,
+                "evidence": evidence,
+                "fix_hint": fix_hint,
+            }
+        )
+
     for repo in sorted(repos):
         is_linked_root = (repo / ".git").is_file()
         br = current_branch(repo) or "DETACHED"
@@ -622,6 +634,34 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
                     "worktrees": wt_count,
                 }
             )
+            if is_linked_root:
+                add_finding(
+                    "WT-LINKED-ROOT",
+                    "error",
+                    f"{repo} has a .git file (linked worktree used as top-level personal repo root)",
+                    f"Replace {repo} with a real primary checkout and keep linked worktrees under '<primary>/.worktrees/'.",
+                )
+            if default_br and br != default_br:
+                add_finding(
+                    "WT-NON-DEFAULT-BRANCH",
+                    "warning",
+                    f"{repo} primary checkout is on branch '{br}' instead of default '{default_br}'",
+                    f"Switch primary back with 'git -C {repo} checkout {default_br}' and move feature work to a linked worktree.",
+                )
+            if dirty > 0:
+                add_finding(
+                    "WT-DIRTY-PRIMARY",
+                    "warning",
+                    f"{repo} primary checkout has {dirty} uncommitted/untracked entries",
+                    f"Inspect 'git -C {repo} status' and commit, stash, or move edits into a linked worktree so primary@default stays clean.",
+                )
+            if wt_count > 0:
+                add_finding(
+                    "WT-ORPHAN-WORKTREES",
+                    "info",
+                    f"{repo} has {wt_count} linked worktree(s)",
+                    f"Review 'git -C {repo} worktree list' and ship or clean merged branches via 'wt ship' / 'wt cleanup --branch <branch>'.",
+                )
 
     # Check live systemd units for .worktrees/ or linked-worktree WorkingDirectory
     systemd_findings: list[str] = []
@@ -635,12 +675,24 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
             for lineno, line in enumerate(text.splitlines(), 1):
                 if line.lstrip().startswith(("ExecStart=", "WorkingDirectory=")):
                     if "/.worktrees/" in line:
-                        systemd_findings.append(f"{unit.name}:{lineno}: {line.strip()}")
+                        ev = f"{unit.name}:{lineno}: {line.strip()}"
+                        systemd_findings.append(ev)
+                        add_finding(
+                            "WT-SYSTEMD-PIN",
+                            "error",
+                            ev,
+                            f"Redeploy from clean primary@default via 'wt ship -- --deploy-only' and reload user unit '{unit.name}'.",
+                        )
                     elif line.lstrip().startswith("WorkingDirectory="):
                         wd = line.split("=", 1)[1].strip().replace("%h", str(Path.home()))
                         if (Path(wd) / ".git").is_file():
-                            systemd_findings.append(
-                                f"{unit.name}:{lineno}: WorkingDirectory is linked worktree ({wd})"
+                            ev = f"{unit.name}:{lineno}: WorkingDirectory is linked worktree ({wd})"
+                            systemd_findings.append(ev)
+                            add_finding(
+                                "WT-SYSTEMD-PIN",
+                                "error",
+                                ev,
+                                f"Update WorkingDirectory in '{unit.name}' to the primary checkout (or run 'wt ship -- --deploy-only') and reload the unit.",
                             )
 
     # Check ~/.local/bin symlinks for .worktrees/
@@ -651,13 +703,20 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
             if entry.is_symlink():
                 raw = os.readlink(entry)
                 if "/.worktrees/" in raw:
-                    symlink_findings.append(f"{entry} -> {raw}")
+                    ev = f"{entry} -> {raw}"
+                    symlink_findings.append(ev)
+                    add_finding(
+                        "WT-SYMLINK-PIN",
+                        "error",
+                        ev,
+                        f"Repoint '{entry}' to the primary checkout or ~/.local/opt install (e.g. 'wt ship -- --deploy-only') before removing the worktree.",
+                    )
 
-    # Check /proc for running processes pinned to /.worktrees/
+    # Check /proc (or WT_DOCTOR_PROC_ROOT for tests) for running processes pinned to /.worktrees/
     proc_findings: list[str] = []
-    proc_root = Path("/proc")
+    proc_root = Path(os.environ.get("WT_DOCTOR_PROC_ROOT") or "/proc")
     if proc_root.is_dir():
-        for p in proc_root.iterdir():
+        for p in sorted(proc_root.iterdir(), key=lambda item: item.name):
             if not p.name.isdigit():
                 continue
             try:
@@ -666,10 +725,25 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
             except OSError:
                 continue
             if "/.worktrees/" in exe or "/.worktrees/" in cwd_p:
-                proc_findings.append(f"pid={p.name} exe={exe} cwd={cwd_p}")
+                ev = f"pid={p.name} exe={exe} cwd={cwd_p}"
+                proc_findings.append(ev)
+                add_finding(
+                    "WT-PROC-PIN",
+                    "error",
+                    ev,
+                    f"Stop worktree-pinned process pid={p.name} (or run 'wt cleanup --branch <branch>' after merge) so live processes run from primary@default.",
+                )
+
+    if any(f["severity"] == "error" for f in findings):
+        verdict = "unhealthy"
+    elif any(f["severity"] == "warning" for f in findings):
+        verdict = "degraded"
+    else:
+        verdict = "healthy"
 
     report = {
         "mode": "doctor",
+        "verdict": verdict,
         "repos_scanned": len(repos),
         "drifted_repos": len(repo_findings),
         "total_linked_worktrees": total_wts,
@@ -677,33 +751,20 @@ def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
         "bin_symlink_worktree_pins": symlink_findings,
         "proc_worktree_pins": proc_findings,
         "repos": repo_findings,
+        "findings": findings,
     }
     if as_json:
         print(json.dumps(report, indent=2))
     else:
         print(
-            f"personal-ship --doctor: scanned {len(repos)} personal repos | "
-            f"drifted={len(repo_findings)} | linked_worktrees={total_wts} | "
+            f"personal-ship --doctor [{verdict}]: scanned {len(repos)} personal repos | "
+            f"findings={len(findings)} | drifted={len(repo_findings)} | linked_worktrees={total_wts} | "
             f"systemd_pins={len(systemd_findings)} | bin_pins={len(symlink_findings)} | "
             f"proc_pins={len(proc_findings)}"
         )
-        for s in systemd_findings:
-            print(f"  [SYSTEMD PIN] {s}")
-        for s in symlink_findings:
-            print(f"  [SYMLINK PIN] {s}")
-        for s in proc_findings:
-            print(f"  [PROC PIN]    {s}")
-        for rf in repo_findings:
-            flags = []
-            if rf["linked_worktree_as_root"]:
-                flags.append("LINKED-WT-ROOT")
-            if rf["branch"] != rf["default"]:
-                flags.append(f"br={rf['branch']}!=def({rf['default']})")
-            if rf["dirty"]:
-                flags.append(f"dirty={rf['dirty']}")
-            if rf["worktrees"]:
-                flags.append(f"wts={rf['worktrees']}")
-            print(f"  [REPO] {rf['repo']} ({', '.join(flags)})")
+        for finding in findings:
+            print(f"  [{finding['severity'].upper()}] {finding['code']}: {finding['evidence']}")
+            print(f"    fix_hint: {finding['fix_hint']}")
     return 0
 
 
@@ -712,9 +773,21 @@ def build_parser() -> argparse.ArgumentParser:
         prog="personal-ship",
         description=(
             "Personal Rice & Tools Ship Pipeline (`wt ship`): "
-            "verify -> --ff-only merge+push -> live deploy from primary@default -> cleanup. "
+            "verify -> hygiene -> --ff-only merge+push -> live deploy from primary@default -> cleanup. "
             "Strictly fail-closed against work-repos.yaml and ~/dev/work."
         ),
+        epilog=(
+            "Examples:\n"
+            "  wt ship -- --dry-run --json      Validate guards, verify plan, and hygiene without mutating\n"
+            "  wt ship                          Ship linked worktree -> ff-only merge -> push -> deploy -> cleanup\n"
+            "  wt ship -- --deploy-only         Run deploy + drift check on clean primary@default\n"
+            "  wt ship -- --doctor --json       Read-only drift scan with structured WT-* findings\n\n"
+            "Exit codes:\n"
+            "  0  Success (or read-only --doctor completed)\n"
+            "  1  Operational, git, verify, or deploy error\n"
+            "  2  Fail-closed guard or history-hygiene refusal (zero mutations)\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--cwd", default=None, help="Working directory (defaults to current directory)")
     p.add_argument("--target", default=None, help="Override target default branch (e.g. main, master, v2)")

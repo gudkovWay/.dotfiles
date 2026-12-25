@@ -170,15 +170,108 @@ class PersonalShipTests(unittest.TestCase):
     def test_doctor_works_in_personal_repo_and_refuses_work_repo(self) -> None:
         repo = self.qol_root / "clean-rice"
         init_repo(repo)
-        ok = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo), "--doctor", "--json"], env=self.base_env)
+        empty_proc = self.tmp / "empty-proc"
+        empty_proc.mkdir()
+        env = {**self.base_env, "WT_DOCTOR_PROC_ROOT": str(empty_proc)}
+        ok = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo), "--doctor", "--json"], env=env)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         payload = json.loads(ok.stdout)
         self.assertEqual(payload["mode"], "doctor")
+        self.assertEqual(payload["verdict"], "healthy")
         self.assertGreaterEqual(payload["repos_scanned"], 1)
+        self.assertEqual(payload["findings"], [])
 
         init_repo(self.work_repo, branch="dev")
-        refused = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(self.work_repo), "--doctor"], env=self.base_env)
+        refused = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(self.work_repo), "--doctor"], env=env)
         self.assertEqual(refused.returncode, 2, refused.stderr)
+
+    def test_doctor_structured_wt_findings_and_read_only_guarantee(self) -> None:
+        empty_proc = self.tmp / "empty-proc-doctor"
+        empty_proc.mkdir()
+        env = {**self.base_env, "WT_DOCTOR_PROC_ROOT": str(empty_proc)}
+
+        # 0. Info-only state (clean primary@default with active linked worktree) stays healthy
+        repo_a = self.qol_root / "drifted-rice"
+        init_repo(repo_a, branch="main")
+        wt_a = repo_a / ".worktrees" / "feat-orphan"
+        run_cmd(["git", "worktree", "add", "-b", "feat-orphan", str(wt_a)], cwd=repo_a)
+
+        res_info = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo_a), "--doctor", "--json"], env=env)
+        self.assertEqual(res_info.returncode, 0, res_info.stderr)
+        info_only = json.loads(res_info.stdout)
+        self.assertEqual(info_only["verdict"], "healthy")
+        self.assertEqual([f["code"] for f in info_only["findings"]], ["WT-ORPHAN-WORKTREES"])
+        self.assertEqual(info_only["findings"][0]["severity"], "info")
+
+        # 1. Degraded state: dirty primary, non-default branch, plus orphan linked worktree
+        run_cmd(["git", "checkout", "-b", "wip-on-primary"], cwd=repo_a)
+        (repo_a / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+        res_deg = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo_a), "--doctor", "--json"], env=env)
+        self.assertEqual(res_deg.returncode, 0, res_deg.stderr)
+        deg = json.loads(res_deg.stdout)
+        self.assertEqual(deg["verdict"], "degraded")
+        deg_codes = {f["code"] for f in deg["findings"]}
+        self.assertEqual(deg_codes, {"WT-NON-DEFAULT-BRANCH", "WT-DIRTY-PRIMARY", "WT-ORPHAN-WORKTREES"})
+        for finding in deg["findings"]:
+            self.assertEqual(set(finding.keys()), {"code", "severity", "evidence", "fix_hint"})
+            self.assertTrue(finding["code"].startswith("WT-"))
+            self.assertIn(finding["severity"], {"error", "warning", "info"})
+            self.assertTrue(finding["evidence"].strip())
+            self.assertTrue(finding["fix_hint"].strip())
+
+        # 2. Unhealthy state: systemd pin, ~/.local/bin symlink pin, /proc pin, and linked-root
+        sd_dir = self.fake_home / ".config" / "systemd" / "user"
+        sd_dir.mkdir(parents=True, exist_ok=True)
+        unit_file = sd_dir / "rice-daemon.service"
+        unit_file.write_text(
+            f"[Service]\nExecStart={repo_a}/.worktrees/feat-x/bin/daemon\n",
+            encoding="utf-8",
+        )
+        bin_dir = self.fake_home / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        bad_link = bin_dir / "rice-tool"
+        bad_link.symlink_to(repo_a / ".worktrees" / "feat-orphan" / "rice-tool")
+
+        fake_proc = self.tmp / "fake-proc"
+        pid_dir = fake_proc / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "exe").symlink_to("/usr/bin/python3")
+        (pid_dir / "cwd").symlink_to(wt_a)
+
+        linked_root = self.qol_root / "linked-as-root"
+        run_cmd(["git", "worktree", "add", "-b", "feat-root", str(linked_root)], cwd=repo_a)
+
+        env_unhealthy = {**self.base_env, "WT_DOCTOR_PROC_ROOT": str(fake_proc)}
+        res_unh = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_a), "--doctor", "--json"],
+            env=env_unhealthy,
+        )
+        self.assertEqual(res_unh.returncode, 0, res_unh.stderr)
+        unh = json.loads(res_unh.stdout)
+        self.assertEqual(unh["verdict"], "unhealthy")
+        codes_to_sev = {f["code"]: f["severity"] for f in unh["findings"]}
+        for expected_err in ("WT-SYSTEMD-PIN", "WT-SYMLINK-PIN", "WT-PROC-PIN", "WT-LINKED-ROOT"):
+            self.assertEqual(codes_to_sev.get(expected_err), "error", unh["findings"])
+        # Backwards-compatible legacy summary fields stay populated
+        self.assertEqual(len(unh["systemd_worktree_pins"]), 1)
+        self.assertEqual(len(unh["bin_symlink_worktree_pins"]), 1)
+        self.assertEqual(len(unh["proc_worktree_pins"]), 1)
+
+        # Human output surfaces verdict, WT-* codes, and read-only fix_hint
+        res_human = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_a), "--doctor"],
+            env=env_unhealthy,
+        )
+        self.assertEqual(res_human.returncode, 0, res_human.stderr)
+        self.assertIn("[unhealthy]", res_human.stdout)
+        self.assertIn("WT-SYSTEMD-PIN", res_human.stdout)
+        self.assertIn("fix_hint:", res_human.stdout)
+
+        # Read-only guarantee: doctor never mutated symlink, unit, or dirty primary
+        self.assertTrue(bad_link.is_symlink())
+        self.assertIn("/.worktrees/", os.readlink(bad_link))
+        self.assertTrue((repo_a / "dirty.txt").is_file())
 
     def test_stage2_hygiene_single_topic_auto_squash_and_dry_run_safety(self) -> None:
         bare = self.tmp / "remote-sq.git"
