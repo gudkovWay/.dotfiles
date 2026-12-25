@@ -20,6 +20,9 @@
 # Артефакты сохраняются; чужие или старые песочницы автоматически не удаляются.
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK_WORKSPACES="$SCRIPT_DIR/check-workspaces.py"
+
 MODE=cmd
 if [[ "${1:-}" == "--hypr" ]]; then MODE=hypr; shift; fi
 if [[ $# -lt 1 ]]; then sed -n '2,20p' "$0" >&2; exit 2; fi
@@ -73,9 +76,58 @@ if [[ "$MODE" == "hypr" ]]; then
     # на special:agent-tests, без фокуса и вспышки; AGENT=1 + hypr-agent-guard
     # остаются подстраховкой. Эта реализация подключается к родительскому Wayland
     # через ОБЩИЙ runtime; это не утверждение о невозможности отдельного runtime.
-    if [[ -z "${WAYLAND_DISPLAY:-}" || ! -e "$LIVE_RT/${WAYLAND_DISPLAY:-}" ]]; then
+    if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
         echo "[vd] --hypr нужен живой WAYLAND_DISPLAY (не запускай через ssh/headless)" >&2
         exit 1
+    fi
+    if [[ "$WAYLAND_DISPLAY" == /* ]]; then
+        WL_PARENT_SOCK="$WAYLAND_DISPLAY"
+    else
+        WL_PARENT_SOCK="$LIVE_RT/$WAYLAND_DISPLAY"
+    fi
+    if [[ ! -e "$WL_PARENT_SOCK" ]]; then
+        echo "[vd] --hypr нужен живой WAYLAND_DISPLAY ($WL_PARENT_SOCK не найден)" >&2
+        exit 1
+    fi
+    # Read-only wl_compositor protocol-version preflight (DSB-WL-PROTO):
+    # Hyprland/Aquamarine requires wl_compositor >= v6; fail fast before launching
+    # Hyprland if the parent Wayland server (e.g. headless Gamescope) only offers <= v5.
+    WL_PREFLIGHT_JSON="$VD_ROOT/wl-preflight.json"
+    WL_PROBE_ARGS=(
+        --probe-wayland
+        --wayland-socket "$WL_PARENT_SOCK"
+        --min-wl-compositor-version "${VD_MIN_WL_COMPOSITOR_VERSION:-6}"
+        --json
+    )
+    if [[ "${VD_WL_HEADLESS:-0}" == "1" || "${OMP_WORKSPACE_HEADLESS:-0}" == "1" ]]; then
+        WL_PROBE_ARGS+=(--headless)
+    fi
+    probe_rc=0
+    python3 "$CHECK_WORKSPACES" "${WL_PROBE_ARGS[@]}" >"$WL_PREFLIGHT_JSON" || probe_rc=$?
+    if [[ "$probe_rc" -ne 0 ]]; then
+        if [[ -n "${VD_WL_PREFLIGHT_OUT:-}" ]]; then
+            cp -- "$WL_PREFLIGHT_JSON" "$VD_WL_PREFLIGHT_OUT" 2>/dev/null || true
+        fi
+        if [[ -s "$WL_PREFLIGHT_JSON" ]]; then
+            python3 - "$WL_PREFLIGHT_JSON" >&2 <<'PY'
+import json, sys
+data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+finding = data.get("finding") or {}
+code = finding.get("code", "DSB-WL-PROTO")
+evidence = finding.get("evidence", "Wayland protocol preflight failed")
+fix_hint = finding.get("fix_hint", "")
+print(f"[vd] [{code}] {evidence}", file=sys.stderr)
+if fix_hint:
+    print(f"[vd] fix_hint: {fix_hint}", file=sys.stderr)
+print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
+PY
+        else
+            echo "[vd] [DSB-WL-PROTO] Wayland protocol preflight failed (rc=$probe_rc) on $WL_PARENT_SOCK" >&2
+        fi
+        exit "$probe_rc"
+    fi
+    if [[ -n "${VD_WL_PREFLIGHT_OUT:-}" ]]; then
+        cp -- "$WL_PREFLIGHT_JSON" "$VD_WL_PREFLIGHT_OUT" 2>/dev/null || true
     fi
     export XDG_RUNTIME_DIR="$LIVE_RT"
     # По умолчанию — МИНИМАЛЬНЫЙ конфиг: копия живого (плагины, мониторы,

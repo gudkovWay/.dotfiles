@@ -7,12 +7,214 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import socket
 import struct
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
+
+WL_PROTO_CODE = "DSB-WL-PROTO"
+DEFAULT_MIN_WL_COMPOSITOR_VERSION = 6
+EXIT_WL_PROTO_MISMATCH = 2
+_WAYLAND_INFO_RE = re.compile(r"interface:\s*'([^']+)',\s*version:\s*(\d+)")
+
+
+def probe_wayland_globals(socket_path: Path, *, timeout: float = 2.0) -> dict[str, int]:
+    """Read-only Wayland wire-protocol probe returning advertised {interface: max_version}."""
+    globals_map: dict[str, int] = {}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(socket_path))
+        # wl_display(1)::get_registry(opcode=1, new_id=2) + wl_display(1)::sync(opcode=0, new_id=3)
+        sock.sendall(
+            struct.pack("=III", 1, (12 << 16) | 1, 2)
+            + struct.pack("=III", 1, (12 << 16) | 0, 3)
+        )
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while True:
+            while len(buf) >= 8:
+                obj_id, size_op = struct.unpack_from("=II", buf, 0)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if size < 8 or size % 4 != 0:
+                    raise ValueError(f"malformed Wayland message header (size={size})")
+                if len(buf) < size:
+                    break
+                payload = bytes(buf[8:size])
+                del buf[:size]
+                if obj_id == 2 and opcode == 0:  # wl_registry::global(name, interface, version)
+                    if len(payload) < 12:
+                        raise ValueError("truncated wl_registry.global event")
+                    _name, str_len = struct.unpack_from("=II", payload, 0)
+                    padded = (str_len + 3) & ~3
+                    if 8 + padded + 4 > len(payload):
+                        raise ValueError("truncated wl_registry.global string/version")
+                    raw_iface = payload[8 : 8 + max(0, str_len - 1)]
+                    iface = raw_iface.decode("utf-8", errors="replace")
+                    version = struct.unpack_from("=I", payload, 8 + padded)[0]
+                    globals_map[iface] = max(globals_map.get(iface, 0), version)
+                elif obj_id == 3 and opcode == 0:  # wl_callback::done
+                    return globals_map
+                elif obj_id == 1 and opcode == 0:  # wl_display::error
+                    err_code = struct.unpack_from("=I", payload, 4)[0] if len(payload) >= 8 else 0
+                    raise RuntimeError(f"wl_display error (code={err_code})")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Wayland registry probe timed out on {socket_path}")
+            sock.settimeout(remaining)
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError(f"Wayland socket closed before wl_callback.done: {socket_path}")
+            buf.extend(chunk)
+
+
+def parse_wayland_info_globals(text: str) -> dict[str, int]:
+    """Parse `wayland-info` / `weston-info` text output into {interface: max_version}."""
+    globals_map: dict[str, int] = {}
+    for match in _WAYLAND_INFO_RE.finditer(text):
+        iface = match.group(1)
+        version = int(match.group(2))
+        globals_map[iface] = max(globals_map.get(iface, 0), version)
+    return globals_map
+
+
+def evaluate_wl_compositor_preflight(
+    globals_map: dict[str, int] | None,
+    *,
+    required_version: int = DEFAULT_MIN_WL_COMPOSITOR_VERSION,
+    socket_path: str | None = None,
+    probe_error: str | None = None,
+    headless: bool = False,
+) -> dict[str, Any]:
+    """Evaluate wl_compositor compatibility for nested Hyprland/Aquamarine."""
+    sock_label = socket_path or "<unknown>"
+    mode_note = " (headless Gamescope parent)" if headless else ""
+    if probe_error is not None:
+        return {
+            "ok": False,
+            "interface": "wl_compositor",
+            "required_version": required_version,
+            "server_version": None,
+            "socket": socket_path,
+            "headless": headless,
+            "finding": {
+                "code": WL_PROTO_CODE,
+                "severity": "error",
+                "evidence": f"Wayland protocol probe failed on {sock_label}{mode_note}: {probe_error}",
+                "fix_hint": (
+                    "Verify WAYLAND_DISPLAY points to an active Wayland socket inside XDG_RUNTIME_DIR "
+                    "before launching nested Hyprland/Aquamarine."
+                ),
+            },
+        }
+    advertised = globals_map or {}
+    server_version = advertised.get("wl_compositor")
+    if server_version is None:
+        return {
+            "ok": False,
+            "interface": "wl_compositor",
+            "required_version": required_version,
+            "server_version": None,
+            "socket": socket_path,
+            "headless": headless,
+            "finding": {
+                "code": WL_PROTO_CODE,
+                "severity": "error",
+                "evidence": (
+                    f"Parent Wayland server on {sock_label}{mode_note} did not advertise "
+                    f"wl_compositor (required >= v{required_version} for nested Hyprland/Aquamarine)"
+                ),
+                "fix_hint": (
+                    f"Use a parent Wayland compositor advertising wl_compositor >= v{required_version} "
+                    "before launching nested Hyprland/Aquamarine."
+                ),
+            },
+        }
+    if server_version < required_version:
+        return {
+            "ok": False,
+            "interface": "wl_compositor",
+            "required_version": required_version,
+            "server_version": server_version,
+            "socket": socket_path,
+            "headless": headless,
+            "finding": {
+                "code": WL_PROTO_CODE,
+                "severity": "error",
+                "evidence": (
+                    f"Parent Wayland server on {sock_label}{mode_note} advertises "
+                    f"wl_compositor v{server_version}, below required v{required_version} "
+                    "for nested Hyprland/Aquamarine"
+                ),
+                "fix_hint": (
+                    f"Run against a parent Wayland compositor advertising wl_compositor >= v{required_version} "
+                    f"(upgrade Gamescope/wlroots beyond v{server_version} or select an alternate headless backend) "
+                    "instead of launching nested Hyprland/Aquamarine under this server."
+                ),
+            },
+        }
+    return {
+        "ok": True,
+        "interface": "wl_compositor",
+        "required_version": required_version,
+        "server_version": server_version,
+        "socket": socket_path,
+        "headless": headless,
+        "finding": None,
+    }
+
+
+def resolve_wayland_socket(explicit_socket: str | None = None, env: dict[str, str] | None = None) -> Path:
+    if explicit_socket:
+        return Path(explicit_socket)
+    source_env = os.environ if env is None else env
+    display = source_env.get("WAYLAND_DISPLAY", "").strip()
+    if not display:
+        raise FileNotFoundError("WAYLAND_DISPLAY is unset")
+    if os.path.isabs(display):
+        return Path(display)
+    runtime_dir = source_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime_dir) / display
+
+
+def run_wayland_preflight(
+    socket_path: str | Path | None = None,
+    *,
+    required_version: int = DEFAULT_MIN_WL_COMPOSITOR_VERSION,
+    headless: bool = False,
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    try:
+        resolved = resolve_wayland_socket(str(socket_path) if socket_path else None)
+    except FileNotFoundError as exc:
+        return evaluate_wl_compositor_preflight(
+            None,
+            required_version=required_version,
+            socket_path=None,
+            probe_error=str(exc),
+            headless=headless,
+        )
+    try:
+        globals_map = probe_wayland_globals(resolved, timeout=timeout)
+    except (OSError, TimeoutError, EOFError, ValueError, RuntimeError) as exc:
+        return evaluate_wl_compositor_preflight(
+            None,
+            required_version=required_version,
+            socket_path=str(resolved),
+            probe_error=str(exc),
+            headless=headless,
+        )
+    return evaluate_wl_compositor_preflight(
+        globals_map,
+        required_version=required_version,
+        socket_path=str(resolved),
+        headless=headless,
+    )
 
 
 def run(command, **kwargs):
@@ -166,12 +368,35 @@ def inner(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', required=True)
-    parser.add_argument('--output', required=True)
+    parser.add_argument('--source', help='directory containing agent-app, hypr-agent-guard, and lua config modules')
+    parser.add_argument('--output', help='new output directory for sandbox config, logs, and result.json')
     parser.add_argument('--inner', action='store_true')
     parser.add_argument('--prepare-only', action='store_true', help='write/verify the minimal config without starting a compositor')
     parser.add_argument('--headless', action='store_true', help='use an independent headless Gamescope parent, never the live display')
+    parser.add_argument('--probe-wayland', action='store_true', help='read-only wl_compositor protocol-version preflight probe (no compositor launched)')
+    parser.add_argument('--wayland-socket', help='explicit Wayland socket path for --probe-wayland (defaults to $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY)')
+    parser.add_argument('--min-wl-compositor-version', type=int, default=int(os.environ.get('VD_MIN_WL_COMPOSITOR_VERSION', str(DEFAULT_MIN_WL_COMPOSITOR_VERSION))), help='minimum wl_compositor version required for nested Hyprland/Aquamarine (default: 6)')
+    parser.add_argument('--json', action='store_true', help='emit structured JSON output for --probe-wayland')
     args = parser.parse_args()
+    if args.probe_wayland:
+        report = run_wayland_preflight(
+            args.wayland_socket,
+            required_version=args.min_wl_compositor_version,
+            headless=args.headless,
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif report['ok']:
+            print(
+                f"wl_compositor preflight ok: server v{report['server_version']} >= required v{report['required_version']} ({report['socket']})"
+            )
+        else:
+            finding = report['finding']
+            print(f"[{finding['code']}] {finding['evidence']}", file=sys.stderr)
+            print(f"fix_hint: {finding['fix_hint']}", file=sys.stderr)
+        return 0 if report['ok'] else EXIT_WL_PROTO_MISMATCH
+    if not args.source or not args.output:
+        parser.error('--source and --output are required unless --probe-wayland is set')
     if args.inner:
         return inner(args)
     source, root = Path(args.source).resolve(), Path(args.output).resolve()
@@ -191,7 +416,9 @@ hl.on("window.active", function(w)
 end)
 ''' % (json.dumps(str(source / 'agent_workspace.lua')), json.dumps(str(source / 'silent.lua')), json.dumps(str(root / 'focus-events.txt'))))
     env = dict(os.environ, HOME=str(home), VD_HYPR_CFG=str(config), KITTY_CONFIG_DIRECTORY=str(home / 'kitty'),
-               OMP_WORKSPACE_CHECK_PARENT=os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', ''))
+               OMP_WORKSPACE_CHECK_PARENT=os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', ''),
+               VD_WL_PREFLIGHT_OUT=str(root / 'wl-preflight.json'),
+               VD_WL_HEADLESS='1' if args.headless else '0')
     for variable, directory in [('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'),
                                 ('XDG_STATE_HOME', 'state'), ('XDG_CACHE_HOME', 'cache')]:
         target = root / directory
@@ -218,12 +445,25 @@ end)
     if args.prepare_only:
         return 0
     # Parent connection is required by vd-run; none of its live config is copied from private HOME.
-    command = ['~/.agents/skills/desktop-sandbox/scripts/vd-run.sh', '--hypr',
+    vd_run = Path(__file__).resolve().parent / 'vd-run.sh'
+    command = [str(vd_run), '--hypr',
                sys.executable, str(Path(__file__).resolve()), '--inner', '--source', str(source), '--output', str(root)]
     if args.headless:
         command = ['gamescope', '--backend', 'headless', '--expose-wayland',
                    '-W', '1280', '-H', '800', '-w', '1280', '-h', '800', '--', *command]
     result = subprocess.run(['dbus-run-session', '--config-file=' + str(bus_config), '--', *command], env=env)
+    preflight_path = root / 'wl-preflight.json'
+    result_path = root / 'result.json'
+    if result.returncode == EXIT_WL_PROTO_MISMATCH and preflight_path.is_file() and not result_path.is_file():
+        preflight = json.loads(preflight_path.read_text(encoding='utf-8'))
+        finding = preflight.get('finding') or {}
+        blocked_record = {
+            'status': 'blocked',
+            'error': finding.get('evidence') or 'Wayland protocol preflight failed',
+            'finding': finding,
+            'preflight': preflight,
+        }
+        result_path.write_text(json.dumps(blocked_record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return result.returncode
 
 
