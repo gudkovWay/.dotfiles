@@ -95,7 +95,7 @@
 | Keys | Action |
 |---|---|
 | `Super + H / J / K / L` | Focus window (Vim directions; arrows also bound) |
-| `Super + Shift + H / J / K / Right` | Move focused window |
+| `Super + Shift + H / J / K / L` | Move focused window |
 | `Super + Q` / `Super + F` / `Super + A` | Close · Fullscreen · Toggle centered `1280×720` float |
 | `Super + Tab` / `Super + Shift + Tab` | Quickshell 3D workspace overview / reverse |
 | `Super + [0–9]` | Switch workspace (`1–10` on `DP-3`, `11–20` on `DP-2`) |
@@ -113,7 +113,7 @@
 | `Super + Shift + N` | Toggle night mode |
 | `Super + N` / `Super + Alt + D` | Notification center / Do Not Disturb |
 | `Super + V` | Clipboard history (`cliphist`) |
-| `Super + Shift + L` / `Super + Shift + P` | Lockscreen / Power menu |
+| `Super + Alt + L` / `Super + Shift + P` | Lockscreen / Power menu |
 
 #### Apps, Capture &amp; Media
 | Keys | Action |

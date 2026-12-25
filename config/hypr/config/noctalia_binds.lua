@@ -38,7 +38,6 @@ hl.bind("SUPER + ALT + bracketleft", hl.dsp.exec_cmd(noct .. "wallpaper-previous
 hl.bind("SUPER + SHIFT + P", hl.dsp.exec_cmd(noct .. "panel-toggle session"))
 hl.bind("SUPER + ALT + P", hl.dsp.exec_cmd(noct .. "panel-toggle session"))
 hl.bind("CTRL + ALT + Delete", hl.dsp.exec_cmd(noct .. "panel-toggle session"))
-hl.bind("SUPER + SHIFT + L", hl.dsp.exec_cmd(noct .. "session lock"))
 hl.bind("SUPER + ALT + L", hl.dsp.exec_cmd(noct .. "session lock"))
 hl.bind("SUPER + V", hl.dsp.exec_cmd(noct .. "panel-toggle clipboard"))
 hl.bind("SUPER + N", hl.dsp.exec_cmd(noct .. "panel-toggle control-center notifications"))

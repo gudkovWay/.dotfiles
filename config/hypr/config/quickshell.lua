@@ -50,5 +50,5 @@ hl.bind("SHIFT + Print", hl.dsp.exec_cmd(scripts .. "record.sh"))
 hl.bind("SUPER + SHIFT + Print", hl.dsp.exec_cmd(scripts .. "record.sh screen"))
 
 -- rice: Super+Shift+Escape — выйти из Hyprland (у нас greetd, сессия
--- вернётся к грядущему приглашению). Локскрин остался на Super+Shift+L.
+-- вернётся к грядущему приглашению). Локскрин остался на Super+Alt+L.
 hl.bind("SUPER + SHIFT + Escape", hl.dsp.exit())
