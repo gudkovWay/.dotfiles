@@ -1,103 +1,88 @@
-# -*- coding: utf-8 -*-
-"""Unit tests for config/tern/plugins/tg-post/scripts/publish_bridge.py."""
-from __future__ import annotations
-
+"""The compatibility CLI must not invent a verified route or a successful send."""
+import contextlib
+import io
 import json
-import sys
-import tempfile
-import unittest
 from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "config/tern/plugins/tg-post/scripts"))
-import publish_bridge as pb  # noqa: E402
+import publish_bridge as bridge
 
 
 class TestTgPostPublishBridge(unittest.TestCase):
-    def test_frontmatter_parsing_and_stripping(self):
-        raw = (
-            "---\n"
-            "project: posts\n"
-            "format: markdown\n"
-            "silent: false\n"
-            "topic_title: Releases\n"
-            "media:\n"
-            "  arch: ./architecture.png\n"
-            "  flow: ./flow.png # comment\n"
-            "documents:\n"
-            "  spec: ./spec.pdf\n"
-            "---\n\n"
-            "Hello!\n\n"
-            "![Diagram](tg://photo?id=arch)\n"
-        )
-        meta, body = pb.parse_frontmatter(raw, Path("/tmp/demo.tg.md"))
-        self.assertEqual(meta["project"], "posts")
-        self.assertEqual(meta["format"], "markdown")
-        self.assertFalse(meta["silent"])
-        self.assertEqual(meta["topic_title"], "Releases")
-        self.assertEqual(meta["media"], {"arch": "./architecture.png", "flow": "./flow.png"})
-        self.assertEqual(meta["documents"], {"spec": "./spec.pdf"})
-        self.assertTrue(body.startswith("Hello!"))
-        self.assertNotIn("project: posts", body)
+    def setUp(self):
+        self.args = ["--file", "draft with spaces.tg.json"]
+        self.send = self.args + ["--send", "--expected-revision", "post-a",
+                                 "--expected-delivery-revision", "target-a", "--operation-id", "op-a"]
+        self.receipt = dict(protocol=1, ok=True, status="sent", revision="post-a",
+                            delivery_revision="target-a", operation_id="op-a", chat_id=101,
+                            topic_id=42, message_id=7, url=None, structural_diff={"status": "different"})
 
-    def test_plain_markdown_without_frontmatter(self):
-        raw = "Plain text\n\nNo frontmatter."
-        meta, body = pb.parse_frontmatter(raw, Path("/tmp/plain.md"))
-        self.assertEqual(meta["project"], "posts")
-        self.assertEqual(meta["format"], "markdown")
-        self.assertTrue(meta["silent"])
-        self.assertEqual(body, raw)
+    def run_cli(self, args, reply, status=0):
+        with patch.object(bridge.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], status, json.dumps(reply))) as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = bridge.main(args)
+            result = json.loads(out.getvalue())
+        run.assert_called_once()
+        self.assertEqual(rc, 0 if result["ok"] else 1)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd, [str(run.call_args.kwargs["cwd"] / ".venv/bin/python"), "-m", "remote.rich_post_cli"])
+        return json.loads(run.call_args.kwargs["input"]), result
 
-    def test_html_extension_autodetects_format(self):
-        meta, _ = pb.parse_frontmatter("<b>Hi</b>", Path("/tmp/post.tg.html"))
-        self.assertEqual(meta["format"], "html")
+    def test_default_dry_run_and_explicit_overrides(self):
+        dry = {**self.receipt, "status": "dry-run", "destination": {"chat_id": 101}}
+        req, result = self.run_cli(self.args + ["--project", "posts", "--topic-title", "Обзоры"], dry)
+        self.assertEqual(req, {"protocol": 1, "op": "dry_run", "source_path": str(Path(self.args[1]).resolve()),
+                               "overrides": {"project": "posts", "topic_title": "Обзоры"}})
+        self.assertEqual(result, {"ok": True, "mode": "dry-run", "response": dry})
 
-    def test_sidecar_merge_preserves_frontmatter_precedence(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            post = root / "demo.tg.md"
-            post.write_text("---\nmedia:\n  a: ./from_fm.png\n---\nBody\n", encoding="utf-8")
-            sidecar = root / "demo.media.json"
-            sidecar.write_text(
-                json.dumps([
-                    {"id": "a", "path": "./from_sidecar.png", "type": "photo"},
-                    {"id": "b", "path": "./extra.png", "type": "photo"},
-                    {"id": "d", "path": "./doc.pdf", "type": "document"},
-                ]),
-                encoding="utf-8",
-            )
-            meta, _ = pb.parse_frontmatter(post.read_text(encoding="utf-8"), post)
-            found = pb.merge_sidecar(meta, post)
-            self.assertEqual(found, sidecar)
-            self.assertEqual(meta["media"]["a"], "./from_fm.png")
-            self.assertEqual(meta["media"]["b"], "./extra.png")
-            self.assertEqual(meta["documents"]["d"], "./doc.pdf")
+    def test_inspect_uses_the_canonical_preparer(self):
+        data = dict(protocol=1, ok=True, op="prepare", meta={"silent": False}, metrics={"text_chars": 13},
+                    dependencies=[{"kind": "sidecar", "path": "test.media.json"}])
+        req, result = self.run_cli(self.args + ["--inspect-only"], data)
+        self.assertEqual(req["op"], "prepare")
+        self.assertEqual(result["sidecar"], "test.media.json")
+        self.assertEqual(result["body_chars"], 13)
+        self.assertFalse(result["meta"]["silent"])
 
-    def test_build_publish_argv_defaults_to_dry_run(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            post = root / "post.tg.md"
-            clean = root / "clean.md"
-            meta = {
-                "project": "posts",
-                "format": "markdown",
-                "silent": True,
-                "create_topic": False,
-                "topic_title": None,
-                "media": {"arch": "./arch.png"},
-                "documents": {},
-            }
-            argv = pb.build_publish_argv(post, clean, meta, send=False)
-            self.assertEqual(argv[5:8], ["-m", "remote", "publish"])
-            self.assertIn("--dry-run", argv)
-            self.assertNotIn("--send", argv)
-            self.assertNotIn("--notify", argv)
-            self.assertIn(f"arch={(root / 'arch.png').resolve()}", argv)
+    def test_each_confirmation_field_is_required_before_launch(self):
+        for flag in ("--expected-revision", "--expected-delivery-revision", "--operation-id"):
+            argv = self.send.copy()
+            i = argv.index(flag)
+            del argv[i:i + 2]
+            with self.subTest(flag=flag), patch.object(bridge.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bridge.main(argv)
+                run.assert_not_called()
 
-            argv_send = pb.build_publish_argv(post, clean, {**meta, "silent": False, "format": "html"}, send=True)
-            self.assertIn("--send", argv_send)
-            self.assertIn("--notify", argv_send)
-            self.assertIn("--html", argv_send)
+    def test_receipt_is_not_reclassified_when_structure_differs(self):
+        req, result = self.run_cli(self.send, self.receipt)
+        self.assertEqual(req["op"], "send")
+        self.assertEqual(req["expected_revision"], "post-a")
+        self.assertEqual(req["expected_delivery_revision"], "target-a")
+        self.assertEqual(req["operation_id"], "op-a")
+        self.assertNotIn("force_duplicate", req)
+        self.assertEqual(result["response"], self.receipt)
+
+    def test_no_success_or_retry_on_bad_receipt(self):
+        for change in ({"operation_id": "other"}, {"delivery_revision": "new"}, {"revision": "new"},
+                       {"message_id": None}, {"protocol": 2}, {"status": "dry-run"}):
+            with self.subTest(change=change):
+                _, result = self.run_cli(self.send, {**self.receipt, **change})
+                self.assertEqual(result["code"], "DELIVERY_UNKNOWN")
+        with patch.object(bridge.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 205)) as run:
+            self.assertEqual(bridge.invoke(bridge.request(self.send))["code"], "DELIVERY_UNKNOWN")
+            run.assert_called_once()
+
+    def test_rejections_stay_machine_readable(self):
+        for code in ("ROUTE_STALE", "ALREADY_SENT", "DELIVERY_UNKNOWN", "REVISION_MISMATCH"):
+            response = dict(protocol=1, ok=False, code=code, error="Check history", diagnostics=[])
+            _, result = self.run_cli(self.send, response, 1)
+            self.assertEqual(result, response)
 
 
 if __name__ == "__main__":
