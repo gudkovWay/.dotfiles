@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Finite loopback dev server + owned headless Chromium CDP, inside the shared guard."""
+"""Finite loopback dev server + owned headless Chromium CDP, inside the shared guard.
+
+Enforces explicit browser color scheme (--theme dark|light, default dark) via Chromium
+flags and CDP Emulation.setEmulatedMedia, and emits a functional structural probe
+(entry-probe.json) alongside entry.png in --capture mode.
+"""
+from __future__ import annotations
+
 import argparse
 import base64
 from contextlib import ExitStack
@@ -17,7 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 import urllib.parse
+
 from dev_support import (
     ReadinessFailure,
     app_entry,
@@ -27,6 +36,7 @@ from dev_support import (
     dev_environment,
     ensure_environment,
     entry_url,
+    http_json,
     localhost_port,
     profile_for,
     resource_snapshot,
@@ -39,6 +49,570 @@ from resource_guard import assert_guarded
 HERE = Path(__file__).resolve().parent
 GUARD = HERE / "guarded-run"
 ENVIRONMENT = HERE / "project-environment"
+
+VALID_THEMES = ("dark", "light")
+DEFAULT_THEME = "dark"
+EXIT_PROBE_FAILED = 3
+
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+PROBE_JS = r"""(() => {
+  const mediaDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const mediaLight = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+  const mediaScheme = mediaDark ? 'dark' : (mediaLight ? 'light' : 'no-preference');
+  const root = document.documentElement;
+  const docColorScheme = root ? (getComputedStyle(root).colorScheme || '') : '';
+  const viewportWidth = window.innerWidth || (root ? root.clientWidth : 0);
+  const scrollWidth = root ? root.scrollWidth : viewportWidth;
+  const horizontalOverflowPx = Math.max(0, Math.round(scrollWidth - viewportWidth));
+  return {
+    media_prefers_color_scheme: mediaScheme,
+    document_color_scheme: docColorScheme,
+    viewport_width: viewportWidth,
+    scroll_width: scrollWidth,
+    horizontal_overflow_px: horizontalOverflowPx,
+    outer_html: root ? root.outerHTML : '',
+  };
+})()"""
+
+HELP_EPILOG = """Examples:
+  # Default dark-theme entry capture (writes entry.png, entry-dom.html, entry-probe.json)
+  wt ui -- --app web --capture
+
+  # Explicit light-theme capture with strict functional probe gate (exit 3 on probe failure)
+  wt ui -- --app web --theme light --capture --strict-probe
+
+  # Interactive dark-theme CDP session (runs until stop file created or --seconds expires)
+  wt ui -- --app web --seconds 300
+
+  # Dry-run: inspect profile, theme, auth preflight, and guarded-run plan without launching
+  wt ui -- --app web --dry-run
+
+Exit codes:
+  0    Success (capture completed or interactive session stopped cleanly)
+  1    Operational, readiness, or preflight error (JSON error emitted on stderr)
+  3    --capture --strict-probe detected functional probe failures (artifacts still written)
+  130  Interrupted by SIGINT/SIGTERM
+"""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ui-session",
+        description=(
+            "Finite loopback dev server + owned headless Chromium CDP inside guarded-run.\n"
+            "Enforces --theme (default: dark) via Chromium flags and CDP Emulation.setEmulatedMedia,\n"
+            "and emits a strictly functional structural probe (entry-probe.json) in --capture mode."
+        ),
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--app",
+        required=True,
+        help="Configured application name from projects.local.json.",
+    )
+    p.add_argument(
+        "--theme",
+        choices=VALID_THEMES,
+        default=DEFAULT_THEME,
+        help="Enforced browser color scheme (default: dark).",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=3000,
+        help="Preferred loopback port, 1..65535 (default: 3000).",
+    )
+    p.add_argument(
+        "--seconds",
+        type=int,
+        default=480,
+        help="Finite session lifetime in seconds, 30..540 (default: 480).",
+    )
+    p.add_argument(
+        "--capture",
+        action="store_true",
+        help="Capture entry.png, entry-dom.html, and functional entry-probe.json via CDP, then exit.",
+    )
+    p.add_argument(
+        "--strict-probe",
+        action="store_true",
+        help="With --capture, exit 3 if any functional probe check fails.",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print repo/app/theme/auth metadata and guarded-run --dry-run plan without launching.",
+    )
+    p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    return p
+
+
+def build_emulated_media_params(theme: str) -> dict[str, Any]:
+    if theme not in VALID_THEMES:
+        raise ValueError(f"unsupported theme {theme!r}; expected one of {VALID_THEMES}")
+    return {"features": [{"name": "prefers-color-scheme", "value": theme}]}
+
+
+def build_chromium_args(
+    chromium: str,
+    user_data_dir: Path,
+    theme: str,
+    *,
+    initial_url: str = "about:blank",
+    window_size: str = "1280,960",
+) -> list[str]:
+    if theme not in VALID_THEMES:
+        raise ValueError(f"unsupported theme {theme!r}; expected one of {VALID_THEMES}")
+    cmd = [
+        chromium,
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=" + str(user_data_dir),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--password-store=basic",
+        "--window-size=" + window_size,
+    ]
+    if theme == "dark":
+        cmd.extend(["--force-dark-mode", "--blink-settings=preferredColorScheme=0"])
+    else:
+        cmd.extend(["--disable-features=WebContentsForceDark", "--blink-settings=preferredColorScheme=1"])
+    cmd.append(initial_url)
+    return cmd
+
+
+def resolve_computed_color_scheme(media_scheme: str, document_color_scheme: str) -> str:
+    tokens = [tok.strip().lower() for tok in document_color_scheme.split() if tok.strip()]
+    has_dark = "dark" in tokens
+    has_light = "light" in tokens
+    if has_dark and not has_light:
+        return "dark"
+    if has_light and not has_dark:
+        return "light"
+    norm_media = media_scheme.strip().lower()
+    if norm_media in VALID_THEMES:
+        return norm_media
+    return "unknown"
+
+
+def _format_remote_arg(arg: dict[str, Any]) -> str:
+    if "value" in arg:
+        return str(arg["value"])
+    if arg.get("unserializableValue"):
+        return str(arg["unserializableValue"])
+    if arg.get("description"):
+        return str(arg["description"])
+    return str(arg.get("type") or "")
+
+
+def extract_cdp_diagnostics(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    console_errors: list[dict[str, Any]] = []
+    failed_requests: list[dict[str, Any]] = []
+    requests_by_id: dict[str, dict[str, Any]] = {}
+
+    for event in events:
+        method = event.get("method")
+        params = event.get("params") or {}
+        if method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+            args = params.get("args") or []
+            text = " ".join(_format_remote_arg(a) for a in args if isinstance(a, dict)).strip()
+            console_errors.append(
+                {
+                    "source": "console",
+                    "text": text or "console.error",
+                }
+            )
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            exc_obj = details.get("exception") or {}
+            text = str(exc_obj.get("description") or details.get("text") or "Uncaught exception")
+            entry: dict[str, Any] = {"source": "exception", "text": text}
+            if details.get("url"):
+                entry["url"] = str(details["url"])
+            if details.get("lineNumber") is not None:
+                entry["line"] = details["lineNumber"]
+            console_errors.append(entry)
+        elif method == "Log.entryAdded":
+            log_entry = params.get("entry") or {}
+            if log_entry.get("level") == "error":
+                entry = {
+                    "source": str(log_entry.get("source") or "log"),
+                    "text": str(log_entry.get("text") or "browser error"),
+                }
+                if log_entry.get("url"):
+                    entry["url"] = str(log_entry["url"])
+                console_errors.append(entry)
+        elif method == "Network.requestWillBeSent":
+            req_id = params.get("requestId")
+            req = params.get("request") or {}
+            if req_id:
+                requests_by_id[str(req_id)] = {
+                    "url": str(req.get("url") or ""),
+                    "method": str(req.get("method") or "GET"),
+                    "resource_type": str(params.get("type") or ""),
+                }
+        elif method == "Network.loadingFailed":
+            error_text = str(params.get("errorText") or "loading_failed")
+            if params.get("canceled") and error_text == "net::ERR_ABORTED":
+                continue
+            req_id = str(params.get("requestId") or "")
+            meta = requests_by_id.get(req_id, {})
+            failed_requests.append(
+                {
+                    "url": meta.get("url", ""),
+                    "method": meta.get("method", "GET"),
+                    "resource_type": str(params.get("type") or meta.get("resource_type") or ""),
+                    "status": None,
+                    "reason": error_text,
+                }
+            )
+        elif method == "Network.responseReceived":
+            response = params.get("response") or {}
+            status = response.get("status")
+            if isinstance(status, int) and status >= 400:
+                req_id = str(params.get("requestId") or "")
+                meta = requests_by_id.get(req_id, {})
+                failed_requests.append(
+                    {
+                        "url": str(response.get("url") or meta.get("url") or ""),
+                        "method": meta.get("method", "GET"),
+                        "resource_type": str(params.get("type") or meta.get("resource_type") or ""),
+                        "status": status,
+                        "reason": str(response.get("statusText") or f"HTTP {status}"),
+                    }
+                )
+    return console_errors, failed_requests
+
+
+def build_probe_report(
+    url: str,
+    theme_requested: str,
+    dom_metrics: dict[str, Any],
+    console_errors: list[dict[str, Any]],
+    failed_requests: list[dict[str, Any]],
+) -> dict[str, Any]:
+    media_scheme = str(dom_metrics.get("media_prefers_color_scheme") or "unknown")
+    doc_scheme = str(dom_metrics.get("document_color_scheme") or "")
+    computed_scheme = resolve_computed_color_scheme(media_scheme, doc_scheme)
+    raw_overflow = dom_metrics.get("horizontal_overflow_px", 0)
+    horizontal_overflow_px = max(0, int(round(float(raw_overflow))))
+    viewport_width = int(dom_metrics.get("viewport_width") or 0)
+    scroll_width = int(dom_metrics.get("scroll_width") or viewport_width)
+
+    checks = {
+        "theme_matches": computed_scheme == theme_requested,
+        "no_horizontal_overflow": horizontal_overflow_px == 0,
+        "no_console_errors": len(console_errors) == 0,
+        "no_failed_requests": len(failed_requests) == 0,
+    }
+    failures = [name for name, passed in checks.items() if not passed]
+
+    return {
+        "schema_version": 1,
+        "url": url,
+        "theme_requested": theme_requested,
+        "computed_color_scheme": computed_scheme,
+        "media_prefers_color_scheme": media_scheme,
+        "document_color_scheme": doc_scheme,
+        "horizontal_overflow_px": horizontal_overflow_px,
+        "viewport_width": viewport_width,
+        "scroll_width": scroll_width,
+        "console_errors": console_errors,
+        "console_error_count": len(console_errors),
+        "failed_requests": failed_requests,
+        "failed_request_count": len(failed_requests),
+        "checks": checks,
+        "failures": failures,
+        "ok": len(failures) == 0,
+    }
+
+
+def probe_summary(report: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": report["ok"],
+        "theme_requested": report["theme_requested"],
+        "computed_color_scheme": report["computed_color_scheme"],
+        "horizontal_overflow_px": report["horizontal_overflow_px"],
+        "console_error_count": report["console_error_count"],
+        "failed_request_count": report["failed_request_count"],
+        "failures": report["failures"],
+    }
+
+
+class CdpClient:
+    """Minimal stdlib RFC 6455 WebSocket JSON-RPC client for loopback Chromium CDP."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 10.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        if parsed.scheme != "ws" or not parsed.hostname or not parsed.port:
+            raise ValueError(f"invalid loopback CDP WebSocket URL: {ws_url}")
+        self.ws_url = ws_url
+        self._sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
+        self._buf = bytearray()
+        self._next_id = 1
+        self.events: list[dict[str, Any]] = []
+        try:
+            self._handshake(parsed)
+        except Exception:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            raise
+
+    def _handshake(self, parsed: urllib.parse.ParseResult) -> None:
+        key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket closed during handshake")
+            self._buf.extend(chunk)
+        header_end = self._buf.index(b"\r\n\r\n")
+        raw_headers = bytes(self._buf[:header_end]).decode("iso-8859-1")
+        del self._buf[: header_end + 4]
+        lines = raw_headers.split("\r\n")
+        if not lines or "101" not in lines[0]:
+            raise RuntimeError(f"CDP WebSocket handshake rejected: {lines[0] if lines else ''}")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        expected_accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+        actual_accept = headers.get("sec-websocket-accept")
+        if actual_accept is not None and actual_accept != expected_accept:
+            raise RuntimeError("CDP WebSocket Sec-WebSocket-Accept mismatch")
+
+    def _read_exact(self, n: int, deadline: float) -> bytes:
+        while len(self._buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CDP WebSocket read timed out")
+            self._sock.settimeout(remaining)
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("CDP WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = secrets.token_bytes(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_json(self, payload: dict[str, Any]) -> None:
+        self._send_frame(0x1, json.dumps(payload).encode("utf-8"))
+
+    def recv_json(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2, deadline)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+            mask = self._read_exact(4, deadline) if masked else b""
+            data = self._read_exact(length, deadline) if length else b""
+            if masked:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x9:  # Ping
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise EOFError("CDP WebSocket closed by server")
+            if opcode in (0x0, 0x1):
+                fragments.append(data)
+                if fin:
+                    return json.loads(b"".join(fragments).decode("utf-8"))
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 15.0) -> dict[str, Any]:
+        msg_id = self._next_id
+        self._next_id += 1
+        self.send_json({"id": msg_id, "method": method, "params": params or {}})
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP call timed out: {method}")
+            message = self.recv_json(timeout=remaining)
+            if message.get("id") == msg_id:
+                if "error" in message:
+                    raise RuntimeError(f"CDP {method} failed: {message['error']}")
+                return message.get("result") or {}
+            if "method" in message:
+                self.events.append(message)
+
+    def wait_for_event(self, method: str, *, timeout: float = 15.0) -> dict[str, Any] | None:
+        for ev in self.events:
+            if ev.get("method") == method:
+                return ev
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                message = self.recv_json(timeout=remaining)
+            except TimeoutError:
+                return None
+            if "method" in message:
+                self.events.append(message)
+                if message.get("method") == method:
+                    return message
+
+    def drain_events(self, *, duration: float = 0.25) -> None:
+        deadline = time.monotonic() + max(0.0, duration)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                message = self.recv_json(timeout=remaining)
+            except (TimeoutError, socket.timeout):
+                return
+            except EOFError:
+                return
+            if "method" in message:
+                self.events.append(message)
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> CdpClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def select_page_target(cdp_url: str, *, timeout: float = 5.0) -> str:
+    base = cdp_url.rstrip("/")
+    deadline = time.monotonic() + timeout
+    while True:
+        status, _, payload = http_json(f"{base}/json/list", timeout=2)
+        if status == 200 and isinstance(payload, list):
+            for target in payload:
+                if (
+                    isinstance(target, dict)
+                    and target.get("type") == "page"
+                    and isinstance(target.get("webSocketDebuggerUrl"), str)
+                    and target["webSocketDebuggerUrl"]
+                ):
+                    return target["webSocketDebuggerUrl"]
+        status_new, _, new_payload = http_json(f"{base}/json/new?about:blank", method="PUT", timeout=2)
+        if status_new == 200 and isinstance(new_payload, dict) and new_payload.get("webSocketDebuggerUrl"):
+            return str(new_payload["webSocketDebuggerUrl"])
+        if time.monotonic() >= deadline:
+            raise ReadinessFailure("cdp_not_ready", "no CDP page target available", cdp_url=cdp_url)
+        time.sleep(0.1)
+
+
+def apply_theme_to_cdp(cdp_url: str, theme: str, *, timeout: float = 10.0) -> dict[str, Any]:
+    target_ws = select_page_target(cdp_url, timeout=timeout)
+    with CdpClient(target_ws, timeout=timeout) as client:
+        client.call("Emulation.setEmulatedMedia", build_emulated_media_params(theme), timeout=timeout)
+    return {
+        "theme": theme,
+        "emulated_media_applied": True,
+        "target_ws": target_ws,
+    }
+
+
+def capture_with_cdp(
+    cdp_url: str,
+    url: str,
+    theme: str,
+    artifacts: Path,
+    *,
+    timeout: float = 30.0,
+    settle_seconds: float = 0.35,
+) -> dict[str, Any]:
+    target_ws = select_page_target(cdp_url, timeout=min(10.0, timeout))
+    with CdpClient(target_ws, timeout=min(10.0, timeout)) as client:
+        client.call("Page.enable", timeout=timeout)
+        client.call("Runtime.enable", timeout=timeout)
+        client.call("Network.enable", timeout=timeout)
+        try:
+            client.call("Log.enable", timeout=min(5.0, timeout))
+        except RuntimeError:
+            pass
+        client.call("Emulation.setEmulatedMedia", build_emulated_media_params(theme), timeout=timeout)
+        client.call("Page.navigate", {"url": url}, timeout=timeout)
+        client.wait_for_event("Page.loadEventFired", timeout=timeout)
+        if settle_seconds > 0:
+            client.drain_events(duration=settle_seconds)
+
+        eval_res = client.call(
+            "Runtime.evaluate",
+            {"expression": PROBE_JS, "returnByValue": True},
+            timeout=timeout,
+        )
+        dom_metrics = (eval_res.get("result") or {}).get("value")
+        if not isinstance(dom_metrics, dict):
+            raise RuntimeError(f"structural probe evaluation returned unexpected payload: {eval_res!r}")
+
+        shot = client.call("Page.captureScreenshot", {"format": "png"}, timeout=timeout)
+        png_b64 = shot.get("data")
+        if not isinstance(png_b64, str) or not png_b64:
+            raise RuntimeError("Page.captureScreenshot returned empty image data")
+        (artifacts / "entry.png").write_bytes(base64.b64decode(png_b64))
+
+        outer_html = str(dom_metrics.get("outer_html") or "")
+        (artifacts / "entry-dom.html").write_text(outer_html, encoding="utf-8")
+
+        console_errors, failed_requests = extract_cdp_diagnostics(client.events)
+        report = build_probe_report(url, theme, dom_metrics, console_errors, failed_requests)
+        (artifacts / "entry-probe.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return report
 
 
 def authentication(repo_entry, app, home):
@@ -127,15 +701,23 @@ def interrupted(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def main(leases):
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--seconds", type=int, default=480)
-    p.add_argument("--app", required=True)
-    p.add_argument("--port", type=int, default=3000)
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--capture", action="store_true")
-    p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
-    args = p.parse_args()
+def wait_for_cdp_endpoint(browser, server, endpoint: Path, deadline: float) -> tuple[str, str]:
+    while True:
+        if endpoint.exists():
+            try:
+                lines = [line.strip() for line in endpoint.read_text(encoding="utf-8").splitlines() if line.strip()]
+            except OSError:
+                lines = []
+            if len(lines) >= 2:
+                return f"http://127.0.0.1:{lines[0]}", lines[1]
+        if browser.poll() is not None or server.poll() is not None or time.monotonic() >= deadline:
+            raise ReadinessFailure("cdp_not_ready", "owned browser did not publish DevToolsActivePort")
+        time.sleep(0.1)
+
+
+def main(leases: ExitStack, argv: list[str] | None = None) -> int:
+    p = build_parser()
+    args = p.parse_args(argv)
     if not 30 <= args.seconds <= 540 or not 1 <= args.port <= 65535:
         p.error("seconds must be 30..540; port must be 1..65535")
     root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()).resolve()
@@ -154,17 +736,39 @@ def main(leases):
         str(args.port),
         "--app",
         args.app,
+        "--theme",
+        args.theme,
     ]
     if args.capture:
         command.append("--capture")
+    if args.strict_probe:
+        command.append("--strict-probe")
     memory = warm_guard_memory(repo_entry)
     if args.dry_run:
-        print(json.dumps({"repo": repo_id, "app": args.app, "authentication": authentication(repo_entry, args.app, Path.home())}), flush=True)
-        subprocess.run([str(GUARD), "--dry-run", *memory, "--tasks", "512", "--wait", "60", "--exclusive-key", str(app_root), "--", *command], check=True)
-        return
+        print(
+            json.dumps(
+                {
+                    "repo": repo_id,
+                    "app": args.app,
+                    "theme": args.theme,
+                    "capture": args.capture,
+                    "strict_probe": args.strict_probe,
+                    "authentication": authentication(repo_entry, args.app, Path.home()),
+                }
+            ),
+            flush=True,
+        )
+        subprocess.run(
+            [str(GUARD), "--dry-run", *memory, "--tasks", "512", "--wait", "60", "--exclusive-key", str(app_root), "--", *command],
+            check=True,
+        )
+        return 0
     if not args.inside:
         ensure_environment(profile)
-        os.execv(str(GUARD), [str(GUARD), *memory, "--tasks", "512", "--wait", "60", "--exclusive-key", str(app_root), "--", *command])
+        os.execv(
+            str(GUARD),
+            [str(GUARD), *memory, "--tasks", "512", "--wait", "60", "--exclusive-key", str(app_root), "--", *command],
+        )
     assert_guarded()
     chromium = shutil.which("chromium")
     if not chromium or not shutil.which("dbus-run-session"):
@@ -192,7 +796,18 @@ def main(leases):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "DBUS_SYSTEM_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "HYPRLAND_INSTANCE_SIGNATURE"}
+            if k
+            not in {
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "DBUS_STARTER_ADDRESS",
+                "DBUS_STARTER_BUS_TYPE",
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                "AT_SPI_BUS_ADDRESS",
+                "HYPRLAND_INSTANCE_SIGNATURE",
+            }
         }
         env.update(
             HOME=str(dirs["home"]),
@@ -216,45 +831,64 @@ def main(leases):
                     start_new_session=True,
                 )
                 wait_ready(server, port, deadline, root, args.app, "ui-check", repo_entry=repo_entry)
-                if args.capture:
-                    capture = [
-                        *bus, chromium, "--headless=new", "--user-data-dir=" + str(dirs["browser"]),
-                        "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-                        "--disable-sync", "--disable-extensions", "--password-store=basic",
-                        "--window-size=1280,960", "--screenshot=" + str(artifacts / "entry.png"),
-                        "--dump-dom", "--virtual-time-budget=5000", "--timeout=90000", url,
-                    ]
-                    with (artifacts / "entry-dom.html").open("w") as dom:
-                        browser = subprocess.Popen(capture, env=env, stdout=dom, stderr=blog, start_new_session=True)
-                        rc = browser.wait(timeout=max(1, min(120, deadline - time.monotonic())))
-                    if rc or not (artifacts / "entry.png").is_file():
-                        raise RuntimeError(f"entry-page capture failed ({rc}); no automatic retry")
-                    print(json.dumps({"event": "entry-captured", "url": url, "artifacts": str(artifacts)}), flush=True)
-                    return
+                initial_url = "about:blank" if args.capture else url
+                browser_cmd = [
+                    *bus,
+                    *build_chromium_args(chromium, dirs["browser"], args.theme, initial_url=initial_url),
+                ]
                 browser = subprocess.Popen(
-                    [
-                        *bus, chromium, "--headless=new", "--remote-debugging-address=127.0.0.1",
-                        "--remote-debugging-port=0", "--user-data-dir=" + str(dirs["browser"]),
-                        "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-                        "--disable-sync", "--disable-extensions", "--password-store=basic", url,
-                    ],
+                    browser_cmd,
                     env=env,
                     stdout=blog,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
                 endpoint = dirs["browser"] / "DevToolsActivePort"
-                while not endpoint.exists():
-                    if browser.poll() is not None or server.poll() is not None or time.monotonic() >= deadline:
-                        raise ReadinessFailure("cdp_not_ready", "owned browser did not publish DevToolsActivePort")
-                    time.sleep(0.1)
-                cdp_port, ws = endpoint.read_text().splitlines()[:2]
-                cdp_url = f"http://127.0.0.1:{cdp_port}"
-                print(json.dumps({"url": url, "cdp_url": cdp_url, "cdp_websocket": f"ws://127.0.0.1:{cdp_port}{ws}", "cdp": cdp_preflight(cdp_url), "stop_file": str(stop_file), "artifacts": str(artifacts)}), flush=True)
+                cdp_url, ws = wait_for_cdp_endpoint(browser, server, endpoint, deadline)
+                if args.capture:
+                    capture_timeout = max(5.0, min(90.0, deadline - time.monotonic()))
+                    report = capture_with_cdp(cdp_url, url, args.theme, artifacts, timeout=capture_timeout)
+                    if not (artifacts / "entry.png").is_file() or not (artifacts / "entry-probe.json").is_file():
+                        raise RuntimeError("entry-page capture artifacts missing; no automatic retry")
+                    print(
+                        json.dumps(
+                            {
+                                "event": "entry-captured",
+                                "url": url,
+                                "theme": args.theme,
+                                "artifacts": str(artifacts),
+                                "screenshot": str(artifacts / "entry.png"),
+                                "probe_file": str(artifacts / "entry-probe.json"),
+                                "probe": probe_summary(report),
+                            }
+                        ),
+                        flush=True,
+                    )
+                    if args.strict_probe and not report["ok"]:
+                        return EXIT_PROBE_FAILED
+                    return 0
+
+                theme_state = apply_theme_to_cdp(cdp_url, args.theme, timeout=max(5.0, min(15.0, deadline - time.monotonic())))
+                print(
+                    json.dumps(
+                        {
+                            "url": url,
+                            "theme": args.theme,
+                            "theme_emulation": theme_state,
+                            "cdp_url": cdp_url,
+                            "cdp_websocket": f"ws://127.0.0.1:{urllib.parse.urlparse(cdp_url).port}{ws}",
+                            "cdp": cdp_preflight(cdp_url),
+                            "stop_file": str(stop_file),
+                            "artifacts": str(artifacts),
+                        }
+                    ),
+                    flush=True,
+                )
                 while not stop_file.exists() and time.monotonic() < deadline:
                     if browser.poll() is not None or server.poll() is not None:
                         raise RuntimeError("owned browser/server exited during check")
                     time.sleep(0.2)
+                return 0
         finally:
             stop(browser)
             stop(server)
@@ -263,7 +897,7 @@ def main(leases):
 if __name__ == "__main__":
     try:
         with ExitStack() as leases:
-            main(leases)
+            raise SystemExit(main(leases))
     except KeyboardInterrupt:
         raise SystemExit(130)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
