@@ -1,24 +1,41 @@
 --!nonstrict
--- Window half for Telegram Post Preview (`tg-post`).
--- Provides:
---   1. `tern.route.open` for `*.tg.md` / `*.tg.html` (especially via `tern open --split right`)
---   2. Palette commands to preview any `.md`/`.html` post or create a new draft with frontmatter
---   3. Files pane header button to preview the selected Markdown/HTML post beside the Files pane
-
 local BLOCK_KIND = "tg-post.preview"
+
+local function local_host(cx, name)
+	for _, host in cx.hosts:list() do
+		if host.name == name or tostring(host.id) == tostring(name) then
+			return host.kind == "local"
+		end
+	end
+	return false
+end
 
 local function home_dir(): string
 	return tern.getenv("HOME") or "/tmp"
 end
 
-local function is_tg_post_file(path: string): boolean
+local function is_tg_post_file(path: string)
 	local lower = path:lower()
-	return lower:match("%.tg%.md$") ~= nil or lower:match("%.tg%.html$") ~= nil
+	return lower:match("%.tg%.md$") or lower:match("%.tg%.html$") or lower:match("%.tg%.json$")
 end
 
 local function is_post_candidate(path: string): boolean
 	local lower = path:lower()
-	return lower:match("%.md$") ~= nil or lower:match("%.markdown$") ~= nil or lower:match("%.html$") ~= nil
+	return lower:match("%.md$") ~= nil or lower:match("%.markdown$") ~= nil
+		or lower:match("%.html$") ~= nil or lower:match("%.json$") ~= nil
+end
+
+local function legacy_manifest(path)
+	if not path:match("/post%d*%.json$") then return false end
+	local ok, doc = pcall(function()
+		return tern.json.decode(tern.fs.read(path, 32768))
+	end)
+	if not ok or type(doc) ~= "table" or type(doc.file) ~= "string" then return false end
+	local file = doc.file:lower()
+	if not (file:match("%.html$") or file:match("%.md$") or file:match("%.markdown$")) then return false end
+	if doc.schema ~= nil then return doc.schema == "tg-post/v1" end
+	return type(doc.project) == "string" and doc.project:find("%S") ~= nil
+		and (type(doc.media) == "table" or doc.format == "html" or doc.format == "markdown")
 end
 
 local function resolve_rel(cwd: string, raw: string): string
@@ -41,21 +58,35 @@ local function open_preview(cx, path: string, how: string?)
 	cx.layout:focus(pane)
 end
 
-tern.route.open(function(req, _cx)
-	if type(req.path) ~= "string" then
-		return nil
+tern.route.open(function(req, cx)
+	if type(req.path) ~= "string" or not local_host(cx, req.host) then return nil end
+	if not is_tg_post_file(req.path) and not legacy_manifest(req.path) then return nil end
+	if not tern.fs.exists(req.path) then return nil end
+	return { block = BLOCK_KIND, args = { req.path } }
+end)
+
+-- The URL never specifies a filesystem path. Only an explicit host action can
+-- mint a short-lived, single-use location for its own pane.
+tern.route.link(function(link, cx)
+	if not link.url:match("^tg%-post%-source:") then return nil end
+	local handled = { handled = true }
+	local pane = link.pane and cx.session:pane(link.pane)
+	if not pane or pane.block ~= BLOCK_KIND then return handled end
+	local slot = "source:" .. tostring(link.pane)
+	local intent = tern.kv.get(slot)
+	if not intent or link.url ~= "tg-post-source://" .. intent.token then return handled end
+	tern.kv.set(slot, nil)
+	if math.abs(os.time() - intent.at) > 10 then return handled end
+	for _, host in cx.hosts:list() do
+		if host.kind == "local" and table.find(host.panes, link.pane) then
+			local path = intent.path
+			if path:sub(1, 1) == "/" and is_post_candidate(path) and tern.fs.exists(path) then
+				cx.docs:open(path, { how = "beside", line = intent.line })
+			end
+			break
+		end
 	end
-	if not is_tg_post_file(req.path) then
-		return nil
-	end
-	if not tern.fs.exists(req.path) then
-		return nil
-	end
-	return {
-		block = BLOCK_KIND,
-		args = { req.path },
-		how = req.how,
-	}
+	return handled
 end)
 
 local function collect_candidates(dir: string): { any }
@@ -68,7 +99,8 @@ local function collect_candidates(dir: string): { any }
 		return items
 	end
 	for _, name in entries do
-		if is_post_candidate(name) then
+		if is_post_candidate(name) and (not name:lower():match("%.json$") or is_tg_post_file(name)
+			or name:match("^post%d*%.json$")) then
 			table.insert(items, {
 				label = name,
 				detail = is_tg_post_file(name) and "Telegram post" or "Markdown/HTML",
@@ -78,8 +110,8 @@ local function collect_candidates(dir: string): { any }
 		end
 	end
 	table.sort(items, function(a, b)
-		local at = is_tg_post_file(a.label)
-		local bt = is_tg_post_file(b.label)
+		local at = is_tg_post_file(a.label) ~= nil
+		local bt = is_tg_post_file(b.label) ~= nil
 		if at ~= bt then
 			return at
 		end
@@ -112,7 +144,7 @@ tern.command({
 
 		cx:pick({
 			items = items,
-			placeholder = "Choose a Markdown/HTML file to preview as Telegram Rich Post",
+			placeholder = "Telegram Post · JSON manifest, Markdown or HTML",
 			icon = "newspaper",
 			action = "preview",
 		}):next(function(choice, _, next_cx)
@@ -130,8 +162,8 @@ tern.command({
 						return
 					end
 					local abs = resolve_rel(cwd, input)
-					if not tern.fs.exists(abs) then
-						final_cx:toast("error", "File not found", abs)
+					if not is_post_candidate(abs) or not tern.fs.exists(abs) then
+						final_cx:toast("error", "Choose an existing JSON, Markdown or HTML file", abs)
 						return
 					end
 					open_preview(final_cx, abs, "beside")
@@ -200,11 +232,11 @@ tern.files.button({
 	run = function(files, cx)
 		local target = files.selection and files.selection[1]
 		if not target or target == "" then
-			cx:toast("info", "Select a .md or .html file in Files first")
+			cx:toast("info", "Select a JSON manifest, Markdown or HTML file first")
 			return
 		end
-		if not is_post_candidate(target) then
-			cx:toast("info", "Telegram Post Preview supports .md / .html files", target)
+		if not local_host(cx, files.host) or not is_post_candidate(target) then
+			cx:toast("info", "Choose a local JSON manifest, Markdown or HTML file", target)
 			return
 		end
 		open_preview(cx, target, "beside")

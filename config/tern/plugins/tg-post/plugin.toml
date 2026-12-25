@@ -1,8 +1,8 @@
 schema = 1
 id = "tg-post"
 name = "Telegram Post Preview"
-version = "0.2.0"
-description = "Live Telegram Rich Message (RPC) preview, linter, quick editor, and remote-ai-manage dry-run/publish."
+version = "0.3.0"
+description = "Native Rich Post preview, source navigation, verified delivery and Telegram receipts."
 icon = "newspaper"
 host = "host.luau"
 window = "window.luau"
@@ -12,4 +12,4 @@ styles = ["tg-post.css"]
 id = "preview"
 title = "Telegram Post"
 icon = "newspaper"
-files = ["*.tg.md", "*.tg.html"]
+files = ["*.tg.md", "*.tg.html", "*.tg.json", "post*.json"]

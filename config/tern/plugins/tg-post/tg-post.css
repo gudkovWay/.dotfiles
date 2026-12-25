@@ -1,4 +1,4 @@
-/* Telegram Rich Message (RPC) Preview theme for Tern `tg-post.preview` (v0.2).
+/* Telegram Rich Message (RPC) Preview theme for Tern `tg-post.preview`.
  * Implements:
  *   - InlineFoldDock floating glass capsule toolbar (zero right-edge clipping)
  *   - Non-overlapping 1st-screen fold crop marker via container queries
@@ -329,7 +329,7 @@
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-stage.desktop .tg-bubble {
-	max-width: 680px;
+	max-width: 640px;
 	font-size: 14px;
 	line-height: 1.48;
 }
@@ -427,6 +427,7 @@
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a .md,
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a .sf-text,
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-a .tg-caption {
 	-stencil-text-effect: reveal;
 	-stencil-text-offset: 0 3px;
@@ -437,6 +438,7 @@
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b .md,
+.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b .sf-text,
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated.tg-wave-b .tg-caption {
 	-stencil-text-effect: reveal;
 	-stencil-text-offset: 0 3px;
@@ -611,11 +613,81 @@
 	font-variant-numeric: tabular-nums;
 }
 
-.sf-main[data-surface='plugin.tg-post.preview'] .tg-editor-wrap {
-	flex: 1 1 auto;
-	padding: 12px;
-	display: flex;
-	flex-direction: column;
+@scope (.sf-region[data-surface='plugin.tg-post.preview']) {
+	.tg-meta, .tg-receipt {
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		padding: 6px 12px 10px;
+	}
+	.tg-meta { align-items: center; }
+	.tg-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px;
+		min-width: 0;
+	}
+	.tg-series, .tg-topics {
+		padding: 3px 6px;
+		border: 1px solid var(--l2);
+		background-color: var(--fill-2);
+		border-radius: 12px;
+		justify-content: center;
+	}
+	.tg-topics { max-height: 180px; overflow-y: auto; }
+	.tg-receipt {
+		padding: 12px;
+		margin: 6px 12px;
+		background-color: var(--bg-4);
+		border-left: 2px solid var(--ok);
+		border-radius: 10px;
+		font-variant-numeric: tabular-nums;
+	}
+	.tg-block, .tg-body, .tg-bubble, .tg-figure { min-width: 0; }
+	.tg-block .sf-text { color: inherit; }
+	.tg-block .sf-link { color: var(--tg-link); }
+	.tg-block .sf-t-strong { color: var(--tg-fg); }
+	.tg-block .sf-t-code { background-color: var(--tg-code-bg); }
+	.tg-block :is(h1,h2,h3,h4) { margin: 5px 0 2px; line-height: 1.24; }
+	.tg-block h1 { font-size: 1.42em; }
+	.tg-block h2 { font-size: 1.25em; }
+	.tg-block h3 { font-size: 1.12em; }
+	.tg-paragraph > .sf-text, .tg-footer > .sf-text { display: inline; }
+	.tg-underline { text-decoration: underline; }
+	.tg-sub, .tg-sup { position: relative; font-size: 0.8em; }
+	.tg-sub { top: 0.22em; }
+	.tg-sup { top: -0.4em; }
+	.tg-bold { font-weight: 600; }
+	.tg-italic, .tg-cite { font-style: italic; }
+	.tg-footer, .tg-cite { color: var(--tg-muted); }
+	.tg-quote {
+		margin: 3px 0;
+		padding: 8px 10px;
+		background-color: var(--tg-quote-bg);
+		border-left: 3px solid var(--tg-quote-bar);
+		border-radius: 6px;
+	}
+	aside.tg-quote { font-size: 1.1em; font-style: italic; }
+	.tg-table { overflow-x: auto; max-width: 100%; }
+	.tg-table table { width: 100%; border-collapse: collapse; }
+	.tg-table th, .tg-table td {
+		padding: 6px 8px;
+		vertical-align: top;
+		white-space: normal;
+		color: var(--tg-fg);
+		border: 1px solid var(--tg-bubble-border);
+	}
+	.tg-table th { background-color: var(--tg-quote-bg); font-weight: 600; }
+	.tg-align-right { text-align: right; }
+	.tg-align-center { text-align: center; }
+	.tg-collage {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 4px;
+	}
+	.tg-slideshow .sf-carousel-slide > .sf-image,
+	.tg-slideshow .sf-carousel-slide > .sf-image > .sf-img-frame { object-fit: contain; }
 }
 
 .sf-main[data-surface='plugin.tg-post.preview'] .tg-error-box {
@@ -952,6 +1024,7 @@
 		transition: none !important;
 	}
 	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated .md,
+	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated .sf-text,
 	.sf-main[data-surface='plugin.tg-post.preview'] .tg-seg-updated .tg-caption,
 	.sf-layer[data-surface='plugin.tg-post.preview'] .tg-gate-ok-title {
 		-stencil-text-effect: none !important;
