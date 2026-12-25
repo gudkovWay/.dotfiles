@@ -16,6 +16,7 @@ Fail-closed guarantees:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,17 @@ AGENTS_CFG_DIR = Path.home() / ".config/agents"
 if str(AGENTS_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_CFG_DIR))
 
+SCRIPT_DIR = Path(os.path.abspath(__file__)).parent
 HOOKS_BASE = Path(__file__).resolve().parent
+
+
+def _hook_search_bases() -> list[Path]:
+    """Return candidate projects hook directories: symlink location, installed path, resolved target."""
+    candidates: list[Path] = []
+    for base in (SCRIPT_DIR, Path.home() / ".config/worktrunk/projects", HOOKS_BASE):
+        if base not in candidates:
+            candidates.append(base)
+    return candidates
 
 
 def resolve_hook_dir(meta: dict[str, Any] | None = None) -> Path | None:
@@ -41,9 +52,56 @@ def resolve_hook_dir(meta: dict[str, Any] | None = None) -> Path | None:
         p = Path(str(meta["hook_dir"])).expanduser()
         return p if p.is_dir() else None
     if meta and meta.get("id"):
-        p = HOOKS_BASE / str(meta["id"])
-        return p if p.is_dir() else None
+        repo_id = str(meta["id"])
+        for base in _hook_search_bases():
+            p = base / repo_id
+            if p.is_dir():
+                return p
     return None
+
+
+def resolve_linear_script(
+    meta: dict[str, Any] | None = None,
+    hook_dir: Path | None = None,
+) -> Path | None:
+    """Resolve `linear_workflow.py` for any `linear: true` repo (repo-specific, configured, or shared)."""
+    env_script = os.environ.get("WORKTRUNK_LINEAR_SCRIPT")
+    if env_script:
+        p = Path(env_script).expanduser()
+        return p if p.is_file() else None
+    if meta and meta.get("linear_script"):
+        p = Path(str(meta["linear_script"])).expanduser()
+        return p if p.is_file() else None
+    if hook_dir:
+        candidate = hook_dir / "linear_workflow.py"
+        if candidate.is_file():
+            return candidate
+    for base in _hook_search_bases():
+        direct = base / "linear_workflow.py"
+        if direct.is_file():
+            return direct
+        if not base.is_dir():
+            continue
+        try:
+            children = sorted(base.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name in {"tests", "__pycache__"} or not child.is_dir():
+                continue
+            candidate = child / "linear_workflow.py"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def should_retire_batch(meta: dict[str, Any] | None, hook_dir: Path | None) -> bool:
+    if not hook_dir or not (hook_dir / "batch").is_file() or not meta:
+        return False
+    if "retire_batch" in meta:
+        return bool(meta.get("retire_batch"))
+    cleanup_mode = str(meta.get("cleanup") or "")
+    return bool(cleanup_mode and cleanup_mode != "wt-remove")
 SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 
 
@@ -213,12 +271,10 @@ def is_uninspectable_helper(process: Path) -> bool:
 
 
 def find_stop_dev_script() -> Path | None:
-    sibling = HOOKS_BASE / "stop-worktree-dev"
-    if sibling.is_file():
-        return sibling
-    installed = Path.home() / ".config/worktrunk/projects/stop-worktree-dev"
-    if installed.is_file():
-        return installed
+    for base in (HOOKS_BASE, *_hook_search_bases()):
+        cand = base / "stop-worktree-dev"
+        if cand.is_file():
+            return cand
     return None
 
 
@@ -422,6 +478,23 @@ def assert_github_ref_idle(primary: Path, branch: str) -> None:
         raise Deferred(f"origin/{branch} still has active GitHub Actions runs ({ids})")
 
 
+def _load_merge_readiness(hook_dir: Path) -> Any:
+    mod_path = (hook_dir / "merge_readiness.py").resolve()
+    if str(hook_dir) not in sys.path:
+        sys.path.insert(0, str(hook_dir))
+    existing = sys.modules.get("merge_readiness")
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file and Path(existing_file).resolve() == mod_path:
+            return existing
+    spec = importlib.util.spec_from_file_location("merge_readiness", str(mod_path))
+    if not spec or not spec.loader:
+        raise RuntimeError(f"cannot load merge_readiness from {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def cleanup_remote(
     primary: Path, branch: str, local_sha: str, forge: str, *, dry_run: bool, check_forge: bool, meta: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -437,11 +510,8 @@ def cleanup_remote(
     if check_forge:
         hook_dir = resolve_hook_dir(meta)
         if forge == "gitlab" and hook_dir and (hook_dir / "merge_readiness.py").is_file():
-            if str(hook_dir) not in sys.path:
-                sys.path.insert(0, str(hook_dir))
-            import merge_readiness  # type: ignore
-
             try:
+                merge_readiness = _load_merge_readiness(hook_dir)
                 merge_readiness.assert_ref_idle(primary, branch)
             except Exception as exc:
                 raise Deferred(f"GitLab ref-consumer check failed: {exc}") from exc
@@ -461,14 +531,14 @@ def cleanup_remote(
 def run_post_hooks(primary: Path, branch: str, meta: dict[str, Any]) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     hook_dir = resolve_hook_dir(meta)
-    if hook_dir and meta.get("retire_batch", False):
+    if should_retire_batch(meta, hook_dir):
+        assert hook_dir is not None
         batch_bin = hook_dir / "batch"
-        if batch_bin.is_file():
-            r = run([sys.executable, str(batch_bin), "retire", "--branch", branch], cwd=primary, check=False)
-            extra["batch_retire"] = "ok" if r.returncode == 0 else f"skipped({r.returncode})"
-    if hook_dir and meta.get("linear") is True:
-        linear_bin = hook_dir / "linear_workflow.py"
-        if linear_bin.is_file():
+        r = run([sys.executable, str(batch_bin), "retire", "--branch", branch], cwd=primary, check=False)
+        extra["batch_retire"] = "ok" if r.returncode == 0 else f"skipped({r.returncode})"
+    if meta.get("linear") is True:
+        linear_bin = resolve_linear_script(meta, hook_dir)
+        if linear_bin is not None:
             r = run(
                 [sys.executable, str(linear_bin), "observe", "--root", str(primary), "--branch", branch],
                 cwd=primary,
