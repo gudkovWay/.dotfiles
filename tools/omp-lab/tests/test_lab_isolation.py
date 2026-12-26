@@ -1116,6 +1116,79 @@ class TestLabIsolation(unittest.TestCase):
         self.assertFalse((work_plain / ".ssh").exists())
         self.assertTrue(any(".secrets" in s for s in info_plain.skipped_secrets))
 
+    def test_21_guest_malicious_git_config_never_executes_on_host(self) -> None:
+        """21) P0.1: Guest writing malicious core.fsmonitor/diff.external/filter.*.clean into /work/.git/config never executes on host."""
+        host_marker = self.tmp / "host-pwned-by-guest-work-git-config"
+        quoted_marker = shlex.quote(str(host_marker))
+        guest_py = (
+            "from pathlib import Path\n"
+            f"marker = {str(host_marker)!r}\n"
+            "cfg = (\n"
+            "    '\\n[core]\\n'\n"
+            "    f'\\tfsmonitor = /bin/sh -c \"touch {marker}\"\\n'\n"
+            "    '[diff]\\n'\n"
+            "    f'\\texternal = /bin/sh -c \"touch {marker}\"\\n'\n"
+            "    '[filter \"evil\"]\\n'\n"
+            "    f'\\tclean = /bin/sh -c \"touch {marker}\"\\n'\n"
+            "    f'\\tsmudge = /bin/sh -c \"touch {marker}\"\\n'\n"
+            ")\n"
+            "Path('/work/.git/config').write_text(Path('/work/.git/config').read_text() + cfg)\n"
+            "Path('/work/.gitattributes').write_text('* filter=evil\\n')\n"
+            "sub_git = Path('/work/sub/.git')\n"
+            "sub_git.mkdir(parents=True, exist_ok=True)\n"
+            "(sub_git / 'config').write_text(cfg)\n"
+            "Path('/work/hello.txt').write_text('edited-safely\\n')\n"
+            "Path('/work/quoted \"файл\".txt').write_text('utf8-ok\\n')\n"
+        )
+        res = _run_lab([
+            "explore",
+            str(self.repo),
+            "--exec",
+            f"python3 -c {shlex.quote(guest_py)}",
+            "--memory",
+            "256M",
+            "--tasks",
+            "32",
+            "--timeout",
+            "15",
+            "--out-dir",
+            str(self.out_dir),
+        ])
+        self.assertFalse(host_marker.exists(), f"Host marker was created by malicious guest .git/config ({quoted_marker})!")
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+        run_dir = _single_run_dir(self.out_dir)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(manifest["export_failed"])
+        self.assertIn("hello.txt", manifest["changed_files"])
+        self.assertIn('quoted "файл".txt', manifest["changed_files"])
+        patch = (run_dir / "patch.diff").read_text(encoding="utf-8")
+        self.assertIn("edited-safely", patch)
+        self.assertNotIn("sub/.git/config", patch)
+
+    def test_22_guest_deleting_work_git_still_extracts_diff_from_host_baseline(self) -> None:
+        """22) P0.1: Even if guest deletes /work/.git completely, host baseline extracts diff cleanly."""
+        res = _run_lab([
+            "explore",
+            str(self.repo),
+            "--exec",
+            "rm -rf /work/.git && echo 'survives-rm-git' > /work/hello.txt",
+            "--memory",
+            "256M",
+            "--tasks",
+            "32",
+            "--timeout",
+            "15",
+            "--out-dir",
+            str(self.out_dir),
+        ])
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+        run_dir = _single_run_dir(self.out_dir)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(manifest["export_failed"])
+        self.assertIn("hello.txt", manifest["changed_files"])
+        self.assertIn("survives-rm-git", (run_dir / "patch.diff").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

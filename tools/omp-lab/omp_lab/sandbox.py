@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,7 @@ from .paths import (
     resolve_omp_runtime,
     resolve_timeout,
 )
-from .snapshot import SnapshotInfo, create_snapshot
+from .snapshot import HARDENED_GIT_CONFIG_FLAGS, SnapshotInfo, create_snapshot, hardened_git_env
 
 MEMORY_RE = re.compile(r"^[1-9]\d*[KMG](?:i?B)?$", re.IGNORECASE)
 
@@ -322,9 +324,263 @@ def _decode_stderr(raw: bytes | str | None) -> str:
     return str(raw).strip()
 
 
+@dataclass(frozen=True)
+class _BaselineEntry:
+    size: int
+    sha256: str
+    executable: bool
+    is_symlink: bool
+    link_target: str | None = None
+
+
+def _run_host_git(
+    repo_dir: Path,
+    *args: str,
+    timeout: int = 60,
+    text: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run git strictly on a host-owned repository with all dangerous config disabled."""
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *HARDENED_GIT_CONFIG_FLAGS, *args],
+        env=hardened_git_env(),
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _sha256_file(path: Path, chunk_size: int = 65536) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _init_host_baseline_repo(
+    work_dir: Path,
+    baseline_dir: Path,
+) -> tuple[str, dict[str, _BaselineEntry]]:
+    """Create a host-only git repository mirroring the clean pre-run snapshot.
+
+    `baseline_dir` is NEVER mounted into bwrap and serves as the sole trusted git
+    origin for post-run diff extraction.
+    """
+    baseline_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    baseline_index: dict[str, _BaselineEntry] = {}
+    work_root = work_dir.resolve()
+
+    for root, dirs, files in os.walk(work_root, followlinks=False):
+        rel_root = Path(root).relative_to(work_root)
+        is_top = rel_root == Path(".")
+        kept_dirs: list[str] = []
+        for d in dirs:
+            if d == ".git" or (is_top and d == ".sandbox-artifacts"):
+                continue
+            full_d = Path(root) / d
+            st_d = full_d.lstat()
+            rel_d = (rel_root / d).as_posix() if not is_top else d
+            if stat.S_ISLNK(st_d.st_mode):
+                target = os.readlink(full_d)
+                dst_d = baseline_dir / rel_d
+                dst_d.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, dst_d)
+                baseline_index[rel_d] = _BaselineEntry(
+                    size=0, sha256="", executable=False, is_symlink=True, link_target=target
+                )
+            elif stat.S_ISDIR(st_d.st_mode):
+                (baseline_dir / rel_d).mkdir(parents=True, exist_ok=True)
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            if fname == ".git" or (is_top and fname == ".sandbox-artifacts"):
+                continue
+            src_f = Path(root) / fname
+            rel_f = (rel_root / fname).as_posix() if not is_top else fname
+            dst_f = baseline_dir / rel_f
+            st = src_f.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(src_f)
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, dst_f)
+                baseline_index[rel_f] = _BaselineEntry(
+                    size=0, sha256="", executable=False, is_symlink=True, link_target=target
+                )
+            elif stat.S_ISREG(st.st_mode):
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_f, dst_f)
+                is_exec = bool(st.st_mode & 0o111)
+                os.chmod(dst_f, 0o755 if is_exec else 0o644)
+                baseline_index[rel_f] = _BaselineEntry(
+                    size=st.st_size,
+                    sha256=_sha256_file(dst_f),
+                    executable=is_exec,
+                    is_symlink=False,
+                )
+
+    for git_args in (
+        ("-c", "init.defaultBranch=lab", "init", "-q"),
+        ("config", "user.name", "lab-sandbox"),
+        ("config", "user.email", "lab@sandbox.local"),
+        ("config", "core.hooksPath", "/dev/null"),
+        ("config", "core.fsmonitor", "false"),
+        ("config", "diff.external", "false"),
+        ("add", "-A"),
+        ("commit", "-q", "--allow-empty", "-m", "lab host baseline"),
+    ):
+        res = _run_host_git(baseline_dir, *git_args, timeout=60, text=True)
+        if res.returncode != 0:
+            raise LabConfigError(
+                f"Host baseline git {' '.join(git_args)} failed: {_decode_stderr(res.stderr)}"
+            )
+
+    sha_res = _run_host_git(baseline_dir, "rev-parse", "HEAD", timeout=30, text=True)
+    if sha_res.returncode != 0:
+        raise LabConfigError(f"Host baseline rev-parse failed: {_decode_stderr(sha_res.stderr)}")
+    return sha_res.stdout.strip(), baseline_index
+
+
+def _restore_work_permissions(work_dir: Path) -> None:
+    """Restore owner read/traverse permissions on guest files without entering .git or following symlinks."""
+    for root, dirs, files in os.walk(work_dir, followlinks=False):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        kept_dirs: list[str] = []
+        for d in dirs:
+            if d == ".git":
+                continue
+            full_d = os.path.join(root, d)
+            if not os.path.islink(full_d):
+                try:
+                    st = os.lstat(full_d)
+                    if stat.S_ISDIR(st.st_mode):
+                        os.chmod(full_d, st.st_mode | 0o700)
+                        kept_dirs.append(d)
+                except OSError:
+                    pass
+        dirs[:] = kept_dirs
+        for fname in files:
+            if fname == ".git":
+                continue
+            full_f = os.path.join(root, fname)
+            if not os.path.islink(full_f):
+                try:
+                    st = os.lstat(full_f)
+                    if stat.S_ISREG(st.st_mode):
+                        os.chmod(full_f, st.st_mode | 0o600)
+                except OSError:
+                    pass
+
+
+def _sync_work_into_staging(
+    work_dir: Path,
+    baseline_dir: Path,
+    baseline_index: dict[str, _BaselineEntry],
+    staging_dir: Path,
+) -> None:
+    """Safely materialize guest workspace changes into a host-owned staging git repo.
+
+    Never reads guest `.git/` or follows symlinks or opens FIFOs/devices/sockets.
+    """
+    shutil.copytree(baseline_dir, staging_dir, symlinks=True)
+    work_root = work_dir.resolve()
+    seen_paths: set[str] = set()
+
+    def _clear_conflict(dst: Path) -> None:
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            _rmtree_force(dst)
+
+    def _ensure_parent_dirs(dst: Path) -> None:
+        # Handle case where an ancestor in baseline was a file/symlink and guest replaced it with a dir.
+        cur = staging_dir
+        for part in dst.relative_to(staging_dir).parent.parts:
+            cur = cur / part
+            if cur.is_symlink() or cur.is_file():
+                cur.unlink()
+            cur.mkdir(exist_ok=True)
+
+    for root, dirs, files in os.walk(work_root, followlinks=False):
+        rel_root = Path(root).relative_to(work_root)
+        is_top = rel_root == Path(".")
+        kept_dirs: list[str] = []
+        for d in dirs:
+            if d == ".git" or (is_top and d == ".sandbox-artifacts"):
+                continue
+            full_d = Path(root) / d
+            st_d = full_d.lstat()
+            rel_d = (rel_root / d).as_posix() if not is_top else d
+            if stat.S_ISLNK(st_d.st_mode):
+                seen_paths.add(rel_d)
+                link_target = os.readlink(full_d)
+                base = baseline_index.get(rel_d)
+                if base and base.is_symlink and base.link_target == link_target:
+                    continue
+                dst_d = staging_dir / rel_d
+                _ensure_parent_dirs(dst_d)
+                _clear_conflict(dst_d)
+                os.symlink(link_target, dst_d)
+            elif stat.S_ISDIR(st_d.st_mode):
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            if fname == ".git" or (is_top and fname == ".sandbox-artifacts"):
+                continue
+            src_f = Path(root) / fname
+            rel_f = (rel_root / fname).as_posix() if not is_top else fname
+            st = src_f.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                seen_paths.add(rel_f)
+                link_target = os.readlink(src_f)
+                base = baseline_index.get(rel_f)
+                if base and base.is_symlink and base.link_target == link_target:
+                    continue
+                dst_f = staging_dir / rel_f
+                _ensure_parent_dirs(dst_f)
+                _clear_conflict(dst_f)
+                os.symlink(link_target, dst_f)
+            elif stat.S_ISREG(st.st_mode):
+                seen_paths.add(rel_f)
+                is_exec = bool(st.st_mode & 0o111)
+                base = baseline_index.get(rel_f)
+                if (
+                    base is not None
+                    and not base.is_symlink
+                    and base.size == st.st_size
+                    and base.executable == is_exec
+                    and _sha256_file(src_f) == base.sha256
+                ):
+                    continue
+                dst_f = staging_dir / rel_f
+                _ensure_parent_dirs(dst_f)
+                _clear_conflict(dst_f)
+                shutil.copyfile(src_f, dst_f)
+                os.chmod(dst_f, 0o755 if is_exec else 0o644)
+            # Skip FIFOs, sockets, block/char devices without opening them.
+
+    # Delete any baseline files/symlinks removed by the guest.
+    for base_rel in baseline_index:
+        if base_rel not in seen_paths:
+            dst = staging_dir / base_rel
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink(missing_ok=True)
+
+
 def _extract_quarantine(
     work_dir: Path,
-    baseline_sha: str,
+    baseline_dir: Path,
+    host_baseline_sha: str,
+    baseline_index: dict[str, _BaselineEntry],
+    staging_dir: Path,
     run_dir: Path,
 ) -> tuple[Path, Path, list[str], list[str], list[str], bool, bool, str | None]:
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -337,50 +593,19 @@ def _extract_quarantine(
     export_failed = False
     export_error: str | None = None
 
-    # Restore owner permissions inside work_dir so host git/artifact extraction can read everything.
-    for root, dirs, files in os.walk(work_dir, followlinks=False):
-        try:
-            os.chmod(root, 0o700)
-        except OSError:
-            pass
-        for name in dirs + files:
-            full = os.path.join(root, name)
-            if not os.path.islink(full):
-                try:
-                    mode = os.lstat(full).st_mode
-                    if os.path.isdir(full):
-                        os.chmod(full, mode | 0o700)
-                    else:
-                        os.chmod(full, mode | 0o600)
-                except OSError:
-                    pass
+    _restore_work_permissions(work_dir)
 
-    git_dir = work_dir / ".git"
-    if not git_dir.is_dir() or git_dir.is_symlink():
-        git_tampered = True
+    try:
+        _sync_work_into_staging(work_dir, baseline_dir, baseline_index, staging_dir)
+    except OSError as exc:
         export_failed = True
-        export_error = "Sandbox .git directory is missing or is a symlink"
+        export_error = f"Workspace staging failed: {exc}"
         patch_path.write_text("", encoding="utf-8")
-    else:
-        # Mark untracked files (excluding .sandbox-artifacts) with intent-to-add so they appear in patch.diff.
+
+    if not export_failed:
+        # Mark untracked files with intent-to-add inside the HOST-OWNED staging git repo only.
         try:
-            add_res = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(work_dir),
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "add",
-                    "-N",
-                    "--",
-                    ".",
-                    ":(exclude).sandbox-artifacts",
-                ],
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
+            add_res = _run_host_git(staging_dir, "add", "-N", "--", ".", timeout=30)
         except (subprocess.SubprocessError, OSError) as exc:
             export_failed = True
             export_error = f"git add -N failed: {exc}"
@@ -393,56 +618,40 @@ def _extract_quarantine(
                 patch_path.write_text("", encoding="utf-8")
             else:
                 try:
-                    diff_res = subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(work_dir),
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "diff",
-                            "--binary",
-                            baseline_sha,
-                            "--",
-                            ".",
-                            ":(exclude).sandbox-artifacts",
-                        ],
-                        capture_output=True,
+                    diff_res = _run_host_git(
+                        staging_dir,
+                        "diff",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        host_baseline_sha,
+                        "--",
+                        ".",
                         timeout=60,
-                        check=False,
                     )
                 except (subprocess.SubprocessError, OSError) as exc:
-                    git_tampered = True
                     export_failed = True
                     export_error = f"git diff failed: {exc}"
                     patch_path.write_text("", encoding="utf-8")
                 else:
                     if diff_res.returncode != 0:
                         stderr = _decode_stderr(diff_res.stderr)
-                        git_tampered = True
                         export_failed = True
                         export_error = f"git diff exited with code {diff_res.returncode}" + (f": {stderr}" if stderr else "")
                         patch_path.write_text("", encoding="utf-8")
                     else:
                         try:
-                            names_res = subprocess.run(
-                                [
-                                    "git",
-                                    "-C",
-                                    str(work_dir),
-                                    "-c",
-                                    "core.hooksPath=/dev/null",
-                                    "diff",
-                                    "--name-only",
-                                    baseline_sha,
-                                    "--",
-                                    ".",
-                                    ":(exclude).sandbox-artifacts",
-                                ],
-                                capture_output=True,
-                                text=True,
+                            names_res = _run_host_git(
+                                staging_dir,
+                                "diff",
+                                "-z",
+                                "--name-only",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                host_baseline_sha,
+                                "--",
+                                ".",
                                 timeout=30,
-                                check=False,
                             )
                         except (subprocess.SubprocessError, OSError) as exc:
                             export_failed = True
@@ -458,8 +667,23 @@ def _extract_quarantine(
                                 )
                                 patch_path.write_text("", encoding="utf-8")
                             else:
-                                patch_path.write_bytes(diff_res.stdout)
-                                changed_files = [line for line in names_res.stdout.splitlines() if line.strip()]
+                                patch_bytes = (
+                                    diff_res.stdout
+                                    if isinstance(diff_res.stdout, bytes)
+                                    else diff_res.stdout.encode("utf-8")
+                                )
+                                patch_path.write_bytes(patch_bytes)
+                                raw_names = names_res.stdout
+                                if isinstance(raw_names, bytes):
+                                    changed_files = [
+                                        entry.decode("utf-8", errors="replace")
+                                        for entry in raw_names.split(b"\x00")
+                                        if entry
+                                    ]
+                                else:
+                                    changed_files = [
+                                        entry for entry in raw_names.split("\x00") if entry
+                                    ]
 
     src_artifacts = work_dir / ".sandbox-artifacts"
     artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -482,7 +706,8 @@ def _extract_quarantine(
                 if src_f.is_symlink():
                     symlink_warnings.append(f"artifact symlink file skipped: {rel_f}")
                     continue
-                if not src_f.is_file():
+                st_a = src_f.lstat()
+                if not stat.S_ISREG(st_a.st_mode):
                     continue
                 dst_f = artifacts_dir / rel_f
                 dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -514,6 +739,8 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
     ephemeral_root = Path(tempfile.mkdtemp(prefix=f"omp-lab-{run_id}-", dir="/tmp"))
     os.chmod(ephemeral_root, 0o700)
     work_dir = ephemeral_root / "work"
+    baseline_dir = ephemeral_root / "baseline"
+    staging_dir = ephemeral_root / "staging"
     host_dir = ephemeral_root / "host"
     bridge_dir = ephemeral_root / "bridge"
     meta_dir = ephemeral_root / "meta"
@@ -548,6 +775,8 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
     t0 = time.monotonic()
     gateway: GatewayBridge | None = None
     snapshot_info: SnapshotInfo | None = None
+    host_baseline_sha: str | None = None
+    baseline_index: dict[str, _BaselineEntry] = {}
     stdout_text = ""
     stderr_text = ""
     exit_code = 1
@@ -562,6 +791,7 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             rev=cfg.rev,
             with_history=cfg.with_history,
         )
+        host_baseline_sha, baseline_index = _init_host_baseline_repo(work_dir, baseline_dir)
 
         meta_files: dict[str, Path] = {}
         if cfg.contract_file is not None:
@@ -654,7 +884,7 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
         duration_s = round(time.monotonic() - t0, 3)
         finished_at = datetime.now(timezone.utc).isoformat()
 
-        if snapshot_info is not None:
+        if snapshot_info is not None and host_baseline_sha is not None:
             (
                 patch_path,
                 artifacts_dir,
@@ -664,7 +894,14 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 git_tampered,
                 export_failed,
                 export_error,
-            ) = _extract_quarantine(work_dir, snapshot_info.baseline_sha, run_dir)
+            ) = _extract_quarantine(
+                work_dir,
+                baseline_dir,
+                host_baseline_sha,
+                baseline_index,
+                staging_dir,
+                run_dir,
+            )
             (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
             (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
             manifest = {
