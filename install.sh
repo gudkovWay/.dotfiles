@@ -142,6 +142,21 @@ fi
 if [[ -d "$REPO/config/tern/plugins/tg-post" ]]; then
   link "$REPO" "config/tern/plugins/tg-post" "$CONFIG/tern/plugins/tg-post"
 fi
+if [[ -d "$REPO/tools/tern-wt-flow/tern-plugin" ]]; then
+  legacy_wt_flow_path="$CONFIG/tern/plugins/wt-flow.path"
+  if [[ -f $legacy_wt_flow_path && ! -L $legacy_wt_flow_path ]] && [[ $(<"$legacy_wt_flow_path") == */tern-wt-flow/tern-plugin ]]; then
+    if $DRY; then
+      echo "rm    $legacy_wt_flow_path (migrated to symlink)"
+    else
+      rm -f "$legacy_wt_flow_path"
+      echo "rm    $legacy_wt_flow_path"
+    fi
+  fi
+  link "$REPO" "tools/tern-wt-flow/tern-plugin" "$CONFIG/tern/plugins/wt-flow"
+fi
+if [[ -f "$REPO/tools/tern-wt-flow/bin/tern-wt-flow" ]]; then
+  link "$REPO" "tools/tern-wt-flow/bin/tern-wt-flow" "$HOME/.local/bin/tern-wt-flow"
+fi
 
 while IFS= read -r -d '' u; do
   link "$REPO" "$u" "$CONFIG/$u"
@@ -198,6 +213,9 @@ while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
 link "$REPO" agents/skills/tern-android-deploy "$HOME/.gemini/config/skills/tern-android-deploy"
+if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
+  link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
+fi
 for rule in verdict-first.md multipart-answer.md; do
   link "$REPO" "omp/rules/$rule" "$HOME/.gemini/config/rules/$rule"
 done

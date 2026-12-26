@@ -5,8 +5,20 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 # Never reload the owner's services during a disposable install.
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMP/no-user-bus"
+mkdir -p "$TMP/config/tern/plugins"
+printf '/tmp/legacy/tern-wt-flow/tern-plugin\n' > "$TMP/config/tern/plugins/wt-flow.path"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --dry-run --no-private >/dev/null
+test -f "$TMP/config/tern/plugins/wt-flow.path"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --no-private >/dev/null
+test ! -e "$TMP/config/tern/plugins/wt-flow.path"
+test -L "$TMP/config/tern/plugins/wt-flow"
+test "$TMP/config/tern/plugins/wt-flow/plugin.toml" -ef "$REPO/tools/tern-wt-flow/tern-plugin/plugin.toml"
+test -L "$TMP/h/.local/bin/tern-wt-flow"
+test -x "$TMP/h/.local/bin/tern-wt-flow"
+test "$TMP/h/.local/bin/tern-wt-flow" -ef "$REPO/tools/tern-wt-flow/bin/tern-wt-flow"
+test -L "$TMP/h/.local/bin/lab"
+test -x "$TMP/h/.local/bin/lab"
+test "$TMP/h/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test -f "$TMP/config/worktrunk/config.toml"
 test -L "$TMP/config/worktrunk/projects/guarded-run"
 test -L "$TMP/config/worktrunk/projects/resource_guard.py"
@@ -80,6 +92,7 @@ printf 'shared\n' > "$TMP/priv/agents/skills/example/SKILL.md"
 printf 'personal\n' > "$TMP/skills/.omp/agent/config.yml"
 HOME="$TMP/skills" XDG_CONFIG_HOME="$TMP/agent-config" DOTFILES_PRIVATE="$TMP/priv" "$REPO/install.sh" --agents-only >/dev/null
 test "$TMP/skills/.local/bin/omp-bridge" -ef "$TMP/priv/local/bin/omp-bridge"
+test "$TMP/skills/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test "$TMP/skills/.agents/skills/example/SKILL.md" -ef "$TMP/priv/agents/skills/example/SKILL.md"
 test -L "$TMP/skills/.agents/skills/ui-craft/SKILL.md"
 test -L "$TMP/skills/.gemini/config/rules/verdict-first.md"
