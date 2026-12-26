@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from .paths import LabConfigError
+from . import sandbox as _sandbox_mod
 
 MANIFEST_LOCKFILE_PATTERNS = (
     "package.json",
@@ -166,13 +167,28 @@ def audit_quarantine(run_dir: Path) -> AuditReport:
     if patch_path.is_symlink() or not patch_path.is_file():
         raise LabConfigError(f"Quarantine patch.diff missing in {run_dir}")
 
-    patch_bytes = patch_path.read_bytes()
-    patch_text = patch_bytes.decode("utf-8", errors="replace")
-
+    patch_stat = patch_path.lstat()
+    max_patch = _sandbox_mod.MAX_PATCH_BYTES
     findings: list[Finding] = []
     seen_keys: set[tuple[str, str]] = set()
     touched: list[str] = []
     current_file = "<unknown>"
+
+    if patch_stat.st_size > max_patch:
+        patch_bytes_len = patch_stat.st_size
+        patch_text = ""
+        findings.append(
+            Finding(
+                code="PATCH_TOO_LARGE",
+                severity="critical",
+                path="patch.diff",
+                message=f"Quarantine patch.diff size ({patch_stat.st_size} bytes) exceeds MAX_PATCH_BYTES ({max_patch})",
+            )
+        )
+    else:
+        patch_bytes = patch_path.read_bytes()
+        patch_bytes_len = len(patch_bytes)
+        patch_text = patch_bytes.decode("utf-8", errors="replace")
 
     def record_file(p: str) -> None:
         if not p:
@@ -288,7 +304,20 @@ def audit_quarantine(run_dir: Path) -> AuditReport:
                     )
                     continue
                 artifact_files.append(rel_f)
-                mode = full_f.lstat().st_mode
+                st_art = full_f.lstat()
+                if st_art.st_size > _sandbox_mod.MAX_SINGLE_FILE_BYTES:
+                    findings.append(
+                        Finding(
+                            code="ARTIFACT_TOO_LARGE",
+                            severity="critical",
+                            path=rel_f,
+                            message=(
+                                f"Quarantine artifact size ({st_art.st_size} bytes) "
+                                f"exceeds MAX_SINGLE_FILE_BYTES ({_sandbox_mod.MAX_SINGLE_FILE_BYTES})"
+                            ),
+                        )
+                    )
+                mode = st_art.st_mode
                 if mode & 0o111:
                     findings.append(
                         Finding(
@@ -429,7 +458,7 @@ def audit_quarantine(run_dir: Path) -> AuditReport:
 
     return AuditReport(
         run_dir=str(run_dir),
-        patch_bytes=len(patch_bytes),
+        patch_bytes=patch_bytes_len,
         touched_files=touched,
         artifact_files=artifact_files,
         findings=findings,

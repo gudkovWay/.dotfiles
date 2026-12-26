@@ -1189,6 +1189,112 @@ class TestLabIsolation(unittest.TestCase):
         self.assertIn("hello.txt", manifest["changed_files"])
         self.assertIn("survives-rm-git", (run_dir / "patch.diff").read_text(encoding="utf-8"))
 
+    def test_23_sparse_1gib_artifact_fails_closed_without_reading(self) -> None:
+        """23) P0.3: A 1 GiB sparse artifact file is rejected via lstat().st_size pre-check before reading."""
+        t0 = time.monotonic()
+        res = _run_lab([
+            "explore",
+            str(self.repo),
+            "--exec",
+            "mkdir -p /work/.sandbox-artifacts && truncate -s 1G /work/.sandbox-artifacts/sparse.bin && echo ok > /work/hello.txt",
+            "--memory",
+            "256M",
+            "--tasks",
+            "32",
+            "--timeout",
+            "15",
+            "--out-dir",
+            str(self.out_dir),
+        ])
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 10.0, f"Sparse artifact check took too long ({elapsed:.2f}s) — may have read file!")
+        self.assertNotEqual(res.returncode, 0)
+
+        run_dir = _single_run_dir(self.out_dir)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["export_failed"])
+        self.assertIn("MAX_SINGLE_FILE_BYTES", manifest["export_error"] or "")
+        self.assertFalse((run_dir / "artifacts" / "sparse.bin").exists())
+        self.assertEqual((run_dir / "patch.diff").read_bytes(), b"")
+
+        report = audit_quarantine(run_dir)
+        self.assertFalse(report.clean)
+        self.assertIn("EXPORT_FAILED", {f.code for f in report.findings})
+
+    def test_24_oversized_stdout_flood_is_capped_and_fails_closed(self) -> None:
+        """24) P0.3: Guest stdout flood is bounded at MAX_STDIO_BYTES and fails closed with export_failed=True."""
+        cfg = SandboxConfig(
+            mode="explore",
+            source=self.repo,
+            exec_cmd="python3 -c \"import sys; sys.stdout.write('A' * 262144)\"",
+            memory="256M",
+            tasks=32,
+            timeout_s=15,
+            out_dir=self.out_dir,
+            quiet=True,
+        )
+        with mock.patch("omp_lab.sandbox.MAX_STDIO_BYTES", 8192):
+            result = run_sandbox(cfg)
+
+        self.assertTrue(result.export_failed)
+        self.assertIn("MAX_STDIO_BYTES", result.export_error or "")
+        self.assertNotEqual(result.exit_code, 0)
+        stdout_log = result.run_dir / "stdout.log"
+        self.assertLessEqual(stdout_log.stat().st_size, 8192)
+        manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest["stdout_truncated"])
+        self.assertGreaterEqual(manifest["stdout_total_bytes"], 262144)
+
+    def test_25_excessive_file_count_depth_and_oversized_patch_fail_closed(self) -> None:
+        """25) P0.3: Excessive file count, excessive depth, and oversized patch.diff all fail closed."""
+        # 25a. Excessive file count
+        out_files = self.tmp / "out-files"
+        out_files.mkdir()
+        cfg_files = SandboxConfig(
+            mode="explore",
+            source=self.repo,
+            exec_cmd="python3 -c \"from pathlib import Path\nfor i in range(25): Path(f'/work/f{i}.txt').write_text('x')\"",
+            memory="256M",
+            tasks=32,
+            timeout_s=15,
+            out_dir=out_files,
+            quiet=True,
+        )
+        with mock.patch("omp_lab.sandbox.MAX_EXPORT_FILES", 15):
+            res_files = run_sandbox(cfg_files)
+        self.assertTrue(res_files.export_failed)
+        self.assertIn("MAX_EXPORT_FILES", res_files.export_error or "")
+        self.assertNotEqual(res_files.exit_code, 0)
+
+        # 25b. Excessive depth
+        out_depth = self.tmp / "out-depth"
+        out_depth.mkdir()
+        cfg_depth = SandboxConfig(
+            mode="explore",
+            source=self.repo,
+            exec_cmd="mkdir -p /work/a/b/c/d/e/f/g/h && echo deep > /work/a/b/c/d/e/f/g/h/leaf.txt",
+            memory="256M",
+            tasks=32,
+            timeout_s=15,
+            out_dir=out_depth,
+            quiet=True,
+        )
+        with mock.patch("omp_lab.sandbox.MAX_EXPORT_DEPTH", 5):
+            res_depth = run_sandbox(cfg_depth)
+        self.assertTrue(res_depth.export_failed)
+        self.assertIn("MAX_EXPORT_DEPTH", res_depth.export_error or "")
+        self.assertNotEqual(res_depth.exit_code, 0)
+
+        # 25c. Oversized sparse patch.diff rejected by promote without reading into RAM
+        huge_run = self.tmp / "huge-patch-run"
+        huge_run.mkdir()
+        huge_patch = huge_run / "patch.diff"
+        with open(huge_patch, "wb") as fh:
+            fh.truncate(25 * 1024 * 1024)
+        report = audit_quarantine(huge_run)
+        self.assertFalse(report.clean)
+        self.assertIn("PATCH_TOO_LARGE", {f.code for f in report.findings})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

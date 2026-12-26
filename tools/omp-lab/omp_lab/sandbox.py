@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -32,6 +33,19 @@ from .paths import (
 from .snapshot import HARDENED_GIT_CONFIG_FLAGS, SnapshotInfo, create_snapshot, hardened_git_env
 
 MEMORY_RE = re.compile(r"^[1-9]\d*[KMG](?:i?B)?$", re.IGNORECASE)
+
+# Hard host-side export and stdio resource budgets (overridable in tests).
+MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024   # 10 MiB
+MAX_TOTAL_EXPORT_BYTES = 50 * 1024 * 1024  # 50 MiB
+MAX_EXPORT_FILES = 500
+MAX_EXPORT_DEPTH = 32
+MAX_PATCH_BYTES = 20 * 1024 * 1024         # 20 MiB
+MAX_STDIO_BYTES = 4 * 1024 * 1024          # 4 MiB per stream
+_STREAM_CHUNK_BYTES = 65536
+
+
+class _ExportBudgetExceeded(RuntimeError):
+    """Raised when guest workspace/artifact/patch export exceeds a host budget."""
 
 MINIMAL_ETC_FILES = (
     "/etc/passwd",
@@ -479,19 +493,172 @@ def _restore_work_permissions(work_dir: Path) -> None:
                     pass
 
 
+def _stream_copy_bounded(
+    src_f: Path,
+    dst_f: Path,
+    *,
+    max_single: int,
+    max_total: int,
+    export_state: dict[str, int],
+    label: str,
+) -> tuple[int, str]:
+    """Stream-copy `src_f` -> `dst_f` in chunks while enforcing single/total byte caps and computing SHA-256."""
+    h = hashlib.sha256()
+    written = 0
+    try:
+        with open(src_f, "rb") as in_fh, open(dst_f, "wb") as out_fh:
+            while True:
+                chunk = in_fh.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_single:
+                    raise _ExportBudgetExceeded(
+                        f"File '{label}' exceeded MAX_SINGLE_FILE_BYTES ({max_single} bytes) during copy"
+                    )
+                export_state["bytes"] += len(chunk)
+                if export_state["bytes"] > max_total:
+                    raise _ExportBudgetExceeded(
+                        f"Total exported bytes exceeded MAX_TOTAL_EXPORT_BYTES ({max_total} bytes) at '{label}'"
+                    )
+                out_fh.write(chunk)
+                h.update(chunk)
+    except Exception:
+        try:
+            dst_f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return written, h.hexdigest()
+
+
+def _stream_host_git_diff(
+    staging_dir: Path,
+    host_baseline_sha: str,
+    patch_path: Path,
+    *,
+    max_patch_bytes: int,
+    timeout: int = 60,
+) -> tuple[int, str, str | None]:
+    """Stream `git diff --binary` directly to `patch_path` while enforcing `max_patch_bytes`.
+
+    Returns (bytes_written, sha256_hex, error_message_or_none).
+    """
+    cmd = [
+        "git",
+        "-C",
+        str(staging_dir),
+        *HARDENED_GIT_CONFIG_FLAGS,
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        host_baseline_sha,
+        "--",
+        ".",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        env=hardened_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stderr_chunks: list[bytes] = []
+
+    def _drain_err() -> None:
+        assert proc.stderr is not None
+        kept = 0
+        try:
+            while True:
+                c = proc.stderr.read(_STREAM_CHUNK_BYTES)
+                if not c:
+                    break
+                if kept < 65536:
+                    take = c[: 65536 - kept]
+                    stderr_chunks.append(take)
+                    kept += len(take)
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    err_t = threading.Thread(target=_drain_err, daemon=True)
+    err_t.start()
+
+    h = hashlib.sha256()
+    written = 0
+    deadline = time.monotonic() + timeout
+    error_msg: str | None = None
+    assert proc.stdout is not None
+    try:
+        with open(patch_path, "wb") as out_fh:
+            while True:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    error_msg = f"git diff timed out after {timeout}s"
+                    break
+                chunk = proc.stdout.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_patch_bytes:
+                    proc.kill()
+                    error_msg = f"Generated patch exceeds MAX_PATCH_BYTES ({max_patch_bytes} bytes)"
+                    break
+                out_fh.write(chunk)
+                h.update(chunk)
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+        err_t.join(timeout=2)
+
+    if error_msg is not None:
+        patch_path.write_bytes(b"")
+        return 0, hashlib.sha256(b"").hexdigest(), error_msg
+
+    if proc.returncode != 0:
+        stderr = _decode_stderr(b"".join(stderr_chunks))
+        patch_path.write_bytes(b"")
+        return (
+            0,
+            hashlib.sha256(b"").hexdigest(),
+            f"git diff exited with code {proc.returncode}" + (f": {stderr}" if stderr else ""),
+        )
+
+    return written, h.hexdigest(), None
+
+
 def _sync_work_into_staging(
     work_dir: Path,
     baseline_dir: Path,
     baseline_index: dict[str, _BaselineEntry],
     staging_dir: Path,
+    *,
+    export_state: dict[str, int],
 ) -> None:
     """Safely materialize guest workspace changes into a host-owned staging git repo.
 
     Never reads guest `.git/` or follows symlinks or opens FIFOs/devices/sockets.
+    Enforces MAX_SINGLE_FILE_BYTES, MAX_TOTAL_EXPORT_BYTES, MAX_EXPORT_FILES, MAX_EXPORT_DEPTH.
     """
+    max_single = MAX_SINGLE_FILE_BYTES
+    max_total = MAX_TOTAL_EXPORT_BYTES
+    max_files = MAX_EXPORT_FILES
+    max_depth = MAX_EXPORT_DEPTH
+
     shutil.copytree(baseline_dir, staging_dir, symlinks=True)
     work_root = work_dir.resolve()
     seen_paths: set[str] = set()
+    walked_dirs = 0
+    max_walked_dirs = max(max_files * 4, 2000)
 
     def _clear_conflict(dst: Path) -> None:
         if dst.is_symlink() or dst.is_file():
@@ -511,6 +678,12 @@ def _sync_work_into_staging(
     for root, dirs, files in os.walk(work_root, followlinks=False):
         rel_root = Path(root).relative_to(work_root)
         is_top = rel_root == Path(".")
+        depth = 0 if is_top else len(rel_root.parts)
+        if depth > max_depth:
+            raise _ExportBudgetExceeded(
+                f"Workspace directory depth ({depth}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {rel_root.as_posix()}"
+            )
+
         kept_dirs: list[str] = []
         for d in dirs:
             if d == ".git" or (is_top and d == ".sandbox-artifacts"):
@@ -518,17 +691,31 @@ def _sync_work_into_staging(
             full_d = Path(root) / d
             st_d = full_d.lstat()
             rel_d = (rel_root / d).as_posix() if not is_top else d
+            if depth + 1 > max_depth:
+                raise _ExportBudgetExceeded(
+                    f"Workspace path depth ({depth + 1}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {rel_d}"
+                )
             if stat.S_ISLNK(st_d.st_mode):
                 seen_paths.add(rel_d)
                 link_target = os.readlink(full_d)
                 base = baseline_index.get(rel_d)
                 if base and base.is_symlink and base.link_target == link_target:
                     continue
+                export_state["files"] += 1
+                if export_state["files"] > max_files:
+                    raise _ExportBudgetExceeded(
+                        f"Exported file count exceeds MAX_EXPORT_FILES ({max_files})"
+                    )
                 dst_d = staging_dir / rel_d
                 _ensure_parent_dirs(dst_d)
                 _clear_conflict(dst_d)
                 os.symlink(link_target, dst_d)
             elif stat.S_ISDIR(st_d.st_mode):
+                walked_dirs += 1
+                if walked_dirs > max_walked_dirs:
+                    raise _ExportBudgetExceeded(
+                        f"Workspace directory count exceeds safety cap ({max_walked_dirs})"
+                    )
                 kept_dirs.append(d)
         dirs[:] = kept_dirs
 
@@ -537,6 +724,10 @@ def _sync_work_into_staging(
                 continue
             src_f = Path(root) / fname
             rel_f = (rel_root / fname).as_posix() if not is_top else fname
+            if depth + 1 > max_depth:
+                raise _ExportBudgetExceeded(
+                    f"Workspace path depth ({depth + 1}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {rel_f}"
+                )
             st = src_f.lstat()
             if stat.S_ISLNK(st.st_mode):
                 seen_paths.add(rel_f)
@@ -544,6 +735,11 @@ def _sync_work_into_staging(
                 base = baseline_index.get(rel_f)
                 if base and base.is_symlink and base.link_target == link_target:
                     continue
+                export_state["files"] += 1
+                if export_state["files"] > max_files:
+                    raise _ExportBudgetExceeded(
+                        f"Exported file count exceeds MAX_EXPORT_FILES ({max_files})"
+                    )
                 dst_f = staging_dir / rel_f
                 _ensure_parent_dirs(dst_f)
                 _clear_conflict(dst_f)
@@ -560,10 +756,27 @@ def _sync_work_into_staging(
                     and _sha256_file(src_f) == base.sha256
                 ):
                     continue
+                # Check lstat().st_size BEFORE opening/reading to reject sparse/huge files immediately.
+                if st.st_size > max_single:
+                    raise _ExportBudgetExceeded(
+                        f"Workspace file '{rel_f}' size ({st.st_size} bytes) exceeds MAX_SINGLE_FILE_BYTES ({max_single})"
+                    )
+                export_state["files"] += 1
+                if export_state["files"] > max_files:
+                    raise _ExportBudgetExceeded(
+                        f"Exported file count exceeds MAX_EXPORT_FILES ({max_files})"
+                    )
                 dst_f = staging_dir / rel_f
                 _ensure_parent_dirs(dst_f)
                 _clear_conflict(dst_f)
-                shutil.copyfile(src_f, dst_f)
+                _stream_copy_bounded(
+                    src_f,
+                    dst_f,
+                    max_single=max_single,
+                    max_total=max_total,
+                    export_state=export_state,
+                    label=rel_f,
+                )
                 os.chmod(dst_f, 0o755 if is_exec else 0o644)
             # Skip FIFOs, sockets, block/char devices without opening them.
 
@@ -592,15 +805,22 @@ def _extract_quarantine(
     git_tampered = False
     export_failed = False
     export_error: str | None = None
+    export_state = {"files": 0, "bytes": 0}
 
     _restore_work_permissions(work_dir)
 
     try:
-        _sync_work_into_staging(work_dir, baseline_dir, baseline_index, staging_dir)
-    except OSError as exc:
+        _sync_work_into_staging(
+            work_dir,
+            baseline_dir,
+            baseline_index,
+            staging_dir,
+            export_state=export_state,
+        )
+    except (_ExportBudgetExceeded, OSError) as exc:
         export_failed = True
-        export_error = f"Workspace staging failed: {exc}"
-        patch_path.write_text("", encoding="utf-8")
+        export_error = str(exc) if isinstance(exc, _ExportBudgetExceeded) else f"Workspace staging failed: {exc}"
+        patch_path.write_bytes(b"")
 
     if not export_failed:
         # Mark untracked files with intent-to-add inside the HOST-OWNED staging git repo only.
@@ -609,36 +829,31 @@ def _extract_quarantine(
         except (subprocess.SubprocessError, OSError) as exc:
             export_failed = True
             export_error = f"git add -N failed: {exc}"
-            patch_path.write_text("", encoding="utf-8")
+            patch_path.write_bytes(b"")
         else:
             if add_res.returncode != 0:
                 stderr = _decode_stderr(add_res.stderr)
                 export_failed = True
                 export_error = f"git add -N exited with code {add_res.returncode}" + (f": {stderr}" if stderr else "")
-                patch_path.write_text("", encoding="utf-8")
+                patch_path.write_bytes(b"")
             else:
                 try:
-                    diff_res = _run_host_git(
+                    _, _, diff_err = _stream_host_git_diff(
                         staging_dir,
-                        "diff",
-                        "--binary",
-                        "--no-ext-diff",
-                        "--no-textconv",
                         host_baseline_sha,
-                        "--",
-                        ".",
+                        patch_path,
+                        max_patch_bytes=MAX_PATCH_BYTES,
                         timeout=60,
                     )
                 except (subprocess.SubprocessError, OSError) as exc:
                     export_failed = True
                     export_error = f"git diff failed: {exc}"
-                    patch_path.write_text("", encoding="utf-8")
+                    patch_path.write_bytes(b"")
                 else:
-                    if diff_res.returncode != 0:
-                        stderr = _decode_stderr(diff_res.stderr)
+                    if diff_err is not None:
                         export_failed = True
-                        export_error = f"git diff exited with code {diff_res.returncode}" + (f": {stderr}" if stderr else "")
-                        patch_path.write_text("", encoding="utf-8")
+                        export_error = diff_err
+                        patch_path.write_bytes(b"")
                     else:
                         try:
                             names_res = _run_host_git(
@@ -656,7 +871,7 @@ def _extract_quarantine(
                         except (subprocess.SubprocessError, OSError) as exc:
                             export_failed = True
                             export_error = f"git diff --name-only failed: {exc}"
-                            patch_path.write_text("", encoding="utf-8")
+                            patch_path.write_bytes(b"")
                         else:
                             if names_res.returncode != 0:
                                 stderr = _decode_stderr(names_res.stderr)
@@ -665,14 +880,8 @@ def _extract_quarantine(
                                     f"git diff --name-only exited with code {names_res.returncode}"
                                     + (f": {stderr}" if stderr else "")
                                 )
-                                patch_path.write_text("", encoding="utf-8")
+                                patch_path.write_bytes(b"")
                             else:
-                                patch_bytes = (
-                                    diff_res.stdout
-                                    if isinstance(diff_res.stdout, bytes)
-                                    else diff_res.stdout.encode("utf-8")
-                                )
-                                patch_path.write_bytes(patch_bytes)
                                 raw_names = names_res.stdout
                                 if isinstance(raw_names, bytes):
                                     changed_files = [
@@ -690,31 +899,73 @@ def _extract_quarantine(
     if src_artifacts.is_symlink():
         symlink_warnings.append(".sandbox-artifacts itself is a symlink (refused to copy)")
     elif src_artifacts.is_dir():
-        for root, dirs, files in os.walk(src_artifacts, followlinks=False):
-            rel_root = Path(root).relative_to(src_artifacts)
-            kept_dirs = []
-            for d in dirs:
-                full_d = Path(root) / d
-                if full_d.is_symlink():
-                    symlink_warnings.append(f"artifact symlink dir skipped: {rel_root / d}")
-                else:
-                    kept_dirs.append(d)
-            dirs[:] = kept_dirs
-            for fname in files:
-                src_f = Path(root) / fname
-                rel_f = rel_root / fname
-                if src_f.is_symlink():
-                    symlink_warnings.append(f"artifact symlink file skipped: {rel_f}")
-                    continue
-                st_a = src_f.lstat()
-                if not stat.S_ISREG(st_a.st_mode):
-                    continue
-                dst_f = artifacts_dir / rel_f
-                dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                shutil.copyfile(src_f, dst_f)
-                # Strip execute bits on extracted artifacts (non-executable quarantine).
-                os.chmod(dst_f, 0o600)
-                artifact_files.append(str(rel_f))
+        max_single = MAX_SINGLE_FILE_BYTES
+        max_total = MAX_TOTAL_EXPORT_BYTES
+        max_files = MAX_EXPORT_FILES
+        max_depth = MAX_EXPORT_DEPTH
+        try:
+            for root, dirs, files in os.walk(src_artifacts, followlinks=False):
+                rel_root = Path(root).relative_to(src_artifacts)
+                is_top = rel_root == Path(".")
+                depth = 0 if is_top else len(rel_root.parts)
+                if depth > max_depth:
+                    raise _ExportBudgetExceeded(
+                        f"Artifact directory depth ({depth}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {rel_root.as_posix()}"
+                    )
+                kept_dirs = []
+                for d in dirs:
+                    full_d = Path(root) / d
+                    if depth + 1 > max_depth:
+                        raise _ExportBudgetExceeded(
+                            f"Artifact path depth ({depth + 1}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {(rel_root / d).as_posix()}"
+                        )
+                    if full_d.is_symlink():
+                        symlink_warnings.append(f"artifact symlink dir skipped: {rel_root / d}")
+                    else:
+                        kept_dirs.append(d)
+                dirs[:] = kept_dirs
+                for fname in files:
+                    src_f = Path(root) / fname
+                    rel_f = (rel_root / fname).as_posix() if not is_top else fname
+                    if depth + 1 > max_depth:
+                        raise _ExportBudgetExceeded(
+                            f"Artifact path depth ({depth + 1}) exceeds MAX_EXPORT_DEPTH ({max_depth}): {rel_f}"
+                        )
+                    if src_f.is_symlink():
+                        symlink_warnings.append(f"artifact symlink file skipped: {rel_f}")
+                        continue
+                    st_a = src_f.lstat()
+                    if not stat.S_ISREG(st_a.st_mode):
+                        continue
+                    # Pre-check lstat().st_size BEFORE reading (catches sparse files immediately).
+                    if st_a.st_size > max_single:
+                        raise _ExportBudgetExceeded(
+                            f"Artifact '{rel_f}' size ({st_a.st_size} bytes) exceeds MAX_SINGLE_FILE_BYTES ({max_single})"
+                        )
+                    export_state["files"] += 1
+                    if export_state["files"] > max_files:
+                        raise _ExportBudgetExceeded(
+                            f"Exported file count exceeds MAX_EXPORT_FILES ({max_files})"
+                        )
+                    dst_f = artifacts_dir / rel_f
+                    dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    _stream_copy_bounded(
+                        src_f,
+                        dst_f,
+                        max_single=max_single,
+                        max_total=max_total,
+                        export_state=export_state,
+                        label=f".sandbox-artifacts/{rel_f}",
+                    )
+                    # Strip execute bits on extracted artifacts (non-executable quarantine).
+                    os.chmod(dst_f, 0o600)
+                    artifact_files.append(rel_f)
+        except (_ExportBudgetExceeded, OSError) as exc:
+            export_failed = True
+            err_str = str(exc) if isinstance(exc, _ExportBudgetExceeded) else f"Artifact export failed: {exc}"
+            export_error = f"{export_error}; {err_str}" if export_error else err_str
+            # Fail closed: clear patch.diff so a partial/failed export cannot look clean.
+            patch_path.write_bytes(b"")
 
     return (
         patch_path,
@@ -726,6 +977,47 @@ def _extract_quarantine(
         export_failed,
         export_error,
     )
+
+
+class _BoundedStreamReader:
+    """Drains a subprocess binary pipe on a background thread while capping stored bytes."""
+
+    def __init__(self, pipe, max_bytes: int) -> None:
+        self._pipe = pipe
+        self._max_bytes = max_bytes
+        self._buf = bytearray()
+        self.total_bytes = 0
+        self.truncated = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                chunk = self._pipe.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                self.total_bytes += len(chunk)
+                remaining = self._max_bytes - len(self._buf)
+                if remaining > 0:
+                    if len(chunk) <= remaining:
+                        self._buf.extend(chunk)
+                    else:
+                        self._buf.extend(chunk[:remaining])
+                        self.truncated = True
+                else:
+                    self.truncated = True
+        except OSError:
+            pass
+        finally:
+            try:
+                self._pipe.close()
+            except OSError:
+                pass
+
+    def join(self, timeout: float = 5.0) -> str:
+        self._thread.join(timeout=timeout)
+        return bytes(self._buf).decode("utf-8", errors="replace")
 
 
 def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
@@ -779,6 +1071,10 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
     baseline_index: dict[str, _BaselineEntry] = {}
     stdout_text = ""
     stderr_text = ""
+    stdout_truncated = False
+    stderr_truncated = False
+    stdout_total_bytes = 0
+    stderr_total_bytes = 0
     exit_code = 1
     timed_out = False
     export_failed = False
@@ -854,11 +1150,14 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             host_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
         )
+        assert proc.stdout is not None and proc.stderr is not None
+        stdio_cap = MAX_STDIO_BYTES
+        out_reader = _BoundedStreamReader(proc.stdout, stdio_cap)
+        err_reader = _BoundedStreamReader(proc.stderr, stdio_cap)
         try:
-            stdout_text, stderr_text = proc.communicate(timeout=cfg.timeout_s + 15)
+            proc.wait(timeout=cfg.timeout_s + 15)
             exit_code = int(proc.returncode)
             if exit_code in (124, 137):
                 timed_out = True
@@ -869,14 +1168,21 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             except OSError:
                 pass
             try:
-                stdout_text, stderr_text = proc.communicate(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
                     pass
-                stdout_text, stderr_text = proc.communicate()
+                proc.wait(timeout=5)
             exit_code = 124
+        finally:
+            stdout_text = out_reader.join(timeout=5.0)
+            stderr_text = err_reader.join(timeout=5.0)
+            stdout_truncated = out_reader.truncated
+            stderr_truncated = err_reader.truncated
+            stdout_total_bytes = out_reader.total_bytes
+            stderr_total_bytes = err_reader.total_bytes
     finally:
         if gateway is not None:
             gateway.close()
@@ -902,6 +1208,15 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 staging_dir,
                 run_dir,
             )
+            if stdout_truncated or stderr_truncated:
+                streams = []
+                if stdout_truncated:
+                    streams.append(f"stdout ({stdout_total_bytes} > {MAX_STDIO_BYTES} bytes)")
+                if stderr_truncated:
+                    streams.append(f"stderr ({stderr_total_bytes} > {MAX_STDIO_BYTES} bytes)")
+                stdio_err = f"Guest stdio exceeded MAX_STDIO_BYTES: {', '.join(streams)}"
+                export_failed = True
+                export_error = f"{export_error}; {stdio_err}" if export_error else stdio_err
             (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
             (run_dir / "stderr.log").write_text(stderr_text, encoding="utf-8")
             manifest = {
@@ -927,6 +1242,10 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 "artifact_files": artifact_files,
                 "symlink_warnings": symlink_warnings,
                 "git_tampered": git_tampered,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+                "stdout_total_bytes": stdout_total_bytes,
+                "stderr_total_bytes": stderr_total_bytes,
                 "export_failed": export_failed,
                 "export_error": export_error,
             }
