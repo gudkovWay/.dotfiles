@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from .gateway import GUEST_LOOPBACK_PORT, GatewayBridge, validate_allowed_models
+from .gateway import DEFAULT_MAX_REQUESTS, GUEST_LOOPBACK_PORT, GatewayBridge, validate_allowed_models
 from .paths import (
     LabConfigError,
     default_out_dir,
@@ -85,6 +85,7 @@ class SandboxConfig:
     allowed_models: list[str] | None = None
     thinking: str | None = None
     max_cost: float | None = None
+    max_requests: int = DEFAULT_MAX_REQUESTS
     timeout_s: int = 300
     memory: str = "2G"
     tasks: int = 128
@@ -121,6 +122,8 @@ def validate_policy(cfg: SandboxConfig) -> None:
         raise LabConfigError(f"Invalid --tasks {cfg.tasks!r}: must be integer in 4..256")
     if cfg.max_cost is not None and (cfg.max_cost <= 0 or cfg.max_cost > 100.0):
         raise LabConfigError(f"Invalid --max-cost {cfg.max_cost!r}: must be in (0, 100]")
+    if not isinstance(cfg.max_requests, int) or isinstance(cfg.max_requests, bool) or cfg.max_requests < 1 or cfg.max_requests > 1000:
+        raise LabConfigError(f"Invalid --max-requests {cfg.max_requests!r}: must be integer in 1..1000")
 
     has_exec = cfg.exec_cmd is not None or bool(cfg.exec_argv)
     has_prompt = cfg.prompt is not None
@@ -1088,8 +1091,23 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
     stderr_total_bytes = 0
     exit_code = 1
     timed_out = False
+    gateway_breached = False
+    gateway_breach_reason: str | None = None
+    gateway_stats: dict[str, object] | None = None
     export_failed = False
     export_error: str | None = None
+    active_proc: list[subprocess.Popen | None] = [None]
+
+    def _on_gateway_breach(reason: str) -> None:
+        nonlocal gateway_breached, gateway_breach_reason
+        gateway_breached = True
+        gateway_breach_reason = reason
+        p = active_proc[0]
+        if p is not None and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
 
     try:
         snapshot_info = create_snapshot(
@@ -1121,6 +1139,9 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 bridge_dir=bridge_dir,
                 allowed_models=allowed_models,
                 isolated_home=cfg.gateway_isolated_home,
+                max_requests=cfg.max_requests,
+                max_cost=cfg.max_cost,
+                on_breach=_on_gateway_breach,
             )
             gateway.start()
             guest_cmd = _build_guest_omp_command(cfg, primary_model, meta_files)
@@ -1163,15 +1184,42 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        active_proc[0] = proc
         assert proc.stdout is not None and proc.stderr is not None
         stdio_cap = MAX_STDIO_BYTES
         out_reader = _BoundedStreamReader(proc.stdout, stdio_cap)
         err_reader = _BoundedStreamReader(proc.stderr, stdio_cap)
         try:
-            proc.wait(timeout=cfg.timeout_s + 15)
-            exit_code = int(proc.returncode)
-            if exit_code in (124, 137):
-                timed_out = True
+            deadline = time.monotonic() + cfg.timeout_s + 15
+            while True:
+                if gateway is not None and gateway.breach_event.is_set():
+                    gateway_breached = True
+                    gateway_breach_reason = gateway.breach_reason
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        proc.wait(timeout=5)
+                    exit_code = int(proc.returncode) if proc.returncode not in (None, 0) else 125
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(host_cmd, cfg.timeout_s + 15)
+                try:
+                    proc.wait(timeout=min(0.1, remaining))
+                    exit_code = int(proc.returncode)
+                    if exit_code in (124, 137) and not gateway_breached:
+                        timed_out = True
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
@@ -1188,6 +1236,7 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 proc.wait(timeout=5)
             exit_code = 124
         finally:
+            active_proc[0] = None
             stdout_text = out_reader.join(timeout=5.0)
             stderr_text = err_reader.join(timeout=5.0)
             stdout_truncated = out_reader.truncated
@@ -1196,6 +1245,10 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             stderr_total_bytes = err_reader.total_bytes
     finally:
         if gateway is not None:
+            gateway_stats = gateway.stats()
+            if gateway.breach_event.is_set():
+                gateway_breached = True
+                gateway_breach_reason = gateway.breach_reason
             gateway.close()
 
         duration_s = round(time.monotonic() - t0, 3)
@@ -1253,6 +1306,11 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 "tasks_limit": cfg.tasks,
                 "llm_enabled": llm_enabled,
                 "allowed_models": allowed_models,
+                "max_requests": cfg.max_requests if llm_enabled else None,
+                "max_cost": cfg.max_cost if llm_enabled else None,
+                "gateway_breached": gateway_breached,
+                "gateway_breach_reason": gateway_breach_reason,
+                "gateway_stats": gateway_stats,
                 "changed_files": changed_files,
                 "artifact_files": artifact_files,
                 "patch_sha256": patch_sha256,

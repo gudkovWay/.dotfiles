@@ -1466,6 +1466,394 @@ class TestLabIsolation(unittest.TestCase):
         self.assertEqual(forced.returncode, 0, msg=forced.stdout + forced.stderr)
         self.assertEqual((target_clone / "hello.txt").read_text(encoding="utf-8"), "hostile-edit\n")
 
+    def test_29_metering_proxy_blocks_parallel_inflight_race_and_enforces_max_requests_with_token_revocation(self) -> None:
+        """29) P0.5: MeteringProxy enforces max_inflight=1 (429 on concurrent race) and max_requests (429 + token revocation)."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from omp_lab.gateway import MeteringProxy
+
+        entered_upstream = threading.Event()
+        release_upstream = threading.Event()
+        upstream_hits = {"count": 0}
+        hold_first = {"active": True}
+
+        class _StubUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                upstream_hits["count"] += 1
+                if hold_first["active"]:
+                    hold_first["active"] = False
+                    entered_upstream.set()
+                    release_upstream.wait(timeout=5.0)
+                body = json.dumps({"ok": True, "usage": {"prompt_tokens": 5, "completion_tokens": 5}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+
+        clients_file = self.tmp / "proxy-clients.json"
+        clients_file.write_text('{"lab-test": {"tokenSha256": "abc"}}\n', encoding="utf-8")
+        breach_log: list[str] = []
+
+        def _revoke_on_breach(reason: str) -> None:
+            clients_file.write_text("{}\n", encoding="utf-8")
+            clients_file.unlink(missing_ok=True)
+            breach_log.append(reason)
+
+        try:
+            with MeteringProxy(
+                upstream_port=up_port,
+                max_inflight=1,
+                max_requests=2,
+                on_breach=_revoke_on_breach,
+            ) as proxy:
+                assert proxy.port is not None
+                first_result: dict[str, int] = {}
+
+                def _send_first() -> None:
+                    c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5.0)
+                    c.request("POST", "/v1/chat/completions", body='{"messages":[]}', headers={"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    r.read()
+                    first_result["status"] = r.status
+                    c.close()
+
+                t1 = threading.Thread(target=_send_first)
+                t1.start()
+                self.assertTrue(entered_upstream.wait(timeout=3.0), "First request did not reach stub upstream")
+
+                # Concurrent second request must fail immediately with 429 max_inflight_exceeded
+                c_race = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c_race.request("POST", "/v1/chat/completions", body='{"messages":[]}', headers={"Content-Type": "application/json"})
+                r_race = c_race.getresponse()
+                race_body = json.loads(r_race.read().decode("utf-8"))
+                c_race.close()
+                self.assertEqual(r_race.status, 429)
+                self.assertEqual(race_body["error"], "max_inflight_exceeded")
+                self.assertEqual(upstream_hits["count"], 1)
+
+                release_upstream.set()
+                t1.join(timeout=3.0)
+                self.assertEqual(first_result.get("status"), 200)
+
+                # Second sequential request succeeds (hits max_requests=2)
+                c2 = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c2.request("POST", "/v1/chat/completions", body='{"messages":[]}', headers={"Content-Type": "application/json"})
+                r2 = c2.getresponse()
+                r2.read()
+                c2.close()
+                self.assertEqual(r2.status, 200)
+                self.assertTrue(clients_file.exists())
+
+                # Third request exceeds max_requests=2 -> 429 + immediate breach & token revocation
+                c3 = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c3.request("POST", "/v1/chat/completions", body='{"messages":[]}', headers={"Content-Type": "application/json"})
+                r3 = c3.getresponse()
+                r3_body = json.loads(r3.read().decode("utf-8"))
+                c3.close()
+                self.assertEqual(r3.status, 429)
+                self.assertEqual(r3_body["error"], "max_requests_exceeded")
+                self.assertTrue(proxy.breached)
+                self.assertEqual(proxy.breach_reason, "max_requests_exceeded")
+                self.assertEqual(breach_log, ["max_requests_exceeded"])
+                self.assertFalse(clients_file.exists(), "clients.json was not revoked on breach!")
+                self.assertEqual(upstream_hits["count"], 2)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join(timeout=2.0)
+
+    def test_30_metering_proxy_early_sse_disconnect_keeps_preflight_reserve_charged(self) -> None:
+        """30) P0.5: Verified SSE usage reconciles down, while early SSE disconnect keeps pre-flight reservation charged."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from omp_lab.gateway import MeteringProxy
+
+        class _StubSSEUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                mode = payload.get("mode", "sse_ok")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(b'data: {"delta":"chunk-1"}\n\n')
+                    self.wfile.flush()
+                    if mode == "sse_slow":
+                        time.sleep(0.3)
+                        self.wfile.write(b'data: {"delta":"chunk-2"}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.3)
+                    self.wfile.write(b'data: {"usage":{"input_tokens":10,"output_tokens":10}}\n\n')
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _StubSSEUpstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+
+        breaches: list[str] = []
+        try:
+            # max_tokens=1000 @ $60/1M output -> pre-flight reserve ~$0.060; max_cost=$0.10
+            with MeteringProxy(
+                upstream_port=up_port,
+                max_inflight=1,
+                max_requests=10,
+                max_cost=0.10,
+                input_usd_per_m=15.0,
+                output_usd_per_m=60.0,
+                on_breach=breaches.append,
+            ) as proxy:
+                assert proxy.port is not None
+
+                # 1) Clean SSE completion with verified usage -> reconciles reserve ($0.06) down to actual (~$0.00075)
+                c1 = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5.0)
+                c1.request(
+                    "POST",
+                    "/v1/responses",
+                    body=json.dumps({"mode": "sse_ok", "max_tokens": 1000}),
+                    headers={"Content-Type": "application/json"},
+                )
+                r1 = c1.getresponse()
+                body1 = r1.read().decode("utf-8")
+                c1.close()
+                self.assertEqual(r1.status, 200)
+                self.assertIn("chunk-1", body1)
+                st1 = proxy.stats()
+                self.assertEqual(st1["reserved_usd"], 0.0)
+                self.assertLess(st1["committed_usd"], 0.002)
+
+                # 2) Early SSE disconnect BEFORE final usage -> pre-flight reserve (~$0.06) stays charged permanently!
+                raw_sock = socket.create_connection(("127.0.0.1", proxy.port), timeout=3.0)
+                req_body = json.dumps({"mode": "sse_slow", "max_tokens": 1000}).encode("utf-8")
+                raw_req = (
+                    b"POST /v1/responses HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(req_body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + req_body
+                )
+                raw_sock.sendall(raw_req)
+                first_bytes = raw_sock.recv(4096)
+                self.assertIn(b"200 OK", first_bytes)
+                # Abruptly drop connection mid-SSE stream
+                raw_sock.close()
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if proxy.stats()["inflight"] == 0:
+                        break
+                    time.sleep(0.05)
+
+                st2 = proxy.stats()
+                self.assertEqual(st2["inflight"], 0)
+                self.assertEqual(st2["reserved_usd"], 0.0)
+                self.assertGreaterEqual(st2["committed_usd"], 0.06)
+
+                # 3) Next request (~$0.06 reserve) + committed (~$0.061) > max_cost ($0.10) -> 429 + breach!
+                c3 = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c3.request(
+                    "POST",
+                    "/v1/responses",
+                    body=json.dumps({"mode": "sse_ok", "max_tokens": 1000}),
+                    headers={"Content-Type": "application/json"},
+                )
+                r3 = c3.getresponse()
+                r3_body = json.loads(r3.read().decode("utf-8"))
+                c3.close()
+                self.assertEqual(r3.status, 429)
+                self.assertEqual(r3_body["error"], "max_cost_exceeded")
+                self.assertTrue(proxy.breached)
+                self.assertEqual(breaches, ["max_cost_exceeded"])
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join(timeout=2.0)
+
+    def test_31_metering_proxy_endpoint_allowlist_size_cap_and_server_tool_stripping(self) -> None:
+        """31) P0.5: MeteringProxy enforces closed path allowlist, max_request_bytes, and strips server-side tools."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from omp_lab.gateway import MeteringProxy
+
+        received: list[dict] = []
+
+        class _EchoUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append(payload)
+                body = json.dumps({"echo": payload}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUpstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+
+        try:
+            with MeteringProxy(
+                upstream_port=up_port,
+                max_inflight=1,
+                max_requests=10,
+                max_request_bytes=4096,
+            ) as proxy:
+                assert proxy.port is not None
+
+                # Healthz works and does not count against request budget
+                ch = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                ch.request("GET", "/healthz")
+                rh = ch.getresponse()
+                rh.read()
+                ch.close()
+                self.assertEqual(rh.status, 200)
+                self.assertEqual(proxy.stats()["requests"], 0)
+
+                # Disallowed paths & methods are rejected fail-closed without reaching upstream
+                for method, path, exp_status in (
+                    ("GET", "/v1/tunnel", 403),
+                    ("GET", "/v1/usage", 403),
+                    ("GET", "/v1/credentials/check", 403),
+                    ("POST", "/v1/images/generations", 403),
+                    ("GET", "/../etc/passwd", 403),
+                    ("DELETE", "/v1/models", 405),
+                ):
+                    c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                    c.request(method, path)
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    self.assertEqual(r.status, exp_status, msg=f"{method} {path}")
+
+                # Oversized request body -> 413
+                c_big = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c_big.request(
+                    "POST",
+                    "/v1/responses",
+                    body=json.dumps({"input": "x" * 5000}),
+                    headers={"Content-Type": "application/json"},
+                )
+                r_big = c_big.getresponse()
+                r_big.read()
+                c_big.close()
+                self.assertEqual(r_big.status, 413)
+                self.assertEqual(received, [])
+
+                # Dangerous server-side tools (web_search, google_search, code_execution) are stripped
+                dirty_payload = {
+                    "model": "openai/gpt-5.2",
+                    "web_search": True,
+                    "web_search_options": {"search_context_size": "high"},
+                    "google_search": {},
+                    "code_execution": {"enabled": True},
+                    "extra_body": {"web_search": True, "safe_flag": 1},
+                    "tools": [
+                        {"type": "function", "name": "read_file"},
+                        {"type": "web_search_preview"},
+                        {"type": "code_interpreter"},
+                        {"google_search": {}},
+                        {"code_execution": {}},
+                    ],
+                }
+                c_post = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                c_post.request(
+                    "POST",
+                    "/v1/responses",
+                    body=json.dumps(dirty_payload),
+                    headers={"Content-Type": "application/json"},
+                )
+                r_post = c_post.getresponse()
+                r_post.read()
+                c_post.close()
+                self.assertEqual(r_post.status, 200)
+                self.assertEqual(len(received), 1)
+                fwd = received[0]
+                self.assertNotIn("web_search", fwd)
+                self.assertNotIn("web_search_options", fwd)
+                self.assertNotIn("google_search", fwd)
+                self.assertNotIn("code_execution", fwd)
+                self.assertEqual(fwd["extra_body"], {"safe_flag": 1})
+                self.assertEqual(fwd["tools"], [{"type": "function", "name": "read_file"}])
+                self.assertGreaterEqual(len(proxy.stats()["stripped_tools"]), 8)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join(timeout=2.0)
+
+    def test_32_gateway_bridge_max_requests_revokes_clients_json_end_to_end(self) -> None:
+        """32) P0.5: GatewayBridge enforces max_requests over UDS and revokes clients.json immediately on breach."""
+        gw_root = self.tmp / "gw-max-req"
+        bridge = GatewayBridge(
+            run_id="maxreq",
+            host_dir=gw_root / "host",
+            bridge_dir=gw_root / "bridge",
+            allowed_models=["openai/gpt-5.2"],
+            isolated_home=gw_root / "iso-home",
+            max_requests=1,
+        )
+        with bridge:
+            tok = bridge._client_token
+            # Request 1 succeeds
+            c1 = UnixHTTPConnection(str(bridge.socket_path))
+            c1.request("GET", "/v1/models", headers={"Authorization": f"Bearer {tok}"})
+            r1 = c1.getresponse()
+            r1.read()
+            c1.close()
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(bridge.clients_path.exists())
+
+            # Request 2 breaches max_requests=1 -> 429 and clients.json is immediately revoked!
+            c2 = UnixHTTPConnection(str(bridge.socket_path))
+            c2.request("GET", "/v1/models", headers={"Authorization": f"Bearer {tok}"})
+            r2 = c2.getresponse()
+            r2_body = json.loads(r2.read().decode("utf-8"))
+            c2.close()
+            self.assertEqual(r2.status, 429)
+            self.assertEqual(r2_body["error"], "max_requests_exceeded")
+            self.assertTrue(bridge.breach_event.is_set())
+            self.assertEqual(bridge.breach_reason, "max_requests_exceeded")
+            self.assertFalse(bridge.clients_path.exists(), "clients.json must be revoked FIRST on breach!")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

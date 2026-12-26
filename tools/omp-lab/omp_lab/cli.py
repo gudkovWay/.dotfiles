@@ -35,7 +35,8 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
         help="Additional scoped model grant ('provider/id' or 'provider/*') for auth-gateway client (repeatable)",
     )
     p.add_argument("--thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh"), default=None, help="Optional reasoning effort passed to omp-runtime")
-    p.add_argument("--max-cost", type=float, default=None, help="Advisory guest --max-cost USD passed to omp-runtime")
+    p.add_argument("--max-cost", type=float, default=None, help="Hard host-side metering proxy cost cap (USD) with pre-flight reservation + advisory guest --max-cost")
+    p.add_argument("--max-requests", type=int, default=60, help="Hard host-side metering proxy request cap for LLM mode (1..1000, default 60)")
     p.add_argument("--timeout", type=int, default=300, help="External wall-clock timeout in seconds (1..3600, default 300)")
     p.add_argument("--memory", default="2G", help="External guarded-run cgroup memory cap (default 2G)")
     p.add_argument("--tasks", type=int, default=128, help="External guarded-run PID/task cap (4..256, default 128)")
@@ -170,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             allowed_models=args.allow_model,
             thinking=args.thinking,
             max_cost=args.max_cost,
+            max_requests=args.max_requests,
             timeout_s=args.timeout,
             memory=args.memory,
             tasks=args.tasks,
