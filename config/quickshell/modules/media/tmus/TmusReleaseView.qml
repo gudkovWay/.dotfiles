@@ -56,6 +56,20 @@ Item {
     readonly property bool isLikedMusic: rawMetaId === "LM"
         || rawMetaId === "liked"
         || /^liked\s+(music|songs|tracks)$/i.test(titleText.trim())
+    readonly property bool hasMixedProviders: {
+        const list = tracks ?? [];
+        let firstProv = "";
+        for (let i = 0; i < list.length; ++i) {
+            const prov = Tmus.providerOf(list[i]);
+            if (!prov)
+                continue;
+            if (!firstProv)
+                firstProv = prov;
+            else if (prov !== firstProv)
+                return true;
+        }
+        return false;
+    }
     readonly property bool hasPlayableTracks: !loading && tracks && tracks.length > 0
 
     readonly property string displayArtistName: {
@@ -150,6 +164,9 @@ Item {
 
     property real pendingScrollOffset: -1
     property bool _restoringScroll: false
+    property int _restoreLoadMoreAttempts: 0
+    property bool _restoreLoadMoreQueued: false
+    readonly property int _maxRestoreLoadMoreAttempts: 8
 
     Timer {
         id: userScrollTimer
@@ -160,6 +177,8 @@ Item {
         if (_restoringScroll)
             return;
         pendingScrollOffset = -1;
+        _restoreLoadMoreAttempts = 0;
+        _restoreLoadMoreQueued = false;
         userScrollTimer.restart();
     }
 
@@ -167,6 +186,8 @@ Item {
         _restoringScroll = true;
         try {
             pendingScrollOffset = -1;
+            _restoreLoadMoreAttempts = 0;
+            _restoreLoadMoreQueued = false;
             releaseList.contentY = releaseList.originY;
         } finally {
             _restoringScroll = false;
@@ -217,6 +238,8 @@ Item {
 
     function positionAtCursor() {
         pendingScrollOffset = -1;
+        _restoreLoadMoreAttempts = 0;
+        _restoreLoadMoreQueued = false;
         if (cursor >= 0 && cursor < releaseList.count) {
             releaseList.positionViewAtIndex(cursor, ListView.Contain);
             if (hasMore && !localFilterOpen && cursor >= displayedRows.length - 3)
@@ -234,30 +257,61 @@ Item {
         if (pendingScrollOffset < 0 || !root.visible || _restoringScroll)
             return;
         if (!releaseList.visible) {
-            if (!loading && displayedRows.length === 0)
+            if (!loading && !loadingMore && displayedRows.length === 0) {
                 pendingScrollOffset = -1;
+                _restoreLoadMoreAttempts = 0;
+                _restoreLoadMoreQueued = false;
+            }
             return;
         }
         if (releaseList.count <= 0) {
-            if (!loading)
+            if (!loading && !loadingMore) {
                 pendingScrollOffset = -1;
+                _restoreLoadMoreAttempts = 0;
+                _restoreLoadMoreQueued = false;
+            }
             return;
         }
         if (releaseList.height <= 0 || releaseList.contentHeight <= 0)
             return;
         const rowStep = (root.compact ? 46 : 52) + 2;
         const estContentH = Math.max(0, releaseList.count * rowStep - 2);
-        const neededH = pendingScrollOffset > 0
-            ? Math.min(estContentH, pendingScrollOffset + releaseList.height)
+        const targetH = pendingScrollOffset + releaseList.height;
+        const neededLoadedH = pendingScrollOffset > 0
+            ? Math.min(estContentH, targetH)
             : 0;
         if (pendingScrollOffset > 0 && ((releaseList.contentHeight <= releaseList.height && estContentH > releaseList.height)
-                || releaseList.contentHeight + 4 < neededH))
+                || releaseList.contentHeight + 4 < neededLoadedH))
             return;
+
+        // Deep pagination guard: if saved offset lies past currently loaded pages, wait/fetch next page before clamping
+        if (pendingScrollOffset > 0 && releaseList.contentHeight + 4 < targetH) {
+            if (root.loading || root.loadingMore)
+                return;
+            if (root.hasMore && !root.localFilterOpen && root.errorText.length === 0
+                    && root._restoreLoadMoreAttempts < root._maxRestoreLoadMoreAttempts) {
+                if (!root._restoreLoadMoreQueued) {
+                    root._restoreLoadMoreQueued = true;
+                    root._restoreLoadMoreAttempts++;
+                    Qt.callLater(() => {
+                        root._restoreLoadMoreQueued = false;
+                        if (root.pendingScrollOffset >= 0 && root.visible && root.hasMore
+                                && !root.loading && !root.loadingMore && !root.localFilterOpen) {
+                            root.loadMore();
+                        }
+                    });
+                }
+                return;
+            }
+        }
+
         _restoringScroll = true;
         try {
             const maxOff = Math.max(0, releaseList.contentHeight - releaseList.height);
             releaseList.contentY = releaseList.originY + Math.min(pendingScrollOffset, maxOff);
             pendingScrollOffset = -1;
+            _restoreLoadMoreAttempts = 0;
+            _restoreLoadMoreQueued = false;
         } finally {
             _restoringScroll = false;
         }
@@ -265,12 +319,17 @@ Item {
 
     function restoreScrollOffset(offset) {
         pendingScrollOffset = Math.max(0, offset || 0);
+        _restoreLoadMoreAttempts = 0;
+        _restoreLoadMoreQueued = false;
         applyPendingScroll();
         Qt.callLater(applyPendingScroll);
     }
 
     onVisibleChanged: if (visible) Qt.callLater(applyPendingScroll)
     onLoadingChanged: if (!loading && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
+    onLoadingMoreChanged: if (!loadingMore && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
+    onHasMoreChanged: if (!hasMore && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
+    onErrorTextChanged: if (errorText.length > 0 && pendingScrollOffset >= 0) Qt.callLater(applyPendingScroll)
     onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
     onMosaicUrlsChanged: fetchMosaicArt()
     Component.onCompleted: {
@@ -761,7 +820,7 @@ Item {
                     compact: root.compact
                     reducedMotion: root.reducedMotion
                     rateable: true
-                    showProviderBadge: false
+                    showProviderBadge: root.isLikedMusic || root.hasMixedProviders
                     showArtistAction: true
                     rating: { void root.ratingsVersion; return Tmus.ratingOf(tr?.id); }
 

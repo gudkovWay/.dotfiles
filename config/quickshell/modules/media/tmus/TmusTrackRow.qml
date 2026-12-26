@@ -41,6 +41,15 @@ Item {
     readonly property var track: entry && entry.track ? entry.track : (entry ?? ({}))
     readonly property string artUrl: track.art_url ?? track.art ?? ""
     readonly property string titleText: track.title ?? entry?.title ?? ""
+    readonly property string entryKey: Tmus.keyOf(track)
+    readonly property string rawId: Tmus.rawIdOf(track)
+    readonly property bool isPlaylistRow: !rateable && !showArtistAction
+    readonly property bool isLikedMusicRow: !rateable && (
+        entryKey === "local:liked"
+        || rawId === "LM"
+        || rawId === "liked"
+        || /^liked\s+(music|songs|tracks)$/i.test(titleText.trim())
+    )
     readonly property string providerId: {
         const id = track ? track.id : null;
         if (!id)
@@ -94,7 +103,11 @@ Item {
         return parts.join(" · ");
     }
 
-    readonly property string baseSubtitle: subtitleOverride.length > 0 ? subtitleOverride : artistDisplay
+    readonly property string baseSubtitle: {
+        if (isLikedMusicRow && (subtitleOverride.length === 0 || subtitleOverride === "Playlist"))
+            return "Favorites";
+        return subtitleOverride.length > 0 ? subtitleOverride : artistDisplay;
+    }
     readonly property string metaSuffix: reasonTag.length > 0 ? reasonTag : statsSuffix
 
     readonly property string durationText: {
@@ -142,19 +155,21 @@ Item {
         onTapped: eventPoint => root.contextMenuRequested(eventPoint.position.x, eventPoint.position.y)
     }
 
-    // 5-state background surface: idle | hover-only | selected | playing | playing+selected
+    // 5-state background surface: idle | hover-only (light neutral) | selected (accent) | playing | playing+selected
     Rectangle {
         id: bg
 
         anchors.fill: parent
         radius: 10
         color: root.playing
-            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.22 : (root.isHovered ? 0.17 : 0.12)))
-            : Qt.alpha(Theme.text, rowMouse.pressed ? 0.13 : (root.selected ? 0.08 : (root.isHovered ? 0.04 : 0.0)))
+            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.20 : (root.isHovered ? 0.14 : 0.09)))
+            : (root.selected
+                ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.18 : 0.11)
+                : Qt.alpha(Theme.text, rowMouse.pressed ? 0.09 : (root.isHovered ? 0.03 : 0.0)))
         border.width: root.selected ? 1 : 0
         border.color: root.playing
             ? Qt.alpha(Theme.accent, 0.48)
-            : Qt.alpha(Theme.text, 0.14)
+            : Qt.alpha(Theme.accent, 0.30)
 
         Behavior on color {
             enabled: !root.reducedMotion
@@ -216,7 +231,7 @@ Item {
         Label {
             anchors.fill: parent
             horizontalAlignment: Text.AlignHCenter
-            visible: !root.playing && !root.selected
+            visible: !root.playing && !root.selected && !(root.isPlaylistRow && root.isHovered)
             text: root.rowIndex + 1
             font.pixelSize: 12
             color: Theme.subtext
@@ -224,10 +239,10 @@ Item {
 
         Icon {
             anchors.centerIn: parent
-            visible: root.selected && !root.playing
-            text: "play_arrow"
-            font.pixelSize: 18
-            color: Theme.text
+            visible: !root.playing && (root.selected || (root.isPlaylistRow && root.isHovered))
+            text: root.isPlaylistRow ? "chevron_right" : "play_arrow"
+            font.pixelSize: root.isPlaylistRow ? 19 : 18
+            color: root.selected ? Theme.text : Theme.subtext
         }
 
         Icon {
@@ -300,10 +315,28 @@ Item {
         radius: 6
         color: Theme.surface
 
+        Rectangle {
+            anchors.fill: parent
+            visible: root.isLikedMusicRow && coverImg.status !== Image.Ready
+            gradient: Gradient {
+                orientation: Gradient.Vertical
+                GradientStop { position: 0.0; color: Qt.alpha("#ff5c8a", 0.78) }
+                GradientStop { position: 1.0; color: Qt.alpha("#6c5ce7", 0.82) }
+            }
+
+            Icon {
+                anchors.centerIn: parent
+                text: "favorite"
+                font.pixelSize: root.compact ? 16 : 18
+                fill: 1
+                color: "#ffffff"
+            }
+        }
+
         Icon {
             anchors.centerIn: parent
-            visible: coverImg.status !== Image.Ready
-            text: "music_note"
+            visible: !root.isLikedMusicRow && coverImg.status !== Image.Ready
+            text: root.isPlaylistRow ? "queue_music" : "music_note"
             font.pixelSize: 16
             color: Qt.alpha(Theme.subtext, 0.42)
         }
@@ -793,7 +826,9 @@ Item {
                 fill: root.rating === "liked" ? 1 : 0
                 color: root.rating === "liked"
                     ? Theme.accent
-                    : (root.rating === "disliked" ? Theme.urgent : Theme.subtext)
+                    : (root.rating === "disliked"
+                        ? Theme.urgent
+                        : (heartMouse.containsMouse ? Theme.accent : Qt.alpha(Theme.text, 0.72)))
                 opacity: heartBtn.shown ? 1 : 0
                 Behavior on opacity {
                     enabled: !root.reducedMotion
@@ -834,7 +869,7 @@ Item {
                 visible: heartMouse.containsMouse && !heartMouse.pressed && heartBtn.shown
                 delay: 450
                 timeout: 3000
-                text: root.rating === "liked" ? "Unlike" : (root.rating === "disliked" ? "Clear dislike" : "Like")
+                text: root.rating === "liked" ? "Unlike (L)" : "Like (L)"
                 leftPadding: 8; rightPadding: 8; topPadding: 4; bottomPadding: 4
                 contentItem: Label { text: heartTip.text; font.pixelSize: 11; font.weight: Font.Medium; color: Theme.text }
                 background: Rectangle { radius: 6; color: Theme.bg; border.width: 1; border.color: Qt.alpha(Theme.text, 0.16) }
