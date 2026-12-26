@@ -92,4 +92,12 @@ approved + shipped + non-trivial
 ```
 
 - Keep `approval_status`, `delivery_status`, and `verification_scope` distinct in case metadata.
+- **4-line `Rejected / Consequence` block (mandatory in accepted cases):** Preserve ruled-out concept directions and failed iterations inside the accepted case card (instead of letting rejected concepts vanish or polluting the store with unshipped WIP cards):
+  ```text
+  Rejected:    <variant, layout, or visual mechanism ruled out during exploration/recovery>
+  Why failed:  <concrete defect, metric, contrast/layout violation, or operator friction observed>
+  Consequence: <what breaks if a future iteration re-introduces this pattern>
+  Guardrail:   <invariant or deterministic check (e.g. ui-check.mjs rule) preventing regression>
+  ```
+- **Anti-patterns cross-check:** Pair case `Rejected / Consequence` blocks with `~/storage/projects/design/wiki/anti-patterns/` (see `anti-patterns/README.md`) and `references/foundations.md` Anti-Slop rules. During L1 discovery, check recorded rejections and anti-patterns before proposing a direction so previously disproved concepts are never resurrected.
 - If the `design` store rebuild fails, keep the saved case file and mark its status as **`captured / retrieval-unverified`** — never claim the knowledge is indexed until read-back confirms `chosen: true`.

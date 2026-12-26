@@ -71,7 +71,7 @@ Load **only** the reference file(s) required for the active task (`agents/skills
 - **Global theme rule:** Light or dark is decided by the product and task — never force global dark-first, glass-first, or minimalism-first. (Keep harness `wt ui` dark capture default separate from product theme policy.)
 - **Bounded fix:** Touch only the requested boundary; compare before/after on the same route, fixture, viewport, theme, and state.
 - **Redesign:** Complete the `region / before / reference / delta / preserved / after / status` matrix; component renames without visible delta are migrations, not redesigns.
-- **After two misses:** Stop cosmetic tweaks; run the 7-step Visual Recovery Loop (`Freeze → Diagnose → Classify → Retrieve → Commit → Compare → Accept/Reject`) via self-critique (never unprompted `/swarm`).
+- **After two misses:** Stop cosmetic tweaks; run the 7-step Visual Recovery Loop (`Freeze → Diagnose → Classify → Retrieve → Commit → Compare → Accept/Reject`) using **1 read-only blind critic** per `delegation-pipeline.md` (screenshots + brief + deterministic `ui-check.mjs` report without author rationale; `authority: false`, reasoning `<= high`, under authorized scope/opt-in — never unprompted `/swarm`).
 
 ## 6. Verification & Two-Way Cases Loop
 
@@ -81,6 +81,8 @@ Load **only** the reference file(s) required for the active task (`agents/skills
 
 ## 7. Bundled Scripts & Common Failure Modes
 
-- `$HOME/.agents/skills/ui-craft/scripts/refero-query.py`: on-demand Refero CLI (`doctor`, `search-screens`, `get-screen --content`, `similar-screens`, `search-flows`, `get-flow`, `search-styles`, `get-style`, `search-site`, `search-app`, `download-screen --output-dir <abs>`, `catalog`). UUID-first; explicit `--output-dir` required.
-- `$HOME/.agents/skills/ui-craft/scripts/build-design-index.py`: deterministic generator (`--check` / `--write` / `--allow-removals` / stdout) for `~/storage/projects/design/web/INDEX.md`.
+- **Bundled scripts:**
+  - `$HOME/.agents/skills/ui-craft/scripts/ui-check.mjs`: deterministic dark-mode headless Chromium check (`>= 2` viewports) for WCAG contrast (`>= 4.5:1` / `>= 3:1` large), horizontal overflow, clipped/zero-rect interactive elements, and optional `--check-hex` outside CSS custom properties (`--json` supported; exits non-zero on violations). Run before visual inspection on HTML prototypes/pages.
+  - `$HOME/.agents/skills/ui-craft/scripts/refero-query.py`: on-demand Refero CLI (`doctor`, `search-screens`, `get-screen --content`, `similar-screens`, `search-flows`, `get-flow`, `search-styles`, `get-style`, `search-site`, `search-app`, `download-screen --output-dir <abs>`, `catalog`). UUID-first; explicit `--output-dir` required.
+  - `$HOME/.agents/skills/ui-craft/scripts/build-design-index.py`: deterministic generator (`--check` / `--write` / `--allow-removals` / stdout) for `~/storage/projects/design/web/INDEX.md`.
 - **Avoid:** running full Taste pipeline on a bounded fix; treating `design-taste-frontend` bans (glass/violet/hairlines) as law over product DNA; editing `omp/skills/design-taste-frontend/`; inventing fake production data; equating timeout with confirmed failure.

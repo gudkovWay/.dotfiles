@@ -40,9 +40,11 @@ Decision criterion:    <what observation/priority makes this option win>
   - **OMP:** `<worktree>/.superpowers/assets/` (locally ignored)
   - Never archive WIP concepts into `~/storage/projects/design/wiki/cases/`. Separate concept archival happens only under explicit owner authority.
 - **Visual self-QA before presenting:**
+  - Run deterministic checks first on HTML prototypes (`node $HOME/.agents/skills/ui-craft/scripts/ui-check.mjs <file.html> --check-hex --json`) so contrast, horizontal overflow, clipped/zero-rect interactive elements, and raw hex drift are caught before screenshots.
   - State explicit surface geometry on every capture (`CSS viewport px` for Web, logical/physical pixels for desktop GPU, `dp` for Android, `cols × rows` cells for TUI).
   - Visually inspect every rendered PNG (and start/mid/end keyframes of GIFs/MP4s) using the available image reader / visual inspection tool to catch clipped labels, header collisions, drawer occlusion, or stray scrollbars.
   - Deliver captures as clickable `[label.png](file:///abs/path)` markdown links for Tern's lightbox gallery (never auto-open via `tern open`).
 - **Approval & translation gate:**
   - **Choosing a concept ≠ authorization to implement, publish, or ship**, and a chosen concept is **not** a shipped production case.
   - When implementation is authorized, render only real API fields and approved controls (zero invented buttons/badges) and map every prototype surface, color, and radius into the target repo's semantic tokens.
+  - **Preserve rejected concept lessons:** Once the chosen direction ships and is recorded in `design/wiki/cases/`, fold the key ruled-out variants into the accepted case's 4-line `Rejected / Consequence` block (see `references/knowledge.md`) so disproved layouts and failure modes survive scratch cleanup.

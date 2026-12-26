@@ -71,6 +71,9 @@ Evidence of improvement:
 **Two-Miss Circuit Breaker:**
 After two unsuccessful visual attempts:
 1. **Stop** cosmetic tweaks (nudging padding, tinting borders, swapping shadows).
-2. Re-evaluate the problem across three lenses via **self-critique**: operator task flow, visual craft, and IA structure (never spin up an unprompted `/swarm` or expand agent permissions).
+2. Run deterministic checks (`node $HOME/.agents/skills/ui-craft/scripts/ui-check.mjs <url-or-file> --json`) and invoke **1 read-only blind critic** per `delegation-pipeline.md`:
+   - Pass **only** the task brief/job, rendered screenshots, and the deterministic `ui-check.mjs` report — strip author rationale and implementation excuses so the critic cannot inherit confirmation bias.
+   - Enforce `delegation-pipeline.md` bounds: 1 read-only child (`authority: false`, `maxRecursionDepth=1`, reasoning `<= high`) under authorized scope or explicit owner opt-in (never spin up an unprompted `/swarm` or expand write permissions; if delegation is not authorized in the session, request opt-in or stop at deterministic evidence + diagnosis card).
+   - Critic evaluates across three lenses — operator task flow, visual craft, and IA structure — and names the root cause class + concrete structural delta.
 3. Propose a **structurally different** solution targeting the root cause class.
 4. Show concrete before/after evidence proving what specific defect ceased to be a problem.
