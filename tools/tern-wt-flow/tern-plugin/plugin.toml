@@ -1,0 +1,14 @@
+schema = 1
+id = "wt-flow"
+name = "Worktrunk Flow"
+version = "0.2.0"
+description = "Worktree diff viewer, agent finalize handoff, and safe Worktrunk ship/merge cockpit for PC & Mobile."
+icon = "git-branch"
+host = "host.luau"
+window = "window.luau"
+styles = ["wt-flow.css"]
+
+[[blocks]]
+id = "flow"
+title = "Worktrunk Flow"
+icon = "git-branch"

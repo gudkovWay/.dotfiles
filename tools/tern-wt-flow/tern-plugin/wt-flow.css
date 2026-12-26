@@ -1,0 +1,1163 @@
+/* Worktrunk Flow v0.2 — Tern Ember & Glass Design System.
+ * Grounded in:
+ *   - products/tern.md (dark-ember tokens, glass islands, concentric radii, -stencil-rim)
+ *   - primitives/inline-fold-dock.md (floating glass capsule toolbar + concentric fold tray)
+ *   - primitives/bento-card-stack.md (2-col Bento delivery tiles, tabular-nums)
+ *   - primitives/kinetic-swipe-confirm.md (GPU perimeter-gradient + flux ConfirmGate)
+ *   - work-review-patch.css (compact 36px file diff headers & crisp code sizing) */
+
+.sf-region[data-surface='plugin.wt-flow.flow'] {
+	--sf-fs: 13px;
+	--sf-lh: 20px;
+	--wf-bg: var(--bg-3, var(--tv-bg, #282c34));
+	--wf-stage: var(--bg-2, #21252b);
+	--wf-elev: var(--bg-4, #2c313a);
+	--wf-fg: var(--t1, #dcdfe4);
+	--wf-fg-2: var(--t2, #abb2bf);
+	--wf-muted: var(--t3, #8a92a0);
+	--wf-line-1: var(--l1, rgba(255, 255, 255, 0.06));
+	--wf-line-2: var(--l2, rgba(255, 255, 255, 0.10));
+	--wf-line-3: var(--l3, rgba(255, 255, 255, 0.16));
+	--wf-fill: var(--fill-2, rgba(255, 255, 255, 0.06));
+	--wf-accent: var(--accent, #ff8f71);
+	--wf-accent-ink: var(--accent-ink, #ff8f71);
+	--wf-accent-tint: var(--accent-tint, rgba(255, 143, 113, 0.12));
+	--wf-accent-tint-hi: var(--accent-tint-strong, rgba(255, 143, 113, 0.20));
+	--wf-accent-border: var(--accent-border, rgba(255, 143, 113, 0.34));
+	--wf-ok: var(--ok-ink, var(--ok, #93ce70));
+	--wf-warn: var(--warn-ink, var(--warn, #f2c36a));
+	--wf-bad: var(--bad-ink, var(--bad, #ff8a97));
+	--wf-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] {
+	padding: 0;
+	background-color: var(--wf-bg);
+	color: var(--wf-fg);
+	font-family: var(--sans, system-ui, -apple-system, sans-serif);
+	font-size: 13px;
+	line-height: 1.45;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-root {
+	display: flex;
+	flex-direction: column;
+	min-height: 100%;
+	gap: 0;
+}
+
+/* ============================================================================
+ * 1. InlineFoldDock Floating Glass Capsule Toolbar
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-toolbar {
+	position: sticky;
+	top: 0;
+	z-index: 24;
+	padding: 8px 12px 6px;
+	display: flex;
+	justify-content: center;
+	background: linear-gradient(
+		180deg,
+		rgb(from var(--bg-3, #282c34) r g b / 94%) 0%,
+		rgb(from var(--bg-3, #282c34) r g b / 68%) 72%,
+		transparent 100%
+	);
+	pointer-events: none;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-capsule {
+	pointer-events: auto;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 4px;
+	max-width: 100%;
+	padding: 4px 6px;
+	border-radius: 14px;
+	background-color: var(--pop-fill, rgba(24, 26, 32, 0.90));
+	backdrop-filter: var(--pop-filter, blur(14px));
+	border: 1px solid var(--wf-line-2);
+	-stencil-rim: var(--rim);
+	box-shadow: var(--pop-shadow, 0 6px 20px rgba(0, 0, 0, 0.42));
+	transition:
+		border-color 220ms var(--wf-ease),
+		box-shadow 220ms var(--wf-ease);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-capsule.expanded {
+	border-color: var(--wf-line-3);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cap-group {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cap-sep {
+	width: 1px;
+	height: 16px;
+	margin: 0 3px;
+	background-color: var(--wf-line-2);
+	flex-shrink: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	margin-left: 4px;
+	flex-shrink: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dot.personal {
+	background-color: var(--wf-accent);
+	box-shadow: 0 0 7px rgb(from var(--accent, #ff8f71) r g b / 55%);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dot.work {
+	background-color: var(--wf-warn);
+	box-shadow: 0 0 7px rgb(from var(--warn, #f2c36a) r g b / 50%);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cap-repo {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--wf-fg);
+	letter-spacing: -0.01em;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cap-slash {
+	font-size: 12px;
+	color: var(--wf-muted);
+	opacity: 0.55;
+}
+
+/* Whisper-quiet 4px diagonal corner caret on grouped branch trigger */
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-has-sub {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-has-sub .sf-button {
+	font-family: var(--mono, monospace);
+	font-size: 11.5px;
+	padding-right: 12px;
+	border-radius: 8px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-has-sub::after {
+	content: '';
+	position: absolute;
+	right: 3px;
+	bottom: 3px;
+	width: 4px;
+	height: 4px;
+	pointer-events: none;
+	background: linear-gradient(135deg, transparent 50%, var(--wf-muted) 50%);
+	border-radius: 0 0 1px 0;
+	opacity: 0.78;
+}
+
+/* Concentric inline recessed sub-tray (outer 14px - 4px = 10px) */
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fold-tray {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 2px;
+	padding: 2px 4px;
+	border-radius: 10px;
+	background-color: var(--wf-fill);
+	border: 1px solid var(--wf-line-1);
+	opacity: 1;
+	transform: translateX(0) scale(1);
+	transition:
+		opacity 200ms var(--wf-ease),
+		transform 240ms var(--wf-ease);
+	@starting-style {
+		opacity: 0;
+		transform: translateX(-6px) scale(0.96);
+	}
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-tray-sep {
+	width: 1px;
+	height: 12px;
+	margin: 0 2px;
+	background-color: var(--wf-line-2);
+	flex-shrink: 0;
+}
+
+/* Recessed segmented controls (zero screaming solid orange!) */
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-seg {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	padding: 2px;
+	border-radius: 9px;
+	background-color: var(--wf-fill);
+	border: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-seg .sf-button,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fold-tray .sf-button {
+	border-radius: 7px;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.on,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-chip.on {
+	background-color: var(--wf-accent-tint-hi);
+	color: var(--wf-accent-ink);
+	box-shadow: inset 0 0 0 1px var(--wf-accent-border);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-tf-only .sf-button.on {
+	background-color: rgb(from var(--data-4, #4bc8d7) r g b / 18%);
+	color: var(--data-4, #4bc8d7);
+	box-shadow: inset 0 0 0 1px rgb(from var(--data-4, #4bc8d7) r g b / 38%);
+}
+
+/* Refined compact CTA pill (tinted ember glow, never oversized) */
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cta-wrap,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-meta-wrap {
+	display: inline-flex;
+	align-items: center;
+	flex: none;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cta-wrap .sf-button,
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.wf-cta {
+	border-radius: 8px;
+	background-color: var(--wf-accent-tint-hi);
+	color: var(--wf-accent-ink);
+	box-shadow: inset 0 0 0 1px var(--wf-accent-border);
+	font-weight: 600;
+	flex: none;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-cta-wrap .sf-button:hover,
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.wf-cta:hover {
+	background-color: rgb(from var(--accent, #ff8f71) r g b / 28%);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-meta-wrap .sf-button {
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	border-radius: 6px;
+	background-color: var(--wf-fill);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-empty-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.wf-btn-soft {
+	border-radius: 8px;
+	background-color: var(--wf-fill);
+	box-shadow: inset 0 0 0 1px var(--wf-line-2);
+	color: var(--wf-fg);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.wf-btn-ghost {
+	border-radius: 8px;
+	color: var(--wf-fg-2);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .sf-button.wf-btn-danger {
+	border-radius: 8px;
+	background-color: rgb(from var(--bad, #ff8a97) r g b / 16%);
+	color: var(--wf-bad);
+	box-shadow: inset 0 0 0 1px rgb(from var(--bad, #ff8a97) r g b / 38%);
+	font-weight: 600;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-diffstat,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dstat {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 3px 7px;
+	border-radius: 6px;
+	background-color: var(--wf-fill);
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	font-weight: 550;
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-diffstat .a,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dstat .a,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fstat .a { color: var(--wf-ok); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-diffstat .d,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dstat .d,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fstat .d { color: var(--wf-bad); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dstat .w,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fstat .w { color: var(--wf-warn); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-class-tag {
+	font-size: 10px;
+	font-weight: 650;
+	letter-spacing: 0.04em;
+	padding: 2px 6px;
+	border-radius: 5px;
+	flex-shrink: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-class-tag.work {
+	background-color: rgb(from var(--warn, #f2c36a) r g b / 13%);
+	color: var(--wf-warn);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-class-tag.personal {
+	background-color: var(--wf-accent-tint);
+	color: var(--wf-accent-ink);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-meta-btn {
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	border-radius: 6px;
+	background-color: var(--wf-fill);
+}
+
+/* ============================================================================
+ * 2. Workspace: Quiet Hairline File Rail + Continuous Whole Diff Feed
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-workspace {
+	display: flex;
+	flex-direction: row;
+	align-items: flex-start;
+	flex: 1 1 auto;
+	min-width: 0;
+	padding: 4px 12px 24px;
+	gap: 14px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-workspace.narrow {
+	flex-direction: column;
+	padding: 4px 8px 24px;
+	gap: 8px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-rail {
+	width: 248px;
+	flex-shrink: 0;
+	position: sticky;
+	top: 52px;
+	max-height: calc(100vh - 110px);
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding-right: 10px;
+	border-right: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-rail.mobile {
+	width: 100%;
+	position: static;
+	max-height: 260px;
+	padding: 6px;
+	border-right: none;
+	border-radius: 10px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-2);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-rail-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding: 2px 6px 6px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-rail-title {
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	color: var(--wf-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-rail-acts {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-frow {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	text-align: left;
+	padding: 6px 8px;
+	border-radius: 8px;
+	border: none;
+	border-left: 2px solid transparent;
+	background-color: transparent;
+	color: var(--wf-fg);
+	cursor: pointer;
+	transition: background-color 140ms var(--wf-ease);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-frow:hover {
+	background-color: var(--wf-fill);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-frow.active {
+	background-color: var(--wf-accent-tint);
+	border-left-color: var(--wf-accent);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fst {
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	font-weight: 700;
+	width: 14px;
+	text-align: center;
+	flex-shrink: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fst.ok { color: var(--wf-ok); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fst.warn { color: var(--wf-warn); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fst.bad { color: var(--wf-bad); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fst.info { color: var(--wf-accent-ink); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-finfo {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fname {
+	font-size: 12.5px;
+	font-weight: 550;
+	color: var(--wf-fg);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fdir {
+	font-size: 10.5px;
+	color: var(--wf-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fstat {
+	display: inline-flex;
+	gap: 4px;
+	font-family: var(--mono, monospace);
+	font-size: 10.5px;
+	font-variant-numeric: tabular-nums;
+	flex-shrink: 0;
+}
+
+/* ============================================================================
+ * 3. Continuous Whole Diff Feed & Native Diff Cards (work-review-patch.css DNA)
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-feed {
+	flex: 1 1 0;
+	min-width: 0;
+	width: 100%;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-commit-bar,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-step-bar,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-filter-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding: 6px 10px;
+	border-radius: 10px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-commit-bar {
+	justify-content: flex-start;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-step-num {
+	font-family: var(--mono, monospace);
+	font-size: 11.5px;
+	color: var(--wf-fg-2);
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dcard {
+	display: flex;
+	flex-direction: column;
+	border-radius: 11px;
+	background-color: var(--wf-stage);
+	border: 1px solid var(--wf-line-2);
+	-stencil-rim: var(--rim);
+	overflow: hidden;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 36px;
+	padding: 4px 8px 4px 10px;
+	background-color: var(--wf-elev);
+	box-shadow: inset 0 -1px 0 var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dcard.collapsed .wf-dhead {
+	box-shadow: none;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead-l,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead-r {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead-l {
+	flex: 1 1 auto;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead-r {
+	flex: none;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-chev-btn {
+	min-width: 24px;
+	padding: 0 4px;
+	color: var(--wf-muted);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dpath {
+	font-size: 12.5px;
+	line-height: 1.35;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dpath .dir {
+	color: var(--wf-muted);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dpath .nm {
+	font-weight: 600;
+	color: var(--wf-fg);
+}
+
+/* Crisp readable code scale inside diffs (never oversized 26px terminal font!) */
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dbody {
+	--sf-fs: 13px;
+	--sf-lh: 20px;
+	padding: 0;
+	background-color: var(--wf-stage);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dbody .sf-diff {
+	font-size: 13px;
+	line-height: 20px;
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	border-radius: 0;
+	margin: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dnotice,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dtrunc {
+	padding: 10px 14px;
+	font-size: 12px;
+	color: var(--wf-muted);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-dtrunc {
+	border-top: 1px solid var(--wf-line-1);
+	background-color: var(--wf-elev);
+	padding: 7px 12px;
+}
+
+/* ============================================================================
+ * 4. BentoCardStack Delivery View (`tab == "ship"`) & Overview
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ship-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 6px 14px 24px;
+	max-width: 1120px;
+	width: 100%;
+	margin: 0 auto;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-bento-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-bento-grid.narrow {
+	grid-template-columns: 1fr;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-bento-tile {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 14px 16px;
+	border-radius: 14px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-2);
+	-stencil-rim: var(--rim);
+	box-shadow: var(--card-shadow, 0 2px 8px rgba(0, 0, 0, 0.16));
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-bento-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-bento-title {
+	font-size: 13.5px;
+	font-weight: 650;
+	letter-spacing: -0.01em;
+	color: var(--wf-fg);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-ok,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-warn,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-muted {
+	font-size: 11px;
+	font-weight: 550;
+	padding: 2px 7px;
+	border-radius: 6px;
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-ok {
+	background-color: rgb(from var(--ok, #93ce70) r g b / 14%);
+	color: var(--wf-ok);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-warn {
+	background-color: rgb(from var(--warn, #f2c36a) r g b / 14%);
+	color: var(--wf-warn);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-pill-muted {
+	background-color: var(--wf-fill);
+	color: var(--wf-muted);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-chip-row,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-btn-row {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-editor-box {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px;
+	border-radius: 10px;
+	background-color: var(--wf-stage);
+	border: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 10px 14px;
+	border-radius: 11px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-2);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res.ok { border-left: 3px solid var(--wf-ok); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res.err { border-left: 3px solid var(--wf-bad); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res.pending { border-left: 3px solid var(--wf-accent); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-tag {
+	font-size: 11px;
+	font-weight: 600;
+	padding: 1px 6px;
+	border-radius: 5px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-tag.ok { background-color: rgb(from var(--ok, #93ce70) r g b / 16%); color: var(--wf-ok); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-tag.err { background-color: rgb(from var(--bad, #ff8a97) r g b / 16%); color: var(--wf-bad); }
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-tag.accent { background-color: var(--wf-accent-tint-hi); color: var(--wf-accent-ink); }
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-res-title {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--wf-fg);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-empty,
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-err {
+	margin: 8px 14px;
+	padding: 16px 18px;
+	border-radius: 11px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-err {
+	border-left: 3px solid var(--wf-bad);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 6px 14px 24px;
+	max-width: 920px;
+	width: 100%;
+	margin: 0 auto;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+	width: 100%;
+	text-align: left;
+	padding: 10px 14px;
+	border-radius: 11px;
+	background-color: var(--wf-elev);
+	border: 1px solid var(--wf-line-1);
+	color: var(--wf-fg);
+	cursor: pointer;
+	transition: border-color 150ms var(--wf-ease), background-color 150ms var(--wf-ease);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-row:hover {
+	border-color: var(--wf-line-3);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-row.active {
+	background-color: var(--wf-accent-tint);
+	border-color: var(--wf-accent-border);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-info {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-repo {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--wf-fg);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-branch {
+	font-family: var(--mono, monospace);
+	font-size: 11.5px;
+	color: var(--wf-fg-2);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-meta {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+/* ============================================================================
+ * 5. KineticSwipeConfirm GPU ConfirmGate Overlay (`sf-layer`)
+ * ============================================================================ */
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card {
+	position: relative;
+	border-radius: 14px;
+	overflow: visible;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card::after {
+	content: '';
+	position: absolute;
+	inset: -2px;
+	border-radius: 16px;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 280ms var(--wf-ease);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card:has(.wf-gate.armed)::after {
+	opacity: 0.72;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--accent, #ff8f71) 0%,
+		var(--live, #a86af4) 50%,
+		var(--data-4, #4bc8d7) 100%
+	);
+	animation: wfGateOrbit 7s linear infinite;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card:has(.wf-gate.sending)::after {
+	opacity: 0.95;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--accent, #ff8f71) 0%,
+		var(--live, #a86af4) 50%,
+		var(--accent, #ff8f71) 100%
+	);
+	animation: wfGateOrbit 2.2s linear infinite;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card:has(.wf-gate.settled_ok)::after {
+	opacity: 0.88;
+	background-image: perimeter-gradient(
+		14px,
+		0,
+		var(--ok, #93ce70) 0%,
+		var(--data-4, #4bc8d7) 50%,
+		var(--ok, #93ce70) 100%
+	);
+	animation: wfGateOrbitOk 5s linear infinite;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card:has(.wf-gate.settled_err) {
+	animation: wfGateShake 260ms ease-out;
+}
+
+@keyframes wfGateOrbit {
+	to {
+		background-image: perimeter-gradient(
+			14px,
+			1,
+			var(--accent, #ff8f71) 0%,
+			var(--live, #a86af4) 50%,
+			var(--data-4, #4bc8d7) 100%
+		);
+	}
+}
+
+@keyframes wfGateOrbitOk {
+	to {
+		background-image: perimeter-gradient(
+			14px,
+			1,
+			var(--ok, #93ce70) 0%,
+			var(--data-4, #4bc8d7) 50%,
+			var(--ok, #93ce70) 100%
+		);
+	}
+}
+
+@keyframes wfGateShake {
+	0%, 100% { transform: translateX(0); }
+	22% { transform: translateX(-6px); }
+	48% { transform: translateX(6px); }
+	72% { transform: translateX(-3px); }
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 8px 10px 6px;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-hero {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-title {
+	font-size: 14px;
+	font-weight: 650;
+	color: var(--wf-fg);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-rail {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background-color: var(--wf-accent-tint);
+	border: 1px solid var(--wf-accent-border);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-flight {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px;
+	border-radius: 10px;
+	background-color: var(--wf-fill);
+	border: 1px solid var(--wf-accent-border);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-flux {
+	height: 6px;
+	border-radius: 999px;
+	background-image: flux(0.84, var(--accent, #ff8f71), var(--live, #a86af4));
+	-stencil-time: 0s;
+	animation: wfGateFlux 12s linear infinite;
+}
+
+@keyframes wfGateFlux {
+	from { -stencil-time: 0s; }
+	to { -stencil-time: 60s; }
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-ok {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+	padding: 10px 0 4px;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-check {
+	width: 36px;
+	height: 36px;
+	border-radius: 999px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 18px;
+	font-weight: 700;
+	color: var(--wf-ok);
+	background-color: rgb(from var(--ok, #93ce70) r g b / 18%);
+	border: 1px solid rgb(from var(--ok, #93ce70) r g b / 45%);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-ok-t {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--wf-fg);
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-err {
+	padding: 9px 11px;
+	border-radius: 8px;
+	background-color: rgb(from var(--bad, #ff8a97) r g b / 12%);
+	border: 1px solid rgb(from var(--bad, #ff8a97) r g b / 38%);
+	font-size: 12px;
+}
+
+.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-foot {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+}
+
+/* ============================================================================
+ * 6. Quiet Bottom Dock (Matching Tern Native Status Bar)
+ * ============================================================================ */
+
+.sf-dock[data-surface='plugin.wt-flow.flow'] {
+	background-color: var(--wf-stage);
+	border-top: 1px solid var(--wf-line-1);
+	padding: 4px 12px;
+}
+
+.sf-dock[data-surface='plugin.wt-flow.flow'] .wf-dock {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	font-size: 11px;
+	color: var(--wf-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-dock[data-surface='plugin.wt-flow.flow'] .wf-dock-l {
+	color: var(--wf-fg-2);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sf-dock[data-surface='plugin.wt-flow.flow'] .wf-dock-r {
+	opacity: 0.78;
+	flex-shrink: 0;
+}
+
+/* ============================================================================
+ * 6b. Compact 1-Line Collapsible Impact Strip (Desktop & Mobile)
+ * ============================================================================ */
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-wrap {
+	display: flex;
+	flex-direction: column;
+	margin: 0 0 6px;
+	border-radius: 10px;
+	background-color: var(--wf-stage);
+	border: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-height: 28px;
+	padding: 2px 6px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-toggle {
+	font-family: var(--mono, monospace);
+	font-size: 11.5px;
+	color: var(--wf-fg-2);
+	font-variant-numeric: tabular-nums;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-bar-r {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-drawer {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 6px 8px 8px;
+	border-top: 1px solid var(--wf-line-1);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-chips {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-top {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-lbl {
+	font-size: 11px;
+	color: var(--wf-muted);
+}
+
+.sf-main[data-surface='plugin.wt-flow.flow'] .wf-callers-badge {
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	color: var(--wf-muted);
+	padding: 1px 6px;
+	border-radius: 6px;
+	background-color: var(--wf-fill);
+	border: 1px solid var(--wf-line-1);
+}
+
+/* ============================================================================
+ * 7. Mobile Touch Ergonomics (`html.tn-phone`) & Reduced Motion
+ * ============================================================================ */
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-impact-bar {
+	min-height: 32px;
+	padding: 3px 6px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-toolbar {
+	padding: 6px 8px 4px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-capsule {
+	width: 100%;
+	justify-content: space-between;
+	padding: 5px 6px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-frow,
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-row {
+	min-height: 44px;
+	padding: 9px 10px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-dhead {
+	min-height: 42px;
+	padding: 6px 8px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-dbody {
+	--sf-fs: 12px;
+	--sf-lh: 18px;
+}
+
+html.tn-phone .sf-main[data-surface='plugin.wt-flow.flow'] .wf-dbody .sf-diff {
+	font-size: 12px;
+	line-height: 18px;
+}
+
+html.tn-phone .sf-dock[data-surface='plugin.wt-flow.flow'] {
+	padding: 6px 10px calc(var(--tn-home, 0px) + 6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-main[data-surface='plugin.wt-flow.flow'] .wf-capsule,
+	.sf-main[data-surface='plugin.wt-flow.flow'] .wf-fold-tray,
+	.sf-main[data-surface='plugin.wt-flow.flow'] .wf-frow,
+	.sf-main[data-surface='plugin.wt-flow.flow'] .wf-ov-row,
+	.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card::after,
+	.sf-layer[data-surface='plugin.wt-flow.flow'] .wf-gate-flux,
+	.sf-layer[data-surface='plugin.wt-flow.flow'] .sf-ov-card:has(.wf-gate.settled_err) {
+		animation: none !important;
+		transition: none !important;
+	}
+}
