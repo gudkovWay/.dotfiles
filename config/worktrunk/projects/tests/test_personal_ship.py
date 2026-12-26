@@ -878,6 +878,144 @@ class PersonalShipTests(unittest.TestCase):
         self.assertEqual(a_lines, [f"{pre_head_ok} {pre_tree_ok}", f"{landed_sha} {landed_tree}"])
         self.assertFalse(wt_ok.exists())
 
+    def test_merge_targets_exact_verified_sha_and_rejects_live_head_drift_or_landed_mismatch(self) -> None:
+        real_git = shutil.which("git")
+        assert real_git is not None
+
+        # 1. Verify `git merge --ff-only` receives the exact verified_sha (not mutable branch name)
+        bare_ok = self.tmp / "remote-exact-sha.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare_ok)])
+        repo_ok = self.qol_root / "exact-sha-rice"
+        init_repo(repo_ok, branch="main", remote_url=str(bare_ok))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_ok)
+
+        wt_ok = repo_ok / ".worktrees" / "feat-exact-sha"
+        run_cmd(["git", "worktree", "add", "-b", "feat-exact-sha", str(wt_ok)], cwd=repo_ok)
+        (wt_ok / "ok.txt").write_text("exact\n", encoding="utf-8")
+        run_cmd(["git", "add", "ok.txt"], cwd=wt_ok)
+        run_cmd(["git", "commit", "-m", "feat: exact sha"], cwd=wt_ok)
+        expected_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_ok).stdout.strip()
+
+        merge_log = self.tmp / "merge-args.log"
+        fake_bin_log = self.tmp / "fake-git-log-merge"
+        fake_bin_log.mkdir()
+        shim_log = fake_bin_log / "git"
+        shim_log.write_text(
+            "#!/usr/bin/env bash\n"
+            'prev=""\n'
+            'for arg in "$@"; do\n'
+            '  if [[ "$prev" == "--ff-only" ]]; then\n'
+            f'    printf "%s\\n" "$arg" >> "{merge_log}"\n'
+            "  fi\n"
+            '  prev="$arg"\n'
+            "done\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim_log.chmod(shim_log.stat().st_mode | stat.S_IXUSR)
+        env_log = dict(self.base_env)
+        env_log["PATH"] = f"{fake_bin_log}{os.pathsep}{env_log.get('PATH', '')}"
+
+        shipped = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt_ok), "--json"], env=env_log)
+        self.assertEqual(shipped.returncode, 0, shipped.stderr + shipped.stdout)
+        ship_data = json.loads(shipped.stdout)
+        self.assertEqual(ship_data["integrate"]["landed_sha"], expected_sha)
+        merged_targets = merge_log.read_text(encoding="utf-8").strip().splitlines()
+        self.assertIn(expected_sha, merged_targets)
+        self.assertNotIn("feat-exact-sha", merged_targets)
+
+        # 2. Live HEAD drift right before merge (mutated during post-sync verify) fails closed
+        bare_drift = self.tmp / "remote-drift.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare_drift)])
+        repo_drift = self.qol_root / "drift-rice"
+        init_repo(repo_drift, branch="main", remote_url=str(bare_drift))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_drift)
+        base_main_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_drift).stdout.strip()
+
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        drift_deploy_marker = self.tmp / "drift-deployed.txt"
+        (deploy_dir / "drift-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify = [\n"
+            '  "printf x >> drift.txt && git add drift.txt && git commit -m rogue-drift",\n'
+            "]\n"
+            "\n"
+            "[deploy]\n"
+            f'install = ["touch {drift_deploy_marker}"]\n',
+            encoding="utf-8",
+        )
+
+        wt_drift = repo_drift / ".worktrees" / "feat-drift"
+        run_cmd(["git", "worktree", "add", "-b", "feat-drift", str(wt_drift)], cwd=repo_drift)
+        (wt_drift / "init.txt").write_text("a\n", encoding="utf-8")
+        run_cmd(["git", "add", "init.txt"], cwd=wt_drift)
+        run_cmd(["git", "commit", "-m", "feat: initial"], cwd=wt_drift)
+
+        drift_res = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt_drift), "--json"], env=self.base_env)
+        self.assertEqual(drift_res.returncode, 1, drift_res.stderr + drift_res.stdout)
+        drift_payload = json.loads(drift_res.stdout)
+        self.assertIn("drifted before merge", drift_payload["error"])
+        self.assertEqual(run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_drift).stdout.strip(), base_main_sha)
+        self.assertEqual(run_cmd(["git", "rev-parse", "refs/heads/main"], cwd=bare_drift).stdout.strip(), base_main_sha)
+        self.assertFalse(drift_deploy_marker.exists())
+        self.assertTrue(wt_drift.exists())
+
+        # 3. Post-merge landed_sha != verified_sha fails closed BEFORE push, deploy, and cleanup
+        bare_mis = self.tmp / "remote-mismatch.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare_mis)])
+        repo_mis = self.qol_root / "mismatch-rice"
+        init_repo(repo_mis, branch="main", remote_url=str(bare_mis))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_mis)
+        mis_base_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_mis).stdout.strip()
+
+        mis_deploy_marker = self.tmp / "mismatch-deployed.txt"
+        (deploy_dir / "mismatch-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["touch {mis_deploy_marker}"]\n',
+            encoding="utf-8",
+        )
+
+        wt_mis = repo_mis / ".worktrees" / "feat-mismatch"
+        run_cmd(["git", "worktree", "add", "-b", "feat-mismatch", str(wt_mis)], cwd=repo_mis)
+        (wt_mis / "m.txt").write_text("m\n", encoding="utf-8")
+        run_cmd(["git", "add", "m.txt"], cwd=wt_mis)
+        run_cmd(["git", "commit", "-m", "feat: mismatch test"], cwd=wt_mis)
+        mis_verified_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_mis).stdout.strip()
+
+        fake_bin_mis = self.tmp / "fake-git-mismatch"
+        fake_bin_mis.mkdir()
+        shim_mis = fake_bin_mis / "git"
+        shim_mis.write_text(
+            "#!/usr/bin/env bash\n"
+            'for arg in "$@"; do\n'
+            f'  if [[ "$arg" == "{mis_verified_sha}" ]]; then\n'
+            '    for prev in "$@"; do\n'
+            '      if [[ "$prev" == "--ff-only" ]]; then\n'
+            "        exit 0\n"
+            "      fi\n"
+            "    done\n"
+            "  fi\n"
+            "done\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim_mis.chmod(shim_mis.stat().st_mode | stat.S_IXUSR)
+        env_mis = dict(self.base_env)
+        env_mis["PATH"] = f"{fake_bin_mis}{os.pathsep}{env_mis.get('PATH', '')}"
+
+        mis_res = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt_mis), "--json"], env=env_mis)
+        self.assertEqual(mis_res.returncode, 1, mis_res.stderr + mis_res.stdout)
+        mis_payload = json.loads(mis_res.stdout)
+        self.assertIn("landed SHA mismatch", mis_payload["error"])
+        self.assertEqual(run_cmd(["git", "rev-parse", "refs/heads/main"], cwd=bare_mis).stdout.strip(), mis_base_sha)
+        self.assertFalse(mis_deploy_marker.exists())
+        self.assertTrue(wt_mis.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

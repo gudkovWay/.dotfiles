@@ -1582,8 +1582,17 @@ def main(argv: list[str] | None = None) -> int:
             "origin_push": origin_present,
         }
         if not args.dry_run:
+            target_sha = tip_sha if args.no_verify else verified_sha
+            if not target_sha:
+                raise ShipError("Fail-closed: missing verified_sha prior to merge")
+            live_head = git(worktree, "rev-parse", "HEAD")
+            if live_head != target_sha:
+                raise ShipError(
+                    f"Fail-closed: worktree HEAD drifted before merge "
+                    f"(live={live_head} != verified={target_sha})"
+                )
             if args.pr:
-                git(worktree, "push", "-u", "origin", branch)
+                git(worktree, "push", "-u", "origin", f"{target_sha}:refs/heads/{branch}")
                 pr_create = run(
                     ["gh", "pr", "create", "--fill", "--base", default_branch, "--head", branch],
                     cwd=worktree,
@@ -1601,18 +1610,31 @@ def main(argv: list[str] | None = None) -> int:
                 git(primary, "fetch", "--prune", "origin")
                 git(primary, "checkout", default_branch)
                 git(primary, "merge", "--ff-only", f"origin/{default_branch}")
+                landed_sha = git(primary, "rev-parse", "HEAD")
+                if landed_sha != target_sha:
+                    raise ShipError(
+                        f"Fail-closed: post-merge landed SHA mismatch "
+                        f"(landed={landed_sha} != verified={target_sha})"
+                    )
             else:
                 git(primary, "checkout", default_branch)
-                git(primary, "merge", "--ff-only", branch)
+                git(primary, "merge", "--ff-only", target_sha)
+                landed_sha = git(primary, "rev-parse", "HEAD")
+                if landed_sha != target_sha:
+                    raise ShipError(
+                        f"Fail-closed: post-merge landed SHA mismatch "
+                        f"(landed={landed_sha} != verified={target_sha})"
+                    )
                 if origin_present:
                     git(primary, "push", "origin", default_branch)
                     remote_sha = git(primary, "rev-parse", f"origin/{default_branch}")
                     local_sha = git(primary, "rev-parse", "HEAD")
-                    if remote_sha != local_sha:
+                    if remote_sha != local_sha or remote_sha != target_sha:
                         raise ShipError(
-                            f"Post-push mismatch: local {local_sha} != origin/{default_branch} {remote_sha}"
+                            f"Post-push mismatch: local {local_sha} != origin/{default_branch} {remote_sha} "
+                            f"(verified={target_sha})"
                         )
-            integrate_info["landed_sha"] = git(primary, "rev-parse", "HEAD")
+            integrate_info["landed_sha"] = landed_sha
 
         # Stage 4: Deterministic Live Deploy Hook (from clean primary@default)
         if args.no_deploy:
