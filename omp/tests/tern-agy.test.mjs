@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { openPeer, peerCommand } from '../extensions/agy/index.js';
 import {
   acquireEnsureReservation, contextData, extractSessionId, extractSessionIdArg, lookupOmpBridgeSessionFile, ompJournal, pair,
-  parseEnsureArgs, planEnsure, releaseEnsureReservation, reserve, resolveEnsureProfile, safeHistory,
+  parseEnsureArgs, planEnsure, releaseEnsureReservation, reserve, resolveEnsureProfile, safeHistory, settlePeerReply,
 } from '../skills/tern-agy/scripts/api.mjs';
 import { afterFlush, hash, journalWindow, verifiedTurn } from '../skills/tern-agy/scripts/turn.mjs';
 import {
@@ -178,6 +178,41 @@ test('different IDs cannot reserve one chat at once; a different conversation is
   reserve(dir, target, 'first');
   assert.throws(() => reserve(dir, target, 'second'), /Another question/);
   reserve(dir, { ...target, id: 'another' }, 'second');
+});
+
+test('settled oversized or unsafe peer reply throws and still releases .active reservation', async t => {
+  const dir = sandbox(t);
+  const peerTarget = { kind: 'omp', block: 33, pid: 111, started: '8765', id: session };
+  const noopConfirm = async () => {};
+
+  // Oversized settled reply (> 65536 bytes): rejects AND releases .active so next ask succeeds
+  reserve(dir, peerTarget, 'digest-oversized');
+  await assert.rejects(
+    settlePeerReply(dir, peerTarget, { digest: 'digest-oversized' }, { answer: 'x'.repeat(65537) }, noopConfirm),
+    /Unsafe or oversized peer reply/,
+  );
+  reserve(dir, peerTarget, 'digest-unsafe');
+
+  // Unsafe settled reply (credential/control sequence): rejects AND releases .active
+  await assert.rejects(
+    settlePeerReply(dir, peerTarget, { digest: 'digest-unsafe' }, { answer: 'DB_SECRET=leaked' }, noopConfirm),
+    /Unsafe or oversized peer reply/,
+  );
+  reserve(dir, peerTarget, 'digest-unconfirmed');
+
+  // If confirm() fails (unconfirmed/changed peer), .active MUST NOT be released
+  await assert.rejects(
+    settlePeerReply(dir, peerTarget, { digest: 'digest-unconfirmed' }, { answer: 'clean' }, async () => {
+      throw new Error('Peer identity changed');
+    }),
+    /Peer identity changed/,
+  );
+  assert.throws(() => reserve(dir, peerTarget, 'digest-blocked'), /Another question/);
+
+  // Clean settled reply releases .active and returns the result
+  const settled = await settlePeerReply(dir, peerTarget, { digest: 'digest-unconfirmed' }, { answer: 'Clean reply' }, noopConfirm);
+  assert.equal(settled.answer, 'Clean reply');
+  reserve(dir, peerTarget, 'digest-next-turn');
 });
 
 test('settled AGY needs terminal model text, not tool prompts, cancellation or another input', () => {

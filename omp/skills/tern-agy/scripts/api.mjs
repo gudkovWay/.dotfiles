@@ -524,6 +524,13 @@ function peerPhase(peer, agent) {
   return 'busy';
 }
 
+export async function settlePeerReply(dir, target, receipt, result, confirm) {
+  await confirm();
+  release(dir, target, receipt.digest);
+  check(!unsafe(result.answer) && Buffer.byteLength(result.answer) <= 65536, 'Unsafe or oversized peer reply');
+  return result;
+}
+
 export async function run(args) {
   let [verb, arg, option, ...extra] = args;
   verb = verb?.replace(/^peer\./, '');
@@ -798,10 +805,8 @@ export async function run(args) {
     check(summary?.status === 'CASCADE_RUN_STATUS_IDLE' && !summary.killed && summary.not_fully_idle === 0,
       'AGY has not settled; use wait, not ask');
   }
-  check(!unsafe(result.answer) && Buffer.byteLength(result.answer) <= 65536, 'Unsafe or oversized peer reply');
-  await confirm();
-  release(dir, target, receipt.digest);
-  return { request: option, ...result };
+  const settled = await settlePeerReply(dir, target, receipt, result, confirm);
+  return { request: option, ...settled };
 }
 
 if (import.meta.main) {
