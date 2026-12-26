@@ -185,23 +185,109 @@ def sanitize_inference_payload(payload: object) -> tuple[object, list[str]]:
     return _walk(payload), stripped
 
 
+def _positive_int(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
 def _extract_max_output_tokens(payload: object, default_tokens: int) -> int:
-    if isinstance(payload, dict):
-        for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
-            val = payload.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return min(val, 65536)
-        gen_cfg = payload.get("generationConfig")
-        if isinstance(gen_cfg, dict):
-            val = gen_cfg.get("maxOutputTokens")
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return min(val, 65536)
-        opts = payload.get("options")
-        if isinstance(opts, dict):
-            val = opts.get("maxTokens")
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return min(val, 65536)
-    return default_tokens
+    """Return the worst-case max output tokens across all provider fields (never clamping downward)."""
+    if not isinstance(payload, dict):
+        return default_tokens
+    found: list[int] = []
+    for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+        v = _positive_int(payload.get(key))
+        if v is not None:
+            found.append(v)
+    gen_cfg = payload.get("generationConfig")
+    if isinstance(gen_cfg, dict):
+        v = _positive_int(gen_cfg.get("maxOutputTokens"))
+        if v is not None:
+            found.append(v)
+    opts = payload.get("options")
+    if isinstance(opts, dict):
+        v = _positive_int(opts.get("maxTokens"))
+        if v is not None:
+            found.append(v)
+    return max(found) if found else default_tokens
+
+
+def _extract_thinking_budget_tokens(payload: object, default_tokens: int) -> int:
+    """Return worst-case thinking/reasoning token budget across Anthropic, OpenAI, and Gemini fields."""
+    if not isinstance(payload, dict):
+        return 0
+    budgets: list[int] = []
+
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        v = _positive_int(thinking.get("budget_tokens"))
+        if v is not None:
+            budgets.append(v)
+        elif str(thinking.get("type", "")).lower() == "enabled":
+            budgets.append(default_tokens)
+
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        v = _positive_int(reasoning.get("max_tokens"))
+        if v is not None:
+            budgets.append(v)
+        else:
+            eff = str(reasoning.get("effort", "")).lower()
+            if eff in ("high", "xhigh"):
+                budgets.append(max(default_tokens, 16384))
+            elif eff == "medium":
+                budgets.append(max(default_tokens, 8192))
+            elif eff in ("low", "minimal"):
+                budgets.append(default_tokens)
+
+    eff_top = payload.get("reasoning_effort")
+    if isinstance(eff_top, str):
+        eff = eff_top.lower()
+        if eff in ("high", "xhigh"):
+            budgets.append(max(default_tokens, 16384))
+        elif eff == "medium":
+            budgets.append(max(default_tokens, 8192))
+        elif eff in ("low", "minimal"):
+            budgets.append(default_tokens)
+
+    gen_cfg = payload.get("generationConfig")
+    if isinstance(gen_cfg, dict):
+        t_cfg = gen_cfg.get("thinkingConfig")
+        if isinstance(t_cfg, dict):
+            v = _positive_int(t_cfg.get("thinkingBudget"))
+            if v is not None:
+                budgets.append(v)
+
+    opts = payload.get("options")
+    if isinstance(opts, dict):
+        for k in ("thinkingBudget", "thinking_budget"):
+            v = _positive_int(opts.get(k))
+            if v is not None:
+                budgets.append(v)
+
+    v_top = _positive_int(payload.get("thinking_budget"))
+    if v_top is not None:
+        budgets.append(v_top)
+
+    return max(budgets) if budgets else 0
+
+
+def _extract_completion_multiplier(payload: object) -> int:
+    """Return multi-completion multiplier (`n`, `best_of`, `generationConfig.candidateCount`)."""
+    if not isinstance(payload, dict):
+        return 1
+    mult = 1
+    for key in ("n", "best_of"):
+        v = _positive_int(payload.get(key))
+        if v is not None and v > mult:
+            mult = v
+    gen_cfg = payload.get("generationConfig")
+    if isinstance(gen_cfg, dict):
+        v = _positive_int(gen_cfg.get("candidateCount"))
+        if v is not None and v > mult:
+            mult = v
+    return mult
 
 
 def estimate_worst_case_cost_usd(
@@ -215,7 +301,10 @@ def estimate_worst_case_cost_usd(
 ) -> float:
     est_in = max(1, len(body_bytes) // 3)
     est_out = _extract_max_output_tokens(parsed_json, default_output_tokens)
-    cost = (est_in * input_usd_per_m + est_out * output_usd_per_m) / 1_000_000.0
+    est_thinking = _extract_thinking_budget_tokens(parsed_json, default_output_tokens)
+    multiplier = _extract_completion_multiplier(parsed_json)
+    total_est_out = (est_out + est_thinking) * multiplier
+    cost = (est_in * input_usd_per_m + total_est_out * output_usd_per_m) / 1_000_000.0
     return max(cost, min_reservation_usd)
 
 
@@ -249,6 +338,7 @@ def extract_verified_usage(obj: object) -> dict[str, object] | None:
                 "output",
                 "promptTokenCount",
                 "candidatesTokenCount",
+                "thoughtsTokenCount",
             )
         )
         cost_obj = cand.get("cost")
@@ -283,6 +373,11 @@ def compute_usage_cost_usd(
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
             out_tok = int(v)
             break
+
+    # Gemini reports thoughtsTokenCount separately from candidatesTokenCount.
+    thoughts_tok = usage.get("thoughtsTokenCount")
+    if isinstance(thoughts_tok, (int, float)) and not isinstance(thoughts_tok, bool) and thoughts_tok > 0:
+        out_tok += int(thoughts_tok)
 
     return (in_tok * input_usd_per_m + out_tok * output_usd_per_m) / 1_000_000.0
 

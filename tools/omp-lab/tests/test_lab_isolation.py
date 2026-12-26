@@ -1854,6 +1854,111 @@ class TestLabIsolation(unittest.TestCase):
             self.assertEqual(bridge.breach_reason, "max_requests_exceeded")
             self.assertFalse(bridge.clients_path.exists(), "clients.json must be revoked FIRST on breach!")
 
+    def test_33_metering_proxy_reserves_for_large_max_tokens_thinking_budgets_and_n_multiplier(self) -> None:
+        """33) P0.5: Pre-flight reservation never clamps large max_tokens, includes thinking budgets & n multiplier, and counts Gemini thoughtsTokenCount."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from omp_lab.gateway import (
+            MeteringProxy,
+            compute_usage_cost_usd,
+            estimate_worst_case_cost_usd,
+        )
+
+        # 1) Direct reservation math checks
+        # Large max_tokens=200000 @ $60/1M -> must reserve >= $12.00 (never clamped at 65536 = $3.93)
+        p_large = {"max_tokens": 200000}
+        r_large = estimate_worst_case_cost_usd(json.dumps(p_large).encode(), p_large)
+        self.assertGreaterEqual(r_large, 12.0)
+
+        # thinking.budget_tokens=32000 + max_tokens=100, n=10 -> (100 + 32000) * 10 = 321,000 tokens -> >= $19.26
+        p_think_n = {"max_tokens": 100, "thinking": {"type": "enabled", "budget_tokens": 32000}, "n": 10}
+        r_think_n = estimate_worst_case_cost_usd(json.dumps(p_think_n).encode(), p_think_n)
+        self.assertGreaterEqual(r_think_n, 19.2)
+
+        # Gemini generationConfig.thinkingConfig.thinkingBudget + candidateCount
+        p_gem = {
+            "generationConfig": {
+                "maxOutputTokens": 500,
+                "candidateCount": 4,
+                "thinkingConfig": {"thinkingBudget": 10000},
+            }
+        }
+        r_gem = estimate_worst_case_cost_usd(json.dumps(p_gem).encode(), p_gem)
+        self.assertGreaterEqual(r_gem, (500 + 10000) * 4 * 60.0 / 1_000_000.0)
+
+        # OpenAI reasoning.max_tokens
+        p_reason = {"max_output_tokens": 100, "reasoning": {"max_tokens": 20000}}
+        r_reason = estimate_worst_case_cost_usd(json.dumps(p_reason).encode(), p_reason)
+        self.assertGreaterEqual(r_reason, 20100 * 60.0 / 1_000_000.0)
+
+        # Gemini thoughtsTokenCount included in reconciled usage cost
+        gem_cost = compute_usage_cost_usd(
+            {"promptTokenCount": 1000, "candidatesTokenCount": 500, "thoughtsTokenCount": 10000},
+            input_usd_per_m=15.0,
+            output_usd_per_m=60.0,
+        )
+        self.assertAlmostEqual(gem_cost, (1000 * 15.0 + 10500 * 60.0) / 1_000_000.0, places=6)
+
+        # 2) Live MeteringProxy blocks hostile under-reservation attempts with 429 max_cost_exceeded before reaching upstream
+        upstream_hits = {"count": 0}
+
+        class _NeverHitUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                upstream_hits["count"] += 1
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _NeverHitUpstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+
+        try:
+            for label, payload, max_cost in (
+                ("large_max_tokens", {"max_tokens": 200000}, 5.0),
+                ("thinking_plus_n", {"max_tokens": 100, "thinking": {"budget_tokens": 32000}, "n": 10}, 5.0),
+                ("multi_n_only", {"max_tokens": 1000, "n": 20}, 0.50),
+            ):
+                breaches: list[str] = []
+                with MeteringProxy(
+                    upstream_port=up_port,
+                    max_inflight=1,
+                    max_requests=5,
+                    max_cost=max_cost,
+                    on_breach=breaches.append,
+                ) as proxy:
+                    assert proxy.port is not None
+                    c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3.0)
+                    c.request(
+                        "POST",
+                        "/v1/responses",
+                        body=json.dumps(payload),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r = c.getresponse()
+                    r_body = json.loads(r.read().decode("utf-8"))
+                    c.close()
+                    self.assertEqual(r.status, 429, msg=label)
+                    self.assertEqual(r_body["error"], "max_cost_exceeded", msg=label)
+                    self.assertTrue(proxy.breached, msg=label)
+                    self.assertEqual(breaches, ["max_cost_exceeded"], msg=label)
+            self.assertEqual(upstream_hits["count"], 0, "Hostile over-budget payloads must never reach upstream!")
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            up_thread.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
