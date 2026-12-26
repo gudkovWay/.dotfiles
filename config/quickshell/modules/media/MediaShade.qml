@@ -218,6 +218,28 @@ Scope {
         Qt.callLater(root.focusActiveSurface);
     }
 
+    // Always opens (never toggles closed) into the remembered TmusRouter location
+    function resumeShade(tabName) {
+        root.sync();
+        if (tabName && tabName.length > 0) {
+            if (dropLoader.item?.tmusView)
+                dropLoader.item.tmusView.switchRootTab(tabName);
+            else
+                TmusRouter.switchTab(tabName);
+        }
+        root.queue = true;
+        if (!root.dropOpen)
+            root.openShade();
+        Qt.callLater(root.focusActiveSurface);
+    }
+
+    Connections {
+        target: TmusRouter
+        function onOpenShadeRequested(tabName) {
+            root.resumeShade(tabName);
+        }
+    }
+
     function openSearchView() {
         root.sync();
         if (dropLoader.item?.tmusView) {
@@ -379,7 +401,19 @@ Scope {
 
             readonly property var tmusView: tmusViewLoader.item
             readonly property alias keysItem: keys
+            readonly property bool tmusOverlayOpen: !!(tmusView && tmusView.hasTransientOverlay)
             property bool tmusViewLoadedOnce: false
+
+            // Cover + List Stage responsive geometry (Variant 2 — strictly when tmus is active player)
+            readonly property real dropW: drop.width > 0 ? drop.width : (drop.screen?.width ?? 1920)
+            readonly property real dropH: drop.height > 0 ? drop.height : (drop.screen?.height ?? 1080)
+            readonly property bool reducedMotion: Theme.speed <= 0 || Settings.motion === "fade"
+            readonly property bool splitMode: root.queue && root.hasTrack && root.isTmus && dropW >= 1120
+            readonly property real leftColWidth: 320
+            readonly property real stageWidth: Math.min(1200, Math.max(980, dropW - 96))
+            readonly property real stageGap: Math.min(88, Math.max(44, Math.round(stageWidth - leftColWidth - 740)))
+            readonly property real rightColWidth: Math.max(580, stageWidth - leftColWidth - stageGap)
+            readonly property real stageLeft: Math.round((dropW - stageWidth) / 2)
 
             namespace: "mediashade"
             followMotion: true
@@ -456,7 +490,20 @@ Scope {
 
             Rectangle {
                 anchors.fill: parent
-                color: Qt.alpha(Theme.bg, 0.55)
+                color: Qt.alpha(Theme.bg, root.queue ? 0.62 : 0.55)
+                Behavior on color { ColorAnimation { duration: 280; easing.type: Easing.OutCubic } }
+            }
+
+            // Soft readability gradient for frameless Cover + List Stage (preserves vivid cover edges)
+            Rectangle {
+                anchors.fill: parent
+                opacity: root.queue ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: Qt.alpha("#07090e", 0.34) }
+                    GradientStop { position: 0.48; color: Qt.alpha("#07090e", 0.14) }
+                    GradientStop { position: 1.0; color: Qt.alpha("#07090e", 0.42) }
+                }
             }
         }
 
@@ -559,31 +606,48 @@ Scope {
             }
         }
 
-        // Centered in the space below the bar
+        // Living Win+M cover & transport: centered in Now Playing, smoothly glides left in Cover + List Stage
         Column {
             id: main
 
-            anchors.centerIn: parent
-            anchors.verticalCenterOffset: Theme.barHeight / 2
+            readonly property bool compactStage: drop.splitMode
+            readonly property real coverDim: compactStage ? 296 : 340
+            readonly property real barW: compactStage ? 296 : 560
+            property real stageCenterX: compactStage ? (drop.stageLeft + drop.leftColWidth / 2) : (drop.dropW / 2)
+
+            width: compactStage ? drop.leftColWidth : 760
+            x: Math.round(stageCenterX - width / 2)
+            y: Math.max(Theme.barHeight + 20, Math.round((drop.dropH + Theme.barHeight - height) / 2))
+            z: compactStage ? (drop.tmusOverlayOpen ? 2 : 6) : 1
             spacing: 0
             visible: root.hasTrack && opacity > 0
-            enabled: !root.queue
-            opacity: root.queue ? 0 : 1
-            Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            enabled: (!root.queue || compactStage) && !drop.tmusOverlayOpen
+            opacity: (!root.queue || compactStage) ? 1 : 0
+
+            Behavior on stageCenterX {
+                enabled: !drop.reducedMotion
+                NumberAnimation { duration: 300; easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                enabled: !drop.reducedMotion
+                NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+            }
 
             // The cover drops in a beat after the shade lands
             Item {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: 340
-                height: 340
+                width: main.coverDim
+                height: main.coverDim
                 scale: drop.landed && drop.open ? 1 : 0.6
                 opacity: drop.landed && drop.open ? 1 : 0
-                Behavior on scale { NumberAnimation { duration: 560; easing.type: Easing.OutBack; easing.overshoot: 1.8 } }
-                Behavior on opacity { NumberAnimation { duration: 300 } }
+                Behavior on width { enabled: !drop.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                Behavior on height { enabled: !drop.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                Behavior on scale { enabled: !drop.reducedMotion; NumberAnimation { duration: 560; easing.type: Easing.OutBack; easing.overshoot: 1.8 } }
+                Behavior on opacity { enabled: !drop.reducedMotion; NumberAnimation { duration: 300 } }
 
                 RectangularShadow {
                     anchors.fill: parent
-                    radius: 28
+                    radius: main.compactStage ? 24 : 28
                     blur: 72 + 56 * root.glowPulse
                     spread: 4 + 20 * root.glowPulse
                     color: Theme.accent
@@ -601,7 +665,7 @@ Scope {
                 Rectangle {
                     id: coverMask
                     anchors.fill: parent
-                    radius: 28
+                    radius: main.compactStage ? 24 : 28
                     visible: false
                     layer.enabled: true
                 }
@@ -617,17 +681,27 @@ Scope {
                     layer.enabled: root.gray > 0
                     layer.effect: MultiEffect { saturation: -root.gray }
                 }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: main.compactStage ? 24 : 28
+                    color: "transparent"
+                    border.width: main.compactStage ? 1 : 0
+                    border.color: Qt.alpha(Theme.text, 0.14)
+                }
             }
 
-            Item { width: 1; height: 36 }
+            Item { width: 1; height: main.compactStage ? 24 : 36 }
 
             Pop {
                 order: 1
+                maxWidth: main.width
                 Label {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    width: Math.min(implicitWidth, 760)
+                    width: Math.min(implicitWidth, main.width)
+                    horizontalAlignment: Text.AlignHCenter
                     text: root.player?.trackTitle ?? ""
-                    font.pixelSize: 34
+                    font.pixelSize: main.compactStage ? 24 : 34
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
                     color: Theme.text
@@ -638,6 +712,7 @@ Scope {
 
             Pop {
                 order: 1
+                maxWidth: main.width
                 Row {
                     anchors.horizontalCenter: parent.horizontalCenter
                     spacing: 8
@@ -650,7 +725,7 @@ Scope {
                                 ? "#ff7a29"
                                 : Theme.subtext
 
-                        visible: root.isTmus && Tmus.trackProviderTag.length > 0
+                        visible: !main.compactStage && root.isTmus && Tmus.trackProviderTag.length > 0
                         anchors.verticalCenter: parent.verticalCenter
                         width: shadeProvLabel.implicitWidth + 10
                         height: 20
@@ -671,9 +746,10 @@ Scope {
                         id: shadeArtistLabel
                         readonly property bool clickable: root.isTmus && !!(Tmus.track || Tmus.trackId)
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, shadeProvBadge.visible ? 710 : 760)
+                        width: Math.min(implicitWidth, shadeProvBadge.visible ? (main.width - 50) : main.width)
+                        horizontalAlignment: Text.AlignHCenter
                         text: root.player?.trackArtist ?? ""
-                        font.pixelSize: 18
+                        font.pixelSize: main.compactStage ? 15 : 18
                         font.underline: clickable && shadeArtistMouse.containsMouse
                         elide: Text.ElideRight
                         color: clickable && shadeArtistMouse.containsMouse ? Theme.text : Theme.subtext
@@ -691,11 +767,13 @@ Scope {
                 }
             }
 
-            // Current lyric line, crossfading as it changes
+            // Current lyric line, crossfading as it changes (collapses cleanly in split Cover + List Stage)
             Item {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: 760
-                height: 52
+                width: main.width
+                height: main.compactStage ? 22 : 52
+                clip: true
+                Behavior on height { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
                 Label {
                     id: lyricLabel
@@ -705,7 +783,8 @@ Scope {
                     elide: Text.ElideRight
                     font.pixelSize: 20
                     color: Theme.accent
-                    opacity: drop.landed ? 1 : 0
+                    opacity: drop.landed && !main.compactStage ? 1 : 0
+                    visible: !main.compactStage
                     text: root.lyric
 
                     Behavior on text {
@@ -720,8 +799,9 @@ Scope {
 
             Pop {
                 order: 2
-                width: 560
-                height: 40
+                maxWidth: main.barW
+                width: main.barW
+                height: main.compactStage ? 34 : 40
 
                 Item {
                     id: bar
@@ -733,7 +813,7 @@ Scope {
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
-                        height: seekArea.containsMouse || seekArea.pressed ? 8 : 6
+                        height: seekArea.containsMouse || seekArea.pressed ? 8 : (main.compactStage ? 4 : 6)
                         radius: height / 2
                         color: Qt.alpha(Theme.text, 0.15)
                         Behavior on height { NumberAnimation { duration: Theme.anim } }
@@ -795,6 +875,8 @@ Scope {
                                 root.seekTo(fractionAt(mouse.x));
                                 root.seekPreview = -1;
                             }
+                            if (root.queue)
+                                Qt.callLater(root.focusActiveSurface);
                         }
                         onCanceled: root.seekPreview = -1
                         onEnabledChanged: if (!enabled) root.seekPreview = -1
@@ -818,20 +900,20 @@ Scope {
                 }
             }
 
-            Item { width: 1; height: 28 }
+            Item { width: 1; height: main.compactStage ? 18 : 28 }
 
             Row {
                 id: transport
 
                 anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 22
+                spacing: main.compactStage ? 14 : 22
 
                 RoundButton {
                     order: 2
                     anchors.verticalCenter: parent.verticalCenter
-                    diameter: 56
+                    diameter: main.compactStage ? 42 : 56
                     nerd: root.trackLiked ? "\u{f02d1}" : "\u{f02d5}"
-                    iconSize: 24
+                    iconSize: main.compactStage ? 18 : 24
                     on: root.trackLiked
                     enabled: root.canLikeTmus || root.canLikeSpotify
                     tooltip: root.trackLiked ? "Unlike (L)" : "Like (L)"
@@ -840,11 +922,13 @@ Scope {
                             Tmus.toggleLike(Tmus.trackId);
                         else if (root.canLikeSpotify)
                             SpotifyLike.toggle();
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
                     }
                 }
 
                 RoundButton {
                     order: 3
+                    visible: !main.compactStage
                     anchors.verticalCenter: parent.verticalCenter
                     diameter: 56
                     icon: "shuffle"
@@ -858,55 +942,73 @@ Scope {
                 RoundButton {
                     order: 4
                     anchors.verticalCenter: parent.verticalCenter
-                    diameter: 76
+                    diameter: main.compactStage ? 42 : 76
                     icon: "skip_previous"
+                    iconSize: main.compactStage ? 22 : 36
                     enabled: root.player?.canGoPrevious ?? false
                     tooltip: "Previous (←)"
-                    onClicked: root.player.previous()
+                    onClicked: {
+                        root.player.previous();
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
+                    }
                 }
 
                 RoundButton {
                     order: 5
                     anchors.verticalCenter: parent.verticalCenter
-                    diameter: 104
+                    diameter: main.compactStage ? 58 : 104
                     icon: (root.player?.isPlaying ?? false) ? "pause" : "play_arrow"
-                    iconSize: 52
+                    iconSize: main.compactStage ? 30 : 52
                     filled: true
                     enabled: root.player?.canTogglePlaying ?? false
                     tooltip: (root.player?.isPlaying ?? false) ? "Pause (Space)" : "Play (Space)"
-                    onClicked: root.player.togglePlaying()
+                    onClicked: {
+                        root.player.togglePlaying();
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
+                    }
                 }
 
                 RoundButton {
                     order: 6
                     anchors.verticalCenter: parent.verticalCenter
-                    diameter: 76
+                    diameter: main.compactStage ? 42 : 76
                     icon: "skip_next"
+                    iconSize: main.compactStage ? 22 : 36
                     enabled: root.player?.canGoNext ?? false
                     tooltip: "Next (→)"
-                    onClicked: root.player.next()
+                    onClicked: {
+                        root.player.next();
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
+                    }
                 }
 
                 RoundButton {
                     order: 7
                     anchors.verticalCenter: parent.verticalCenter
-                    diameter: 56
+                    diameter: main.compactStage ? 42 : 56
                     icon: root.loopMode === "track" ? "repeat_one" : "repeat"
-                    iconSize: 24
+                    iconSize: main.compactStage ? 19 : 24
                     on: root.loopMode !== "none"
-                    badge: root.loopMode === "track" ? "Track" : (root.loopMode === "queue" ? "Playlist" : "")
+                    badge: !main.compactStage ? (root.loopMode === "track" ? "Track" : (root.loopMode === "queue" ? "Playlist" : "")) : ""
                     enabled: root.canLoop
                     tooltip: root.loopMode === "track"
                         ? "Repeat: Track (M) · click for off"
                         : (root.loopMode === "queue"
                             ? "Repeat: Playlist (M) · click for track, right-click for off"
                             : "Repeat: Off (M) · click for playlist, right-click for track")
-                    onClicked: root.cycleLoop()
-                    onRightClicked: root.setLoopMode(root.loopMode !== "none" ? "none" : "track")
+                    onClicked: {
+                        root.cycleLoop();
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
+                    }
+                    onRightClicked: {
+                        root.setLoopMode(root.loopMode !== "none" ? "none" : "track");
+                        if (root.queue) Qt.callLater(root.focusActiveSurface);
+                    }
                 }
 
                 RoundButton {
                     order: 8
+                    visible: !main.compactStage
                     anchors.verticalCenter: parent.verticalCenter
                     diameter: 56
                     icon: "queue_music"
@@ -1078,14 +1180,21 @@ Scope {
         Loader {
             id: tmusViewLoader
             parent: keys
-            anchors.centerIn: parent
-            anchors.verticalCenterOffset: Theme.barHeight / 2
-            width: Math.min(760, Math.max(540, (drop.width > 0 ? drop.width : (drop.screen?.width ?? 1920)) - 80))
+            width: drop.splitMode ? drop.rightColWidth : Math.min(760, Math.max(540, drop.dropW - 80))
+            x: drop.splitMode ? (drop.stageLeft + drop.leftColWidth + drop.stageGap) : Math.round((drop.dropW - width) / 2)
+            y: Math.max(Theme.barHeight + 24, Math.round((drop.dropH + Theme.barHeight - height) / 2))
             active: root.queue || drop.tmusViewLoadedOnce
             enabled: root.queue && drop.open
             opacity: root.queue ? 1 : 0
             visible: active && (root.queue || opacity > 0)
-            Behavior on opacity { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            Behavior on opacity {
+                enabled: !drop.reducedMotion
+                NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+            }
+            Behavior on x {
+                enabled: !drop.reducedMotion
+                NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+            }
 
             onLoaded: {
                 Qt.callLater(() => {
@@ -1097,6 +1206,8 @@ Scope {
             sourceComponent: Component {
                 TmusView {
                     width: tmusViewLoader.width
+                    maxHeight: Math.max(420, drop.dropH - Theme.barHeight - 64)
+                    hideMiniPlayer: drop.splitMode
                     active: root.queue && drop.open
                     enabled: root.queue && drop.open
                     onCloseRequested: drop.hide()
@@ -1182,9 +1293,10 @@ Scope {
     // Pops in after the shade lands, staggered by order
     component Pop: Item {
         property int order: 0
+        property real maxWidth: 760
 
         anchors.horizontalCenter: parent?.horizontalCenter
-        width: 760
+        width: maxWidth
         height: childrenRect.height
         opacity: root.dropLanded && root.dropOpen ? 1 : 0
         transform: Translate {

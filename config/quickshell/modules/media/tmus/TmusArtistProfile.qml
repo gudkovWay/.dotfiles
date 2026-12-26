@@ -402,19 +402,19 @@ Item {
             }
         }
 
-        // Artist Hero Header
+        // Artist Hero Header (frameless in !compact, card in compact)
         ClippingRectangle {
             id: heroCard
 
             visible: !!root.profile
             width: parent.width
-            height: root.compact ? 94 : 114
-            radius: 12
-            color: Qt.alpha(Theme.surface, 0.92)
+            height: root.compact ? 94 : 108
+            radius: root.compact ? 12 : 0
+            color: root.compact ? Qt.alpha(Theme.surface, 0.92) : "transparent"
 
             Image {
                 anchors.fill: parent
-                visible: root.bannerUrl.length > 0
+                visible: root.compact && root.bannerUrl.length > 0
                 source: Art.local(root.bannerUrl)
                 fillMode: Image.PreserveAspectCrop
                 opacity: status === Image.Ready ? 0.16 : 0
@@ -425,6 +425,7 @@ Item {
             }
 
             Rectangle {
+                visible: root.compact
                 anchors.fill: parent
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
@@ -435,6 +436,7 @@ Item {
             }
 
             Rectangle {
+                visible: root.compact
                 anchors.fill: parent
                 radius: heroCard.radius
                 color: "transparent"
@@ -445,9 +447,9 @@ Item {
             ClippingRectangle {
                 id: heroAvatar
 
-                readonly property int avSize: root.compact ? 56 : 74
+                readonly property int avSize: root.compact ? 56 : 78
 
-                x: root.compact ? 12 : 16
+                x: root.compact ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 width: avSize
                 height: avSize
@@ -487,9 +489,9 @@ Item {
 
             Column {
                 anchors.left: heroAvatar.right
-                anchors.leftMargin: root.compact ? 12 : 16
+                anchors.leftMargin: root.compact ? 12 : 18
                 anchors.right: parent.right
-                anchors.rightMargin: root.compact ? 12 : 16
+                anchors.rightMargin: root.compact ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: root.compact ? 5 : 7
 
@@ -501,7 +503,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.max(0, Math.min(implicitWidth, parent.width - (heroProvBadge.visible ? heroProvBadge.width + 8 : 0)))
                         text: root.profile?.name ?? ""
-                        font.pixelSize: root.compact ? 16 : 20
+                        font.pixelSize: root.compact ? 16 : 26
                         font.weight: Font.DemiBold
                         color: Theme.text
                         elide: Text.ElideRight

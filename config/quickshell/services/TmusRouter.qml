@@ -51,6 +51,19 @@ Singleton {
         return typeof ws.selectedKey === "string" ? ws.selectedKey : "";
     }
     readonly property string currentRouteUrl: _routeUrlFor(activeTab, currentWorkspace)
+    readonly property string resumeLabel: {
+        const top = activeTopFrame;
+        if (top && typeof top.title === "string" && top.title.trim().length > 0)
+            return top.title.trim();
+        const q = activeSearchText.trim();
+        if (q.length > 0)
+            return "Search: " + q;
+        if (activeTab === "foryou")
+            return "For You";
+        if (activeTab === "library")
+            return "Library";
+        return "Queue";
+    }
 
     property bool _dirty: false
     property bool _writing: false
@@ -61,6 +74,11 @@ Singleton {
 
     signal hydrated()
     signal routeChanged(string reason)
+    signal openShadeRequested(string tabName)
+
+    function requestOpenShade(tabName) {
+        openShadeRequested(typeof tabName === "string" ? tabName : "");
+    }
 
     // --- Primitive Sanitization Helpers ---
     function _nonNegNumber(val, fallback) {

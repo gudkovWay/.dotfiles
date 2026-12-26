@@ -32,7 +32,9 @@ Item {
 
     property alias searchText: searchInput.text
     readonly property bool searchActiveFocus: searchInput.activeFocus
-    readonly property bool capsuleVisible: stackDepth === 0 || searchExpanded || searchInput.activeFocus
+    readonly property bool capsuleVisible: root.compact
+        ? (stackDepth === 0 || searchExpanded || searchInput.activeFocus)
+        : (searching || searchExpanded || searchInput.activeFocus)
 
     // Ghost completion suffix shown quietly after typed text
     readonly property string ghostSuffix: {
@@ -116,7 +118,7 @@ Item {
             width: parent.width
             height: 30
 
-            // Left zone: Root segmented toggle [For You | Queue | Library]
+            // Left zone: Frameless underline tabs (!compact) | Segmented pill toggle (compact)
             Rectangle {
                 id: rootTabs
 
@@ -124,18 +126,18 @@ Item {
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 height: 30
-                width: rootTabsRow.implicitWidth + 6
-                radius: 9
-                color: Qt.alpha(Theme.text, 0.06)
-                border.width: 1
-                border.color: Qt.alpha(Theme.text, 0.07)
+                width: rootTabsRow.implicitWidth + (root.compact ? 6 : 0)
+                radius: root.compact ? 9 : 0
+                color: root.compact ? Qt.alpha(Theme.text, 0.06) : "transparent"
+                border.width: root.compact ? 1 : 0
+                border.color: root.compact ? Qt.alpha(Theme.text, 0.07) : "transparent"
                 opacity: root.searching ? 0.60 : 1
                 Behavior on opacity {
                     enabled: !root.reducedMotion
                     NumberAnimation { duration: Theme.anim; easing.type: Easing.OutCubic }
                 }
 
-                // Sliding active pill (InlineFoldDock primitive)
+                // Sliding active pill (compact) OR glowing accent underline (frameless !compact)
                 Rectangle {
                     id: tabIndicator
 
@@ -143,14 +145,16 @@ Item {
                         ? forYouTabBtn
                         : (root.activeRootTab === "library" ? libTabBtn : queueTabBtn)
 
-                    x: activeBtn.x + 3
-                    y: 3
+                    x: activeBtn.x + (root.compact ? 3 : 0)
+                    y: root.compact ? 3 : (parent.height - 2)
                     width: activeBtn.width
-                    height: parent.height - 6
-                    radius: 6
-                    color: root.searching ? Qt.alpha(Theme.text, 0.08) : Qt.alpha(Theme.surface, 0.96)
-                    border.width: 1
-                    border.color: root.searching ? "transparent" : Qt.alpha(Theme.accent, 0.34)
+                    height: root.compact ? (parent.height - 6) : 2
+                    radius: root.compact ? 6 : 1
+                    color: root.compact
+                        ? (root.searching ? Qt.alpha(Theme.text, 0.08) : Qt.alpha(Theme.surface, 0.96))
+                        : (root.searching ? "transparent" : Theme.accent)
+                    border.width: root.compact ? 1 : 0
+                    border.color: root.compact ? (root.searching ? "transparent" : Qt.alpha(Theme.accent, 0.34)) : "transparent"
 
                     Behavior on x {
                         enabled: !root.reducedMotion
@@ -173,15 +177,15 @@ Item {
                 Row {
                     id: rootTabsRow
 
-                    x: 3
+                    x: root.compact ? 3 : 0
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: root.compact ? 2 : 22
 
                     Item {
                         id: forYouTabBtn
                         readonly property bool active: !root.searching && root.activeRootTab === "foryou"
-                        width: forYouRow.implicitWidth + (root.compact ? 12 : 16)
-                        height: 24
+                        width: forYouRow.implicitWidth + (root.compact ? 12 : 2)
+                        height: 28
 
                         Row {
                             id: forYouRow
@@ -189,6 +193,7 @@ Item {
                             spacing: 5
 
                             Icon {
+                                visible: root.compact
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "auto_awesome"
                                 font.pixelSize: 14
@@ -200,9 +205,9 @@ Item {
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: root.compact ? "Mix" : "For You"
-                                font.pixelSize: 12
+                                font.pixelSize: root.compact ? 12 : 14
                                 font.weight: forYouTabBtn.active ? Font.DemiBold : Font.Medium
-                                color: forYouTabBtn.active ? Theme.text : (forYouMouse.containsMouse ? Theme.text : Theme.subtext)
+                                color: forYouTabBtn.active ? Theme.text : (forYouMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.64))
                                 Behavior on color { ColorAnimation { duration: 140 } }
                             }
                         }
@@ -222,8 +227,8 @@ Item {
                     Item {
                         id: queueTabBtn
                         readonly property bool active: !root.searching && root.activeRootTab === "queue"
-                        width: queueRow.implicitWidth + (root.compact ? 12 : 16)
-                        height: 24
+                        width: queueRow.implicitWidth + (root.compact ? 12 : 2)
+                        height: 28
 
                         Row {
                             id: queueRow
@@ -231,6 +236,7 @@ Item {
                             spacing: 5
 
                             Icon {
+                                visible: root.compact
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "queue_music"
                                 font.pixelSize: 14
@@ -242,9 +248,9 @@ Item {
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "Queue"
-                                font.pixelSize: 12
+                                font.pixelSize: root.compact ? 12 : 14
                                 font.weight: queueTabBtn.active ? Font.DemiBold : Font.Medium
-                                color: queueTabBtn.active ? Theme.text : (queueMouse.containsMouse ? Theme.text : Theme.subtext)
+                                color: queueTabBtn.active ? Theme.text : (queueMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.64))
                                 Behavior on color { ColorAnimation { duration: 140 } }
                             }
                         }
@@ -264,8 +270,8 @@ Item {
                     Item {
                         id: libTabBtn
                         readonly property bool active: !root.searching && root.activeRootTab === "library"
-                        width: libRow.implicitWidth + (root.compact ? 12 : 16)
-                        height: 24
+                        width: libRow.implicitWidth + (root.compact ? 12 : 2)
+                        height: 28
 
                         Row {
                             id: libRow
@@ -273,6 +279,7 @@ Item {
                             spacing: 5
 
                             Icon {
+                                visible: root.compact
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "favorite"
                                 font.pixelSize: 14
@@ -284,9 +291,9 @@ Item {
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: root.compact ? "Lib" : "Library"
-                                font.pixelSize: 12
+                                font.pixelSize: root.compact ? 12 : 14
                                 font.weight: libTabBtn.active ? Font.DemiBold : Font.Medium
-                                color: libTabBtn.active ? Theme.text : (libMouse.containsMouse ? Theme.text : Theme.subtext)
+                                color: libTabBtn.active ? Theme.text : (libMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.64))
                                 Behavior on color { ColorAnimation { duration: 140 } }
                             }
                         }
@@ -534,14 +541,14 @@ Item {
                     onClicked: root.newPlaylistClicked()
                 }
 
-                // Segmented Source Switcher (ALL | YTM | SC) — full mode
+                // Quiet frameless Source Switcher (ALL | YTM | SC) — full mode
                 Rectangle {
                     id: sourceGroup
 
                     readonly property var options: [
                         { id: "", label: "ALL", accent: Theme.text },
-                        { id: "ytmusic", label: "YTM", accent: "#ff5c5c" },
-                        { id: "soundcloud", label: "SC", accent: "#ff8533" }
+                        { id: "ytmusic", label: "YTM", accent: "#ff7d7d" },
+                        { id: "soundcloud", label: "SC", accent: "#ff9b54" }
                     ]
                     readonly property int activeIdx: root.source === "ytmusic" ? 1 : root.source === "soundcloud" ? 2 : 0
 
@@ -550,15 +557,13 @@ Item {
                     height: 28
                     width: sourceRow.implicitWidth + 4
                     radius: 8
-                    color: Qt.alpha(Theme.text, 0.06)
-                    border.width: 1
-                    border.color: Qt.alpha(Theme.text, 0.07)
+                    color: "transparent"
 
                     Row {
                         id: sourceRow
                         x: 2
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 2
+                        spacing: 4
 
                         Repeater {
                             model: sourceGroup.options
@@ -570,13 +575,13 @@ Item {
 
                                 height: 24
                                 width: srcText.implicitWidth + 12
-                                radius: 6
+                                radius: 7
                                 color: selected
-                                    ? Qt.alpha(Theme.bg, 0.88)
+                                    ? Qt.alpha(modelData.accent, modelData.id === "" ? 0.14 : 0.16)
                                     : (srcMouse.containsMouse ? Qt.alpha(Theme.text, 0.08) : "transparent")
                                 border.width: selected ? 1 : 0
                                 border.color: selected
-                                    ? Qt.alpha(modelData.accent, modelData.id === "" ? 0.25 : 0.45)
+                                    ? Qt.alpha(modelData.accent, modelData.id === "" ? 0.24 : 0.40)
                                     : "transparent"
                                 Behavior on color { ColorAnimation { duration: 140 } }
 
@@ -584,11 +589,11 @@ Item {
                                     id: srcText
                                     anchors.centerIn: parent
                                     text: modelData.label
-                                    font.pixelSize: 10
+                                    font.pixelSize: 11
                                     font.weight: selected ? Font.DemiBold : Font.Medium
                                     color: selected
                                         ? modelData.accent
-                                        : (srcMouse.containsMouse ? Theme.text : Theme.subtext)
+                                        : (srcMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.56))
                                 }
 
                                 MouseArea {
@@ -719,13 +724,60 @@ Item {
                     }
                 }
 
-                // InlineFoldDock collapsed Search toggle icon on pushed views (+48px vertical room!)
-                TmusIconButton {
-                    visible: root.stackDepth > 0 && !root.capsuleVisible
+                // Quiet collapsed Search trigger whenever search capsule is hidden (root OR pushed views!)
+                Rectangle {
+                    visible: !root.capsuleVisible && !root.compact
                     anchors.verticalCenter: parent.verticalCenter
-                    size: root.compact ? 24 : 28
-                    cornerRadius: root.compact ? 6 : 8
-                    iconSize: root.compact ? 14 : 15
+                    height: 28
+                    width: searchHintRow.implicitWidth + 14
+                    radius: 8
+                    color: Qt.alpha(Theme.text, searchTrigMouse.containsMouse ? 0.12 : 0.05)
+                    border.width: 1
+                    border.color: Qt.alpha(Theme.text, searchTrigMouse.containsMouse ? 0.16 : 0.07)
+                    Behavior on color { ColorAnimation { duration: 140 } }
+
+                    Row {
+                        id: searchHintRow
+                        anchors.centerIn: parent
+                        spacing: 5
+
+                        Icon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "search"
+                            font.pixelSize: 15
+                            color: searchTrigMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.68)
+                        }
+
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "/"
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                            color: searchTrigMouse.containsMouse ? Theme.text : Qt.alpha(Theme.text, 0.54)
+                        }
+                    }
+
+                    MouseArea {
+                        id: searchTrigMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        QQC.ToolTip.visible: containsMouse
+                        QQC.ToolTip.delay: 450
+                        QQC.ToolTip.text: "Search (/)"
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.expandSearchClicked();
+                        }
+                    }
+                }
+
+                TmusIconButton {
+                    visible: root.compact && root.stackDepth > 0 && !root.capsuleVisible
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: 24
+                    cornerRadius: 6
+                    iconSize: 14
                     icon: "search"
                     active: false
                     reducedMotion: root.reducedMotion
@@ -775,11 +827,13 @@ Item {
                 width: parent.width
                 height: root.compact ? 36 : 40
                 radius: 12
-                color: Qt.alpha(Theme.surface, searchInput.activeFocus ? 0.98 : 0.86)
+                color: root.compact
+                    ? Qt.alpha(Theme.surface, searchInput.activeFocus ? 0.98 : 0.86)
+                    : Qt.alpha(Theme.bg, searchInput.activeFocus ? 0.58 : 0.42)
                 border.width: 1
                 border.color: searchInput.activeFocus
                     ? Qt.alpha(Theme.accent, 0.68)
-                    : Qt.alpha(Theme.text, capsuleHover.hovered ? 0.14 : 0.08)
+                    : Qt.alpha(Theme.text, capsuleHover.hovered ? 0.18 : 0.11)
 
                 Behavior on border.color { ColorAnimation { duration: 160 } }
                 Behavior on color { ColorAnimation { duration: 160 } }
@@ -826,6 +880,8 @@ Item {
                     onActiveFocusChanged: {
                         if (activeFocus)
                             root.searchFocusEntered();
+                        else if (text.trim().length === 0)
+                            root.searchExpanded = false;
                     }
 
                     Keys.onPressed: event => {

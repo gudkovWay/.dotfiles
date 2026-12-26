@@ -21,14 +21,28 @@ Item {
     property bool active: false
     property bool compact: false
     property bool persistSession: !compact
+    property bool hideMiniPlayer: false
+    property real maxHeight: 0
     signal back
     signal closeRequested
     signal typing
 
     // Exposed to MediaPopout & MediaShade
     readonly property bool inSearchMode: header.searchActiveFocus || localFilterInput.activeFocus || playlistPicker.open
+    readonly property bool hasTransientOverlay: contextMenu.open || playlistPicker.open
     readonly property bool hasKeyboardFocus: root.activeFocus || header.searchActiveFocus || localFilterInput.activeFocus || playlistPicker.open
     readonly property bool reducedMotion: Theme.speed <= 0 || Settings.motion === "fade"
+    readonly property bool suggestMatchesInput: {
+        if (!header.searchActiveFocus)
+            return false;
+        const cur = header.searchText.trim().toLowerCase();
+        const sq = (Tmus.suggestQuery || "").trim().toLowerCase();
+        if (cur.length < 2 || sq.length < 2)
+            return false;
+        if ((Tmus.suggestSource || "") !== (Tmus.source || ""))
+            return false;
+        return cur === sq;
+    }
 
     readonly property bool typingActive: active && inSearchMode
     onTypingActiveChanged: Sfx.typingIn("tmus", typingActive)
@@ -197,17 +211,23 @@ Item {
         if (playingDisplayIndex < 0 || !canJumpPlaying || rootList.height <= 0)
             return false;
         const top = rootList.scrollOffset;
-        const step = rowHeight + 2;
+        const step = rowHeight + rowSpacing;
         const rowTop = playingDisplayIndex * step;
         const rowBottom = rowTop + rowHeight;
         return rowTop >= top - 2 && rowBottom <= top + rootList.height + 2;
     }
 
     // Dimensions
-    readonly property int rowHeight: compact ? 46 : 52
+    readonly property int rowHeight: compact ? 46 : 58
+    readonly property int rowSpacing: compact ? 2 : 4
     readonly property int visibleRows: compact ? 5 : 7
     readonly property int numberWidth: Math.max(22, String(Math.max(1, rawRootRows ? rawRootRows.length : 1)).length * 9 + 4)
-    readonly property real baseListHeight: (rowHeight + 2) * visibleRows
+    readonly property real baseListHeight: {
+        const ideal = (rowHeight + rowSpacing) * visibleRows;
+        if (!compact && maxHeight > 0)
+            return Math.min(ideal, Math.max((rowHeight + rowSpacing) * 3, maxHeight - 140));
+        return ideal;
+    }
 
     // Mouse hover vs keyboard lock
     property bool mouseActive: false
@@ -1494,7 +1514,7 @@ Item {
                 if (searching) {
                     const allEmpty = searchTracks.length === 0 && searchArtists.length === 0
                         && searchAlbums.length === 0 && searchPlaylists.length === 0;
-                    if ((Tmus.query !== query || allEmpty) && !Tmus.searchLoading)
+                    if (Tmus.query !== query || (allEmpty && !Tmus.searchLoading))
                         Tmus.search(query);
                 } else if (rootTab === "foryou") {
                     if (forYouSubTab === 1) {
@@ -3460,31 +3480,21 @@ Item {
         }
     }
 
-    // --- Visual Surface: Framed Obsidian Glass Card (!compact) | Flush (compact) ---
+    // --- Visual Surface: Frameless over MediaShade backdrop (!compact) | Flush (compact) ---
     Item {
         id: outerCard
 
         width: parent.width
-        implicitHeight: mainCol.implicitHeight + (root.compact ? 0 : 24)
-
-        RectangularShadow {
-            visible: !root.compact
-            anchors.fill: cardSurface
-            radius: cardSurface.radius
-            blur: 48
-            spread: 2
-            color: "#000000"
-            opacity: 0.36
-        }
+        implicitHeight: mainCol.implicitHeight
 
         Rectangle {
             id: cardSurface
 
             anchors.fill: parent
-            radius: root.compact ? 0 : (Theme.radius + 8)
-            color: root.compact ? "transparent" : Qt.alpha(Theme.bg, 0.88)
-            border.width: root.compact ? 0 : 1
-            border.color: root.compact ? "transparent" : Qt.alpha(Theme.text, 0.10)
+            radius: 0
+            color: "transparent"
+            border.width: 0
+            border.color: "transparent"
 
             // Absorb clicks on gaps/padding/header/footer so DropShade NEVER closes accidentally
             MouseArea {
@@ -3526,10 +3536,10 @@ Item {
             Column {
                 id: mainCol
 
-                x: root.compact ? 0 : 14
-                y: root.compact ? 0 : 12
-                width: parent.width - (root.compact ? 0 : 28)
-                spacing: root.compact ? 8 : 9
+                x: 0
+                y: 0
+                width: parent.width
+                spacing: root.compact ? 8 : 12
 
                 // 1. Header: [For You | Queue | Library] OR Breadcrumbs + Source / Queue Toolbar + Collapsible Search Capsule
                 TmusHeader {
@@ -3555,7 +3565,7 @@ Item {
                     canJumpPlaying: root.canJumpPlaying
                     playingInView: root.playingInView
                     countText: root.countText
-                    ghostSuggestion: (Tmus.suggestQueries && Tmus.suggestQueries.length > 0) ? String(Tmus.suggestQueries[0]) : ""
+                    ghostSuggestion: (root.suggestMatchesInput && Tmus.suggestQueries && Tmus.suggestQueries.length > 0) ? String(Tmus.suggestQueries[0]) : ""
                     placeholderText: "Search tracks, artists, albums…  ( / )"
 
                     onRootTabSelected: tabName => root.switchRootTab(tabName)
@@ -4000,13 +4010,130 @@ Item {
                             easing.type: Easing.OutCubic
                         }
 
-                        // ROOT STAGE: Hoisted Search Launchpad (works across For You, Queue, Library!) + Active Root Tab
+                        // ROOT STAGE: Frameless Heading + Launchpad / Live Suggest Strip + Active Root Tab
                         Column {
                             id: rootStageCol
 
                             visible: root.activeViewType === "root"
                             width: parent.width
-                            spacing: root.compact ? 6 : 8
+                            spacing: root.compact ? 6 : 10
+
+                            // Frameless Editorial Heading (!compact root browsing: Library / Queue / For You)
+                            Column {
+                                id: rootHeading
+                                visible: !root.compact && !root.searching && root.stackDepth === 0 && !launchpad.visible
+                                width: parent.width
+                                spacing: 3
+
+                                Label {
+                                    width: parent.width
+                                    text: root.rootTab === "library"
+                                        ? "Library"
+                                        : (root.rootTab === "foryou" ? "For You" : "Queue")
+                                    font.pixelSize: 28
+                                    font.weight: Font.DemiBold
+                                    color: Theme.text
+                                    elide: Text.ElideRight
+                                }
+
+                                Label {
+                                    width: parent.width
+                                    text: {
+                                        if (root.rootTab === "library") {
+                                            const n = Tmus.library ? Tmus.library.length : 0;
+                                            return n > 0 ? (n + (n === 1 ? " playlist" : " playlists")) : "Your playlists";
+                                        }
+                                        if (root.rootTab === "queue") {
+                                            const n = Tmus.queue ? Tmus.queue.length : 0;
+                                            if (n <= 0) return "Queue is empty";
+                                            return Tmus.queueIndex >= 0
+                                                ? ("Track " + (Tmus.queueIndex + 1) + " of " + n)
+                                                : (n + (n === 1 ? " track" : " tracks"));
+                                        }
+                                        const src = Tmus.source === "ytmusic" ? "YouTube Music" : (Tmus.source === "soundcloud" ? "SoundCloud" : "YTM + SoundCloud");
+                                        return "Taste mix & discovery · " + src;
+                                    }
+                                    font.pixelSize: 13
+                                    color: Qt.alpha(Theme.text, 0.64)
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            // Live Search Suggestions Strip (Tmus.suggestItems + suggestQueries, guarded by query+source match)
+                            TmusSuggestStrip {
+                                id: suggestStrip
+
+                                visible: root.suggestMatchesInput && root.stackDepth === 0 && hasContent
+                                width: parent.width
+                                items: Tmus.suggestItems ?? []
+                                queries: Tmus.suggestQueries ?? []
+                                currentQuery: header.searchText
+                                compact: root.compact
+                                reducedMotion: root.reducedMotion
+
+                                onArtistClicked: art => {
+                                    root.pendingQuickPlayFirst = false;
+                                    searchDebounce.stop();
+                                    suggestDebounce.stop();
+                                    if (typeof Tmus.cancelPendingSearch === "function") Tmus.cancelPendingSearch();
+                                    const target = root.extractArtistSummary(art);
+                                    if (target) {
+                                        header.blurSearch();
+                                        root.pushArtist(target.provider, target.artistId, target.name, false, false);
+                                    }
+                                }
+                                onTrackClicked: tr => {
+                                    root.pendingQuickPlayFirst = false;
+                                    searchDebounce.stop();
+                                    suggestDebounce.stop();
+                                    const q = header.searchText.trim();
+                                    header.blurSearch();
+                                    // Keep search results synced to typed query while starting instant radio from hit track
+                                    if (q.length > 0 && q !== (Tmus.query ?? "")) {
+                                        root.lastSearchedQuery = q;
+                                        Tmus.search(q);
+                                        root.persistSessionState(false, { recordReason: "searchCommit" });
+                                    }
+                                    root.triggerRadioForTrack(tr);
+                                    root.forceActiveFocus();
+                                }
+                                onReleaseClicked: rel => {
+                                    root.pendingQuickPlayFirst = false;
+                                    searchDebounce.stop();
+                                    suggestDebounce.stop();
+                                    if (typeof Tmus.cancelPendingSearch === "function") Tmus.cancelPendingSearch();
+                                    header.blurSearch();
+                                    root.pushRelease(rel, "");
+                                }
+                                onPlaylistClicked: pl => {
+                                    root.pendingQuickPlayFirst = false;
+                                    searchDebounce.stop();
+                                    suggestDebounce.stop();
+                                    if (typeof Tmus.cancelPendingSearch === "function") Tmus.cancelPendingSearch();
+                                    header.blurSearch();
+                                    root.pushPlaylist(pl);
+                                }
+                                onQueryClicked: q => {
+                                    root.pendingQuickPlayFirst = false;
+                                    searchDebounce.stop();
+                                    suggestDebounce.stop();
+                                    root._navTransaction = true;
+                                    try {
+                                        root.searchScope = "all";
+                                        root.rootCursor = 0;
+                                        root.rootSelectedKey = "";
+                                        root.artistStripCursor = 0;
+                                        root.pendingSearchInitialZone = true;
+                                        root.lastSearchedQuery = q;
+                                        header.searchText = q;
+                                    } finally {
+                                        root._navTransaction = false;
+                                    }
+                                    Tmus.search(q);
+                                    root.persistSessionState(false, { recordReason: "searchCommit" });
+                                    root.forceActiveFocus();
+                                }
+                            }
 
                             // Empty-Search Launchpad (shown when typing focus is active or launchpad keyboard-nav active & query empty)
                             TmusSearchLaunchpad {
@@ -4113,7 +4240,7 @@ Item {
                                 playingTrackId: Tmus.trackId ?? ""
                                 isPlayingAudio: Tmus.playing
                                 ratingsVersion: Tmus.ratingsVersion
-                                listHeight: Math.max((root.rowHeight + 2) * (root.compact ? 3 : 4), root.baseListHeight - 32 - (launchpad.visible ? launchpad.implicitHeight + 8 : 0))
+                                listHeight: Math.max((root.rowHeight + root.rowSpacing) * (root.compact ? 3 : 4), root.baseListHeight - 32 - (rootHeading.visible ? rootHeading.implicitHeight + 10 : 0) - (launchpad.visible ? launchpad.implicitHeight + 8 : 0))
 
                                 onSubTabSelected: tab => {
                                     root.setForYouSubTab(tab);
@@ -4343,10 +4470,12 @@ Item {
                                 readonly property bool isGridScope: root.searching && (root.searchScope === "artists" || root.searchScope === "albums")
                                 readonly property real targetHeight: {
                                     let h = root.baseListHeight;
+                                    if (rootHeading.visible) h -= rootHeading.implicitHeight + 10;
+                                    if (suggestStrip.visible) h -= suggestStrip.implicitHeight + 10;
                                     if (launchpad.visible) h -= launchpad.implicitHeight + 10;
                                     if (scopeBar.visible) h -= 30;
                                     if (artistStrip.visible) h -= artistStrip.implicitHeight + 24;
-                                    return Math.max((root.rowHeight + 2) * (root.compact ? 3 : 4), h);
+                                    return Math.max((root.rowHeight + root.rowSpacing) * (root.compact ? 2 : 3), h);
                                 }
 
                                 width: parent.width
@@ -4694,8 +4823,8 @@ Item {
                                         if (!root.active || !visible || height <= 0 || count <= 0 || count !== tracks.length || contentHeight <= 0)
                                             return;
                                         if (pendingIndex < 0 && pendingOffset < 0) return;
-                                        const step = root.rowHeight + 2;
-                                        const estContentH = Math.max(0, count * step - 2);
+                                        const step = root.rowHeight + root.rowSpacing;
+                                        const estContentH = Math.max(0, count * step - root.rowSpacing);
                                         if (pendingIndex < 0 && pendingOffset > 0) {
                                             const neededH = Math.min(estContentH, pendingOffset + height);
                                             if ((contentHeight <= height && estContentH > height) || contentHeight + 4 < neededH)
@@ -4722,7 +4851,7 @@ Item {
                                     anchors.rightMargin: 8
                                     visible: !rootListWrap.isGridScope && tracks.length > 0
                                     clip: true
-                                    spacing: 2
+                                    spacing: root.rowSpacing
                                     model: !rootListWrap.isGridScope ? tracks.length : 0
                                     boundsBehavior: Flickable.StopAtBounds
                                     onTracksChanged: if (root.active) scheduleRestore()
@@ -5134,11 +5263,11 @@ Item {
                     }
                 }
 
-                // 3. Sleek 40px Mini Now-Playing Strip (MediaShade !compact only)
+                // 3. Sleek 40px Mini Now-Playing Strip (narrow MediaShade fallback only; hidden in Cover + List Stage)
                 TmusMiniPlayer {
                     id: miniPlayer
 
-                    visible: !root.compact && !!Tmus.track && !!(Tmus.track.title)
+                    visible: !root.compact && !root.hideMiniPlayer && !!Tmus.track && !!(Tmus.track.title)
                     width: parent.width
                     active: root.active
                     reducedMotion: root.reducedMotion

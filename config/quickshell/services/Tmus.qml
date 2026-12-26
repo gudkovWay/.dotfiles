@@ -59,6 +59,8 @@ Singleton {
     // Автодополнение поиска (tmus suggest)
     property var suggestQueries: []
     property var suggestItems: []
+    property string suggestQuery: ""
+    property string suggestSource: ""
 
     // Раздельные флаги загрузки и ошибок по поверхностям
     property bool searchLoading: false
@@ -1683,6 +1685,12 @@ Singleton {
     // --- поиск (поколения, отмена устаревших запросов, разделение artists/tracks/albums/playlists) ---
     property int searchGen: 0
 
+    function cancelPendingSearch() {
+        root.searchGen++;
+        root.cancelSlot("search");
+        root.searchLoading = false;
+    }
+
     function clearSearch() {
         root.searchGen++;
         root.cancelSlot("search");
@@ -1697,6 +1705,8 @@ Singleton {
         root.results = [];
         root.suggestQueries = [];
         root.suggestItems = [];
+        root.suggestQuery = "";
+        root.suggestSource = "";
         root.searchLoading = false;
         root.searchError = "";
     }
@@ -1837,6 +1847,8 @@ Singleton {
             root.cancelSlot("suggest");
             root.suggestQueries = [];
             root.suggestItems = [];
+            root.suggestQuery = "";
+            root.suggestSource = "";
             return;
         }
         const gen = ++root.suggestGen;
@@ -1851,9 +1863,13 @@ Singleton {
                 if (Array.isArray(v)) {
                     root.suggestQueries = v.map(x => String(x ?? "")).filter(x => x.length > 0);
                     root.suggestItems = [];
+                    root.suggestQuery = trimmed;
+                    root.suggestSource = src;
                 } else if (v && typeof v === "object") {
                     root.suggestQueries = Array.isArray(v.queries) ? v.queries : [];
                     root.suggestItems = Array.isArray(v.items) ? v.items : [];
+                    root.suggestQuery = trimmed;
+                    root.suggestSource = src;
                 }
             } catch (e) {}
         }, 10000);

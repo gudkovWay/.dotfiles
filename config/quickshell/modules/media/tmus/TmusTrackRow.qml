@@ -155,21 +155,22 @@ Item {
         onTapped: eventPoint => root.contextMenuRequested(eventPoint.position.x, eventPoint.position.y)
     }
 
-    // 5-state background surface: idle | hover-only (light neutral) | selected (accent) | playing | playing+selected
+    // Frameless PowerMenu single luminous focus gesture:
+    // idle & hover stay borderless (zero competing box); ONLY selected carries the luminous accent surface + rim!
     Rectangle {
         id: bg
 
         anchors.fill: parent
-        radius: 10
+        radius: root.compact ? 10 : 14
         color: root.playing
-            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.20 : (root.isHovered ? 0.14 : 0.09)))
+            ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.28 : (root.selected ? 0.19 : (root.compact ? (root.isHovered ? 0.14 : 0.09) : 0.06)))
             : (root.selected
-                ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.18 : 0.11)
-                : Qt.alpha(Theme.text, rowMouse.pressed ? 0.09 : (root.isHovered ? 0.03 : 0.0)))
+                ? Qt.alpha(Theme.accent, rowMouse.pressed ? 0.22 : (root.compact ? 0.12 : 0.14))
+                : Qt.alpha(Theme.text, rowMouse.pressed ? 0.09 : (root.compact && root.isHovered ? 0.03 : 0.0)))
         border.width: root.selected ? 1 : 0
         border.color: root.playing
-            ? Qt.alpha(Theme.accent, 0.48)
-            : Qt.alpha(Theme.accent, 0.30)
+            ? Qt.alpha(Theme.accent, 0.58)
+            : Qt.alpha(Theme.accent, root.compact ? 0.34 : 0.50)
 
         Behavior on color {
             enabled: !root.reducedMotion
@@ -181,8 +182,9 @@ Item {
         }
     }
 
-    // Crisp left accent rail for keyboard-selected row
+    // Left accent rail kept in compact mode; frameless MediaShade uses the full luminous rim instead
     Rectangle {
+        visible: root.compact
         x: 3
         width: 3
         height: 22
@@ -305,15 +307,15 @@ Item {
     ClippingRectangle {
         id: art
 
-        readonly property int artSize: root.compact ? 34 : 38
+        readonly property int artSize: root.compact ? 34 : 42
 
         anchors.left: indexSlot.right
-        anchors.leftMargin: 8
+        anchors.leftMargin: root.compact ? 8 : 10
         anchors.verticalCenter: parent.verticalCenter
         width: artSize
         height: artSize
-        radius: 6
-        color: Theme.surface
+        radius: root.compact ? 6 : 9
+        color: Qt.alpha(Theme.surface, 0.65)
 
         Rectangle {
             anchors.fill: parent
@@ -368,18 +370,20 @@ Item {
     // Title + Provider/Repost badge + Clickable Artist(s) + Stats/Reason suffix
     Column {
         anchors.left: art.right
-        anchors.leftMargin: 11
+        anchors.leftMargin: root.compact ? 11 : 14
         anchors.right: rightCluster.left
-        anchors.rightMargin: 8
+        anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 2
+        spacing: root.compact ? 2 : 3
 
         Label {
             width: parent.width
             text: root.titleText
-            font.pixelSize: root.compact ? 13 : 14
-            font.weight: root.playing ? Font.DemiBold : Font.Medium
-            color: root.playing ? Theme.accent : Theme.text
+            font.pixelSize: root.compact ? 13 : 15
+            font.weight: (root.playing || root.selected) ? Font.DemiBold : Font.Medium
+            color: root.playing
+                ? Theme.accent
+                : ((root.selected || root.isHovered) ? "#ffffff" : Qt.alpha(Theme.text, 0.94))
             elide: Text.ElideRight
         }
 
@@ -409,26 +413,26 @@ Item {
                 color: root.badgeGlyphColor
             }
 
-            // Contrast-backed micro provider badge
+            // Quiet inline provider tag (!compact) | bordered pill (compact)
             Rectangle {
                 id: provBadge
 
                 visible: root.showProviderBadge && root.providerTag.length > 0
                 anchors.verticalCenter: parent.verticalCenter
-                width: badgeLabel.implicitWidth + 8
+                width: root.compact ? (badgeLabel.implicitWidth + 8) : badgeLabel.implicitWidth
                 height: 15
-                radius: 4
-                color: Qt.alpha(Theme.bg, 0.82)
-                border.width: 1
-                border.color: Qt.alpha(root.providerColor, root.providerId === "local" ? 0.22 : 0.42)
+                radius: root.compact ? 4 : 0
+                color: root.compact ? Qt.alpha(Theme.bg, 0.82) : "transparent"
+                border.width: root.compact ? 1 : 0
+                border.color: root.compact ? Qt.alpha(root.providerColor, root.providerId === "local" ? 0.22 : 0.42) : "transparent"
 
                 Label {
                     id: badgeLabel
                     anchors.centerIn: parent
                     text: root.providerTag
-                    font.pixelSize: 9
+                    font.pixelSize: root.compact ? 9 : 11
                     font.weight: Font.DemiBold
-                    color: root.providerColor
+                    color: root.compact ? root.providerColor : Qt.alpha(root.providerColor, 0.86)
                 }
             }
 

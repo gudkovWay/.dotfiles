@@ -23,9 +23,11 @@ Item {
     }
 
     visible: shown && (visibleHints.length > 0 || statusNote.length > 0)
-    implicitHeight: visible ? 30 : 0
+    implicitHeight: visible ? 28 : 0
+    opacity: root.compact ? 1 : 0.78
 
     Rectangle {
+        visible: root.compact
         anchors.top: parent.top
         width: parent.width
         height: 1

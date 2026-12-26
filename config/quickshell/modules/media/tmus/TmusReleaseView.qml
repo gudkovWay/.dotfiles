@@ -274,8 +274,8 @@ Item {
         }
         if (releaseList.height <= 0 || releaseList.contentHeight <= 0)
             return;
-        const rowStep = (root.compact ? 46 : 52) + 2;
-        const estContentH = Math.max(0, releaseList.count * rowStep - 2);
+        const rowStep = (root.compact ? 46 : 58) + (root.compact ? 2 : 4);
+        const estContentH = Math.max(0, releaseList.count * rowStep - (root.compact ? 2 : 4));
         const targetH = pendingScrollOffset + releaseList.height;
         const neededLoadedH = pendingScrollOffset > 0
             ? Math.min(estContentH, targetH)
@@ -345,19 +345,19 @@ Item {
         width: parent.width
         spacing: root.compact ? 8 : 10
 
-        // Redesigned Ambient Release / Playlist Hero Card
+        // Frameless Release / Playlist Header (!compact) | Ambient Hero Card (compact)
         ClippingRectangle {
             id: relHeroCard
 
             width: parent.width
-            height: root.compact ? 94 : 114
-            radius: 12
-            color: Qt.alpha(Theme.surface, 0.92)
+            height: root.compact ? 94 : 108
+            radius: root.compact ? 12 : 0
+            color: root.compact ? Qt.alpha(Theme.surface, 0.92) : "transparent"
 
-            // Subtle cover texture wash
+            // Subtle cover texture wash (compact only)
             Image {
                 anchors.fill: parent
-                visible: root.backdropUrl.length > 0
+                visible: root.compact && root.backdropUrl.length > 0
                 source: Art.local(root.backdropUrl)
                 fillMode: Image.PreserveAspectCrop
                 opacity: status === Image.Ready ? 0.14 : 0
@@ -367,8 +367,9 @@ Item {
                 }
             }
 
-            // Diagonal ambient gradient wash
+            // Diagonal ambient gradient wash (compact only)
             Rectangle {
+                visible: root.compact
                 anchors.fill: parent
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
@@ -378,8 +379,9 @@ Item {
                 }
             }
 
-            // Explicit relHeroCard.radius optical hairline
+            // Explicit relHeroCard.radius optical hairline (compact only)
             Rectangle {
+                visible: root.compact
                 anchors.fill: parent
                 radius: relHeroCard.radius
                 color: "transparent"
@@ -387,18 +389,18 @@ Item {
                 border.color: Qt.alpha(Theme.text, 0.10)
             }
 
-            // Smart 74x74 Cover Tile (Cover | 2x2 Mosaic | Fallback Gradient Icon while loading/failed)
+            // Smart Cover Tile (Cover | 2x2 Mosaic | Fallback Gradient Icon while loading/failed)
             ClippingRectangle {
                 id: relCover
 
-                readonly property int sz: root.compact ? 56 : 74
+                readonly property int sz: root.compact ? 56 : 78
                 readonly property bool mosaicMode: root.artUrl.length === 0 && root.mosaicUrls.length >= 2
 
-                x: root.compact ? 12 : 16
+                x: root.compact ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 width: sz
                 height: sz
-                radius: 10
+                radius: root.compact ? 10 : 14
                 color: Qt.alpha(Theme.bg, 0.65)
 
                 // Always-ready gradient + icon fallback underneath while art loads or fails
@@ -508,9 +510,9 @@ Item {
             // Identity + Meta + Action Pill Row
             Column {
                 anchors.left: relCover.right
-                anchors.leftMargin: root.compact ? 12 : 16
+                anchors.leftMargin: root.compact ? 12 : 18
                 anchors.right: parent.right
-                anchors.rightMargin: root.compact ? 12 : 16
+                anchors.rightMargin: root.compact ? 12 : 0
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: root.compact ? 5 : 7
 
@@ -522,7 +524,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.max(0, Math.min(implicitWidth, parent.width - kindPill.width - 10))
                         text: root.titleText
-                        font.pixelSize: root.compact ? 15 : 19
+                        font.pixelSize: root.compact ? 15 : 26
                         font.weight: Font.DemiBold
                         color: Theme.text
                         elide: Text.ElideRight
@@ -753,7 +755,7 @@ Item {
                 anchors.rightMargin: relBar.policy === QQC.ScrollBar.AlwaysOn ? 8 : 0
                 visible: root.displayedRows.length > 0
                 clip: true
-                spacing: 2
+                spacing: root.compact ? 2 : 4
                 boundsBehavior: Flickable.StopAtBounds
                 model: root.displayedRows.length
                 onVisibleChanged: if (visible) root.applyPendingScroll()
@@ -810,7 +812,7 @@ Item {
                     readonly property string tKey: Tmus.keyOf(tr?.id)
 
                     width: releaseList.width
-                    rowHeight: root.compact ? 46 : 52
+                    rowHeight: root.compact ? 46 : 58
                     numberWidth: root.numberWidth
                     entry: tr
                     rowIndex: rowObj.origIndex
