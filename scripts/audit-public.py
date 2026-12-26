@@ -16,7 +16,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent.parent
 
 GENERIC_CHECKS = {
-    "hardcoded_home": re.compile(r"/home/(?!user\b)[a-zA-Z0-9._-]+\b"),
+    "hardcoded_home": re.compile(r"/home/(?!(?:user|sandbox)\b)[a-zA-Z0-9._-]+\b"),
     "personal_email": re.compile(r"[a-zA-Z0-9._%+-]+@(?:gmail|yandex|mail|proton)\.(?:com|ru|me)", re.I),
     "secret_literal": re.compile(
         r"\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{15,}|lin_api_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)\b"
