@@ -284,11 +284,21 @@ Scope {
             if (root.dropOpen) {
                 dropLoader.item?.hide();
             } else {
-                root.queue = false;
+                // Unified Win+M entry: Cover + List Stage for tmus (or idle), solo cover fallback for non-tmus players
+                root.queue = root.isTmus || !root.hasTrack;
                 root.openShade();
             }
         }
-        // Super+Alt+M: тот же экран, сразу со списком tmus (повторное нажатие закрывает)
+        // Super+Alt+M: instant jump straight into Search (or close if already focused on Search)
+        function search(): void {
+            const tv = dropLoader.item?.tmusView;
+            if (root.dropOpen && root.queue && tv && tv.inSearchMode) {
+                dropLoader.item?.hide();
+                return;
+            }
+            root.openSearchView();
+        }
+        // Legacy / explicit tab triggers
         function queue(): void {
             root.openListTab("queue");
         }
@@ -617,7 +627,7 @@ Scope {
 
             width: compactStage ? drop.leftColWidth : 760
             x: Math.round(stageCenterX - width / 2)
-            y: Math.max(Theme.barHeight + 20, Math.round((drop.dropH + Theme.barHeight - height) / 2))
+            y: Math.max(Theme.barHeight + 20, Math.round((drop.dropH + Theme.barHeight - (height + (compactStage && root.canSetVolume ? 48 : 0))) / 2))
             z: compactStage ? (drop.tmusOverlayOpen ? 2 : 6) : 1
             spacing: 0
             visible: root.hasTrack && opacity > 0
@@ -688,6 +698,19 @@ Scope {
                     color: "transparent"
                     border.width: main.compactStage ? 1 : 0
                     border.color: Qt.alpha(Theme.text, 0.14)
+                }
+
+                // Scroll wheel over cover adjusts volume and reveals slider in Cover + List Stage
+                WheelHandler {
+                    enabled: main.compactStage && root.canSetVolume && !drop.tmusOverlayOpen
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => {
+                        if (event.angleDelta.y === 0)
+                            return;
+                        volumeControl.reveal();
+                        root.setVolume(root.volume + (event.angleDelta.y > 0 ? 0.05 : -0.05));
+                        event.accepted = true;
+                    }
                 }
             }
 
@@ -767,13 +790,16 @@ Scope {
                 }
             }
 
-            // Current lyric line, crossfading as it changes (collapses cleanly in split Cover + List Stage)
+            // Current lyric line, crossfading as it changes (adapted cleanly into Cover + List Stage)
             Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: main.width
-                height: main.compactStage ? 22 : 52
+                height: main.compactStage ? (root.lyric.length > 0 ? 34 : 18) : 52
                 clip: true
-                Behavior on height { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+                Behavior on height {
+                    enabled: !drop.reducedMotion
+                    NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                }
 
                 Label {
                     id: lyricLabel
@@ -781,17 +807,18 @@ Scope {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
-                    font.pixelSize: 20
+                    font.pixelSize: main.compactStage ? 14 : 20
+                    font.weight: main.compactStage ? Font.Medium : Font.Normal
                     color: Theme.accent
-                    opacity: drop.landed && !main.compactStage ? 1 : 0
-                    visible: !main.compactStage
+                    opacity: drop.landed && root.lyric.length > 0 ? (main.compactStage ? 0.92 : 1) : 0
                     text: root.lyric
 
                     Behavior on text {
+                        enabled: !drop.reducedMotion
                         SequentialAnimation {
                             NumberAnimation { target: lyricLabel; property: "opacity"; to: 0; duration: 140 }
                             PropertyAction {}
-                            NumberAnimation { target: lyricLabel; property: "opacity"; to: 1; duration: 220 }
+                            NumberAnimation { target: lyricLabel; property: "opacity"; to: main.compactStage ? 0.92 : 1; duration: 220 }
                         }
                     }
                 }
@@ -1024,25 +1051,28 @@ Scope {
         Item {
             id: volumeControl
 
-            readonly property bool active: drop.open && drop.landed && root.hasTrack && !root.queue && root.canSetVolume
+            readonly property bool active: drop.open && drop.landed && root.hasTrack && (!root.queue || drop.splitMode) && root.canSetVolume && !drop.tmusOverlayOpen
             readonly property int percent: Math.round(root.volume * 100)
-            readonly property real trackWidth: 280
+            readonly property real trackWidth: drop.splitMode ? 220 : 280
             readonly property bool sliderReady: progress > 0.3
             property real progress: active && (pointer.containsMouse || pointer.pressed || hideSlider.running) ? 1 : 0
             property real level: pointer.pressed && pointer.dragging ? pointer.held : root.volume
 
-            anchors.horizontalCenter: parent.horizontalCenter
-            // Halfway between the bottom of the play button and the screen edge
-            y: (main.y + transport.y + transport.height + parent.height - height) / 2
+            x: Math.round(main.stageCenterX - width / 2)
+            // Directly below the left transport in Cover + List Stage; halfway to edge in solo fallback
+            y: drop.splitMode
+                ? Math.round(main.y + main.height + 16)
+                : Math.round((main.y + transport.y + transport.height + parent.height - height) / 2)
+            z: drop.splitMode ? (drop.tmusOverlayOpen ? 2 : 6) : 1
             width: trackWidth + 24
-            height: 56
+            height: drop.splitMode ? 40 : 56
             visible: opacity > 0
             opacity: active ? 1 : 0
 
-            Behavior on opacity { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
-            Behavior on progress { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+            Behavior on opacity { enabled: !drop.reducedMotion; NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
+            Behavior on progress { enabled: !drop.reducedMotion; NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
             Behavior on level {
-                enabled: !pointer.pressed && volumeControl.progress > 0
+                enabled: !pointer.pressed && volumeControl.progress > 0 && !drop.reducedMotion
                 NumberAnimation { duration: 145; easing.type: Easing.OutCubic }
             }
 
@@ -1069,10 +1099,10 @@ Scope {
             Icon {
                 anchors.centerIn: parent
                 text: root.muted ? "volume_off" : root.volume < 0.34 ? "volume_mute" : root.volume < 0.67 ? "volume_down" : "volume_up"
-                font.pixelSize: 34
+                font.pixelSize: drop.splitMode ? 24 : 34
                 fill: 1
                 color: root.muted ? Theme.subtext : Theme.text
-                opacity: 0.75 * (1 - volumeControl.progress)
+                opacity: (drop.splitMode ? 0.65 : 0.75) * (1 - volumeControl.progress)
             }
 
             // Include the side padding so the knob can overhang the track at either end.
@@ -1091,40 +1121,41 @@ Scope {
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
-                        height: 6
-                        radius: 3
+                        height: drop.splitMode ? 4 : 6
+                        radius: height / 2
                         color: Qt.alpha(Theme.text, 0.18)
                     }
 
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(6, parent.width * volumeControl.level)
-                        height: 6
-                        radius: 3
+                        width: Math.max(height, parent.width * volumeControl.level)
+                        height: drop.splitMode ? 4 : 6
+                        radius: height / 2
                         color: root.muted ? Theme.subtext : Theme.accent
                     }
 
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         x: parent.width * volumeControl.level - width / 2
-                        width: pointer.containsMouse || pointer.pressed ? 18 : 14
+                        width: pointer.containsMouse || pointer.pressed ? (drop.splitMode ? 15 : 18) : (drop.splitMode ? 12 : 14)
                         height: width
                         radius: width / 2
                         color: root.muted ? Theme.subtext : Theme.accent
-                        Behavior on width { NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
+                        Behavior on width { enabled: !drop.reducedMotion; NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
                     }
                 }
             }
 
             Label {
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: (parent.height - height) / 2 - 34
+                y: (parent.height - height) / 2 - (drop.splitMode ? 24 : 34)
                 text: root.muted ? "Muted" : volumeControl.percent + "%"
-                font.pixelSize: 17
+                font.pixelSize: drop.splitMode ? 13 : 17
                 font.weight: Font.Medium
                 color: Theme.text
-                opacity: hidePercent.running ? 0.6 : 0
+                opacity: hidePercent.running ? 0.72 : 0
                 Behavior on opacity {
+                    enabled: !drop.reducedMotion
                     NumberAnimation { duration: hidePercent.running ? 120 : 380; easing.type: Easing.OutCubic }
                 }
             }
@@ -1136,8 +1167,8 @@ Scope {
                 property real held: 0
 
                 anchors.centerIn: parent
-                width: volumeControl.sliderReady ? parent.width : 56
-                height: volumeControl.sliderReady ? 40 : 56
+                width: volumeControl.sliderReady ? parent.width : (drop.splitMode ? 42 : 56)
+                height: volumeControl.sliderReady ? 36 : (drop.splitMode ? 40 : 56)
                 enabled: volumeControl.active
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
@@ -1167,6 +1198,8 @@ Scope {
                 onPressedChanged: if (!pressed) {
                     dragging = false;
                     volumeControl.reveal();
+                    if (root.queue)
+                        Qt.callLater(root.focusActiveSurface);
                 }
                 onWheel: wheel => {
                     if (wheel.angleDelta.y === 0)
@@ -1212,7 +1245,7 @@ Scope {
                     enabled: root.queue && drop.open
                     onCloseRequested: drop.hide()
                     onBack: {
-                        if (!root.hasTrack) {
+                        if (!root.hasTrack || root.isTmus) {
                             drop.hide();
                         } else {
                             root.queue = false;

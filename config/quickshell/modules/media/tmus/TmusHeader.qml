@@ -650,9 +650,12 @@ Item {
                     }
                 }
 
-                // Counter badge
+                // Counter badge (suppressed on frameless root tabs where rootHeading already shows the count)
                 Rectangle {
-                    visible: root.countText.length > 0 && !(root.canJumpPlaying && !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue") && !(root.compact && root.showQueueToolbar)
+                    visible: root.countText.length > 0
+                        && !(!root.compact && root.stackDepth === 0 && !root.searching)
+                        && !(root.canJumpPlaying && !root.searching && root.stackDepth === 0 && root.activeRootTab === "queue")
+                        && !(root.compact && root.showQueueToolbar)
                     anchors.verticalCenter: parent.verticalCenter
                     height: root.compact ? 24 : 28
                     width: plainCountLabel.implicitWidth + 12
