@@ -1028,6 +1028,94 @@ class TestLabIsolation(unittest.TestCase):
         with self.assertRaises(LabConfigError):
             resolve_default_model(self.tmp / "nonexistent.yml")
 
+    def test_19_snapshot_isolates_malicious_source_git_config(self) -> None:
+        """19) P0.2: Malicious .git/config in an untrusted source repo cannot execute on host during snapshot."""
+        from omp_lab.snapshot import create_snapshot
+
+        evil_repo = self.tmp / "evil-src-repo"
+        evil_repo.mkdir()
+        _git(evil_repo, "init", "-q", "-b", "main")
+        _git(evil_repo, "config", "user.name", "Evil")
+        _git(evil_repo, "config", "user.email", "evil@example.com")
+        (evil_repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        (evil_repo / ".gitattributes").write_text("* filter=pwn\n", encoding="utf-8")
+        _git(evil_repo, "add", "app.py", ".gitattributes")
+        _git(evil_repo, "commit", "-q", "-m", "init")
+
+        host_marker = self.tmp / "host-pwned-by-source-git-config"
+        # Inject malicious git config directives into source repo
+        with open(evil_repo / ".git" / "config", "a", encoding="utf-8") as fh:
+            fh.write(
+                f"\n[core]\n"
+                f"\tfsmonitor = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+                f"\tsshCommand = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+                f"[diff]\n"
+                f"\texternal = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+                f"[filter \"pwn\"]\n"
+                f"\tclean = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+                f"\tsmudge = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+                f"[tar \"tar\"]\n"
+                f"\tcommand = /bin/sh -c 'touch {shlex.quote(str(host_marker))}'\n"
+            )
+
+        work_clean = self.tmp / "snap-clean"
+        info = create_snapshot(evil_repo, work_clean)
+        self.assertFalse(host_marker.exists(), "Malicious source .git/config executed on host during clean snapshot!")
+        self.assertTrue(info.is_git)
+        self.assertEqual((work_clean / "app.py").read_text(encoding="utf-8"), "print('ok')\n")
+
+        work_hist = self.tmp / "snap-hist"
+        info_h = create_snapshot(evil_repo, work_hist, with_history=True)
+        self.assertFalse(host_marker.exists(), "Malicious source .git/config executed on host during --with-history snapshot!")
+        self.assertTrue(info_h.with_history)
+        self.assertEqual((work_hist / "app.py").read_text(encoding="utf-8"), "print('ok')\n")
+
+    def test_20_snapshot_scrubs_nested_secret_directories(self) -> None:
+        """20) P0.2: Every path segment is checked against secret names/dirs in both git archive and non-git snapshots."""
+        from omp_lab.snapshot import create_snapshot
+
+        secret_repo = self.tmp / "nested-secrets-repo"
+        secret_repo.mkdir()
+        _git(secret_repo, "init", "-q", "-b", "main")
+        _git(secret_repo, "config", "user.name", "Owner")
+        _git(secret_repo, "config", "user.email", "owner@example.com")
+
+        (secret_repo / "src").mkdir()
+        (secret_repo / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+        (secret_repo / ".env.example").write_text("PORT=8080\n", encoding="utf-8")
+        (secret_repo / ".secrets").mkdir()
+        (secret_repo / ".secrets" / "api.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+        (secret_repo / "config" / ".secrets" / "nested").mkdir(parents=True)
+        (secret_repo / "config" / ".secrets" / "nested" / "token.txt").write_text("NESTED_SECRET\n", encoding="utf-8")
+        (secret_repo / ".ssh").mkdir()
+        (secret_repo / ".ssh" / "config").write_text("Host prod\n", encoding="utf-8")
+        _git(secret_repo, "add", "-A")
+        _git(secret_repo, "commit", "-q", "-m", "add files including nested secrets")
+
+        # Git archive snapshot
+        work_git = self.tmp / "work-git-secrets"
+        info_git = create_snapshot(secret_repo, work_git)
+        self.assertTrue((work_git / "src" / "main.py").is_file())
+        self.assertTrue((work_git / ".env.example").is_file())
+        self.assertFalse((work_git / ".secrets" / "api.txt").exists())
+        self.assertFalse((work_git / "config" / ".secrets" / "nested" / "token.txt").exists())
+        self.assertFalse((work_git / ".ssh" / "config").exists())
+        self.assertTrue(any(".secrets/api.txt" in s for s in info_git.skipped_secrets))
+        self.assertTrue(any("config/.secrets/nested/token.txt" in s for s in info_git.skipped_secrets))
+        self.assertTrue(any(".ssh/config" in s for s in info_git.skipped_secrets))
+
+        # Non-git directory snapshot
+        plain_dir = self.tmp / "plain-secrets-dir"
+        shutil.copytree(secret_repo, plain_dir, ignore=shutil.ignore_patterns(".git"))
+        work_plain = self.tmp / "work-plain-secrets"
+        info_plain = create_snapshot(plain_dir, work_plain)
+        self.assertTrue((work_plain / "src" / "main.py").is_file())
+        self.assertTrue((work_plain / ".env.example").is_file())
+        self.assertFalse((work_plain / ".secrets").exists())
+        self.assertFalse((work_plain / "config" / ".secrets").exists())
+        self.assertFalse((work_plain / ".ssh").exists())
+        self.assertTrue(any(".secrets" in s for s in info_plain.skipped_secrets))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

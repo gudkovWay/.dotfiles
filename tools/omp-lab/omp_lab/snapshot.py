@@ -7,16 +7,22 @@ import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tarfile
+import tempfile
 
-from .paths import LabConfigError
+from .paths import LabConfigError, resolve_bwrap
 
 SECRET_EXACT_NAMES = frozenset({
     ".env",
     ".npmrc",
     ".netrc",
     ".secrets",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
     "credentials.json",
     "id_rsa",
     "id_ed25519",
@@ -47,6 +53,34 @@ NON_GIT_SKIP_DIRS = frozenset({
     ".pytest_cache",
 })
 
+HARDENED_GIT_CONFIG_FLAGS = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "diff.external=false",
+)
+
+_STRIP_GIT_ENV_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+)
+
 
 @dataclass
 class SnapshotInfo:
@@ -56,6 +90,17 @@ class SnapshotInfo:
     with_history: bool
     baseline_sha: str
     skipped_secrets: list[str] = field(default_factory=list)
+
+
+def hardened_git_env() -> dict[str, str]:
+    """Return a host environment stripped of Git override variables and host config files."""
+    env = os.environ.copy()
+    for key in _STRIP_GIT_ENV_KEYS:
+        env.pop(key, None)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def is_secret_filename(name: str) -> bool:
@@ -69,23 +114,123 @@ def is_secret_filename(name: str) -> bool:
     return False
 
 
-def is_git_repo(src: Path) -> bool:
+def is_secret_path(rel_path: str | Path) -> bool:
+    """Return True if ANY path segment matches a secret file or secret directory."""
+    parts = Path(rel_path).parts
+    return any(is_secret_filename(part) for part in parts if part not in ("", "."))
+
+
+def _try_resolve_bwrap() -> Path | None:
     try:
-        res = subprocess.run(
-            ["git", "-C", str(src), "rev-parse", "--is-inside-work-tree"],
+        return resolve_bwrap()
+    except LabConfigError:
+        return None
+
+
+def _add_ro_root_entry(cmd: list[str], path_str: str) -> None:
+    p = Path(path_str)
+    if p.is_symlink():
+        cmd.extend(["--symlink", os.readlink(p), path_str])
+    elif p.is_dir():
+        cmd.extend(["--ro-bind", path_str, path_str])
+
+
+def _run_git_on_untrusted_src(
+    src: Path,
+    *git_args: str,
+    timeout: int = 60,
+    text: bool = False,
+) -> subprocess.CompletedProcess:
+    """Execute read-only git inspection/archive against an untrusted source repo.
+
+    When `bwrap` is available, runs inside a read-only, networkless, clearenv bwrap
+    namespace (`--unshare-all --clearenv --ro-bind <src> /src`) so a malicious
+    `.git/config` inside the source repo cannot touch the host filesystem or network.
+    """
+    bwrap_bin = _try_resolve_bwrap()
+    if bwrap_bin is not None:
+        cmd: list[str] = [
+            str(bwrap_bin),
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+        ]
+        for root_entry in ("/bin", "/sbin", "/lib", "/lib64"):
+            _add_ro_root_entry(cmd, root_entry)
+        cmd.extend(["--dir", "/etc"])
+        for etc_file in ("/etc/passwd", "/etc/group", "/etc/ld.so.cache"):
+            if os.path.exists(etc_file):
+                cmd.extend(["--ro-bind", etc_file, etc_file])
+        cmd.extend([
+            "--dir",
+            "/src",
+            "--ro-bind",
+            str(src),
+            "/src",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "GIT_CONFIG_NOSYSTEM",
+            "1",
+            "--setenv",
+            "GIT_CONFIG_GLOBAL",
+            "/dev/null",
+            "--setenv",
+            "GIT_TERMINAL_PROMPT",
+            "0",
+            "--",
+            "git",
+            "-c",
+            "safe.directory=/src",
+            "-C",
+            "/src",
+            *HARDENED_GIT_CONFIG_FLAGS,
+            *git_args,
+        ])
+        return subprocess.run(
+            cmd,
             capture_output=True,
-            text=True,
-            timeout=5,
+            text=text,
+            timeout=timeout,
             check=False,
         )
+
+    return subprocess.run(
+        ["git", "-C", str(src), *HARDENED_GIT_CONFIG_FLAGS, *git_args],
+        env=hardened_git_env(),
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def is_git_repo(src: Path) -> bool:
+    try:
+        res = _run_git_on_untrusted_src(src, "rev-parse", "--is-inside-work-tree", timeout=10, text=True)
         return res.returncode == 0 and res.stdout.strip() == "true"
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
 def _git_run(cwd: Path, *args: str) -> str:
     res = subprocess.run(
-        ["git", "-C", str(cwd), "-c", "core.hooksPath=/dev/null", *args],
+        ["git", "-C", str(cwd), *HARDENED_GIT_CONFIG_FLAGS, *args],
+        env=hardened_git_env(),
         capture_output=True,
         text=True,
         timeout=60,
@@ -120,10 +265,10 @@ def _extract_archive_safely(tar_bytes: bytes, work_dir: Path) -> list[str]:
             if not parts or parts[0] == ".git" or ".git" in parts or ".." in parts or Path(raw_name).is_absolute():
                 skipped.append(raw_name)
                 continue
-            if is_secret_filename(parts[-1]):
+            if is_secret_path(raw_name):
                 skipped.append(raw_name)
                 continue
-            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+            if member.isdev() or member.ischr() or member.isblk() or member.isfifo() or member.islnk():
                 skipped.append(raw_name)
                 continue
             dest = (work_root / raw_name).resolve()
@@ -179,12 +324,13 @@ def _copy_non_git_tree(src: Path, work_dir: Path) -> list[str]:
         dest_dir.mkdir(parents=True, exist_ok=True)
         for fname in files:
             rel_file = rel_root / fname
-            if is_secret_filename(fname):
+            if is_secret_path(rel_file):
                 skipped.append(str(rel_file))
                 continue
             src_file = Path(root) / fname
             dest_file = dest_dir / fname
-            if src_file.is_symlink():
+            st = src_file.lstat()
+            if stat.S_ISLNK(st.st_mode):
                 link_target = os.readlink(src_file)
                 if os.path.isabs(link_target):
                     skipped.append(str(rel_file))
@@ -194,8 +340,10 @@ def _copy_non_git_tree(src: Path, work_dir: Path) -> list[str]:
                     skipped.append(str(rel_file))
                     continue
                 os.symlink(link_target, dest_file)
-            else:
+            elif stat.S_ISREG(st.st_mode):
                 shutil.copy2(src_file, dest_file)
+            else:
+                skipped.append(str(rel_file))
     return skipped
 
 
@@ -212,41 +360,43 @@ def create_snapshot(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if is_git_repo(src):
-        resolved_rev = _git_run(src, "rev-parse", "--verify", f"{rev}^{{commit}}")
+        rev_res = _run_git_on_untrusted_src(src, "rev-parse", "--verify", f"{rev}^{{commit}}", timeout=30, text=True)
+        if rev_res.returncode != 0:
+            raise LabConfigError(
+                f"git rev-parse {rev} failed in {src}: {rev_res.stderr.strip() or rev_res.stdout.strip()}"
+            )
+        resolved_rev = rev_res.stdout.strip()
         if with_history:
-            # Explicit opt-in ONLY: never use `git clone --local --depth 1` or hardlinks.
-            res = subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--no-local",
-                    "--no-hardlinks",
-                    "--quiet",
-                    "--config",
-                    "core.hooksPath=/dev/null",
-                    str(src),
-                    str(work_dir),
-                ],
-                capture_output=True,
-                text=True,
+            # Explicit opt-in ONLY: export git bundle from read-only bwrap and unbundle into fresh host repo.
+            bundle_res = _run_git_on_untrusted_src(
+                src,
+                "bundle",
+                "create",
+                "-",
+                "--all",
+                "HEAD",
                 timeout=120,
-                check=False,
+                text=False,
             )
-            if res.returncode != 0:
-                raise LabConfigError(f"git clone (--with-history) failed: {res.stderr.strip()}")
-            _git_run(work_dir, "checkout", "-q", "-B", "lab", resolved_rev)
-            # Remove origin remote and hooks so sandbox has zero references to host repo.
-            subprocess.run(
-                ["git", "-C", str(work_dir), "remote", "remove", "origin"],
-                capture_output=True,
-                check=False,
-            )
-            hooks_dir = work_dir / ".git" / "hooks"
-            if hooks_dir.is_dir():
-                shutil.rmtree(hooks_dir, ignore_errors=True)
+            if bundle_res.returncode != 0:
+                raise LabConfigError(
+                    f"git bundle (--with-history) failed: {bundle_res.stderr.decode(errors='replace').strip()}"
+                )
+            _git_run(work_dir, "-c", "init.defaultBranch=lab", "init", "-q")
             _git_run(work_dir, "config", "core.hooksPath", "/dev/null")
             _git_run(work_dir, "config", "user.name", "lab-sandbox")
             _git_run(work_dir, "config", "user.email", "lab@sandbox.local")
+            with tempfile.NamedTemporaryFile(prefix="omp-lab-bundle-", suffix=".bundle", delete=False) as bf:
+                bundle_path = Path(bf.name)
+                bf.write(bundle_res.stdout)
+            try:
+                _git_run(work_dir, "bundle", "unbundle", str(bundle_path))
+            finally:
+                bundle_path.unlink(missing_ok=True)
+            _git_run(work_dir, "checkout", "-q", "-B", "lab", resolved_rev)
+            hooks_dir = work_dir / ".git" / "hooks"
+            if hooks_dir.is_dir():
+                shutil.rmtree(hooks_dir, ignore_errors=True)
             return SnapshotInfo(
                 source_path=str(src),
                 is_git=True,
@@ -256,12 +406,14 @@ def create_snapshot(
                 skipped_secrets=[],
             )
 
-        # DEFAULT: clean tree archive (zero git history, zero host .git hooks/config).
-        arch = subprocess.run(
-            ["git", "-C", str(src), "archive", "--format=tar", resolved_rev],
-            capture_output=True,
+        # DEFAULT: clean tree archive inside read-only bwrap (zero git history, zero host .git hooks/config).
+        arch = _run_git_on_untrusted_src(
+            src,
+            "archive",
+            "--format=tar",
+            resolved_rev,
             timeout=120,
-            check=False,
+            text=False,
         )
         if arch.returncode != 0:
             raise LabConfigError(
