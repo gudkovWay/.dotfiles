@@ -299,6 +299,9 @@ class ReferoQueryTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("REFERO_MCP_SERVER", None)
         env.pop("REFERO_OFFLINE", None)
+        env.pop("REFERO_REMOTE", None)
+        env.pop("REFERO_DATA_DIR", None)
+        env.pop("REFERO_GDRIVE_SHARDS", None)
         env.pop("REFERO_TOKEN", None)
         env["HOME"] = str(self.tmp_path / "home")
         if env_extra:
@@ -553,6 +556,194 @@ class ReferoQueryTests(unittest.TestCase):
         self.assertEqual(r_part_dl.returncode, 1)
         self.assertIn("saved `cd553d96-edff-4120-bb74-8230a7c4f490`", r_part_dl.stdout)
         self.assertIn("UUID", r_part_dl.stderr)
+
+        # Relative --output-dir is rejected (exit 2)
+        r_rel = self._run_cli(
+            ["download-screen", "cd553d96-edff-4120-bb74-8230a7c4f490", "--output-dir", "relative/out"],
+            env,
+            cwd=work_cwd,
+        )
+        self.assertEqual(r_rel.returncode, 2)
+        self.assertIn("absolute", r_rel.stderr)
+
+    def test_discovery_prefers_dataset_capable_221_over_lex_earlier_legacy_221(self) -> None:
+        base = self.tmp_path / "home/.local/share/omp/mcp-servers/refero"
+        legacy = base / "0000_legacy_221"
+        newer = base / "ffff_newer_221"
+        legacy.mkdir(parents=True)
+        newer.mkdir(parents=True)
+        (legacy / "refero_mcp_server.py").write_text(MOCK_SERVER_221, encoding="utf-8")
+        newer_src = MOCK_SERVER_221 + "\ndef get_refero_data_dir(): return None\ndef load_all_links_catalog(): return []\n"
+        (newer / "refero_mcp_server.py").write_text(newer_src, encoding="utf-8")
+
+        res = self._run_cli(["doctor", "--format", "json"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(Path(payload["server_path"]).resolve(), (newer / "refero_mcp_server.py").resolve())
+
+    def test_invalid_data_dir_fails_closed(self) -> None:
+        res = self._run_cli(
+            ["doctor", "--format", "json"],
+            {
+                "REFERO_MCP_SERVER": str(self.server_221),
+                "REFERO_DATA_DIR": str(self.tmp_path / "missing-dataset"),
+            },
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("REFERO_DATA_DIR", json.loads(res.stdout)["error"])
+
+    def test_similar_screens_warns_for_local_offline_catalog_and_filters_all_links(self) -> None:
+        cli = _load_cli_module()
+        md = cli.fmt_similar_screens_md(
+            {
+                "source": "local_offline_catalog",
+                "records": [{"id": 1, "uuid": "aaaa", "site": {"name": "Linear"}}],
+            }
+        )
+        self.assertIn("NOT proven visual similarity", md)
+
+        filtered = cli._filter_non_screen_records(
+            {
+                "source": "local_offline_catalog",
+                "records": [
+                    {"id": "1_0", "direct_image_url": "https://images.refero.design/backgrounds/linear.app/a.jpg"},
+                    {"id": "1_1", "direct_image_url": "https://images.refero.design/favicon/linear.app/b.jpg"},
+                    {"id": "1_2", "direct_image_url": "https://images.refero.design/screenshots/linear.app/desktop/c/0.jpg"},
+                ],
+            }
+        )
+        self.assertEqual(len(filtered["records"]), 1)
+        self.assertEqual(filtered["records"][0]["id"], "1_2")
+
+    def test_zip64_range_extract_crc_and_local_dataset_cross_process_flow(self) -> None:
+        import hashlib
+        import zipfile
+        import zlib
+
+        cli = _load_cli_module()
+        fake_jpeg = b"\xff\xd8\xff\xe0" + b"JFIF-test-payload-" * 32 + b"\xff\xd9"
+        img_url = "https://images.refero.design/screenshots/linear.app/desktop/12345678-1234-1234-1234-1234567890ab/0.jpg"
+        sha = hashlib.sha256(img_url.encode("utf-8")).hexdigest()
+
+        # Build a real STORED zip shard in temp dir and test extract_zip_member_from_range_blob
+        zpath = self.tmp_path / "shard.zip"
+        entry_name = f"fleet/images/{sha[:2]}/{sha}.jpg"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(entry_name, fake_jpeg)
+        zbytes = zpath.read_bytes()
+        crc = zlib.crc32(fake_jpeg) & 0xFFFFFFFF
+        extracted = cli.extract_zip_member_from_range_blob(
+            zbytes,
+            comp_size=len(fake_jpeg),
+            method=0,
+            expected_crc32=crc,
+        )
+        self.assertEqual(extracted, fake_jpeg)
+        with self.assertRaises(RuntimeError):
+            cli.extract_zip_member_from_range_blob(
+                zbytes,
+                comp_size=len(fake_jpeg),
+                method=0,
+                expected_crc32=crc ^ 0x1,
+            )
+
+        # Build a synthetic local dataset + local_search_index.sqlite + CAS file + OAuth config check
+        ds = self.tmp_path / "dataset"
+        (ds / "fleet" / "images" / sha[:2]).mkdir(parents=True)
+        (ds / "styles").mkdir(parents=True)
+        (ds / "styles" / "index.json").write_text(
+            json.dumps([{"id": "uuid-raycast", "siteName": "Raycast", "url": "https://raycast.com"}]),
+            encoding="utf-8",
+        )
+        (ds / "fleet" / "images" / sha[:2] / f"{sha}.jpg").write_bytes(fake_jpeg)
+
+        uid = "12345678-1234-1234-1234-1234567890ab"
+        rec_obj = {
+            "id": "26_2",
+            "uuid": uid,
+            "platform": "web",
+            "site": {"name": "Linear", "domain": "linear.app"},
+            "domain": "linear.app",
+            "page_title": "Issues Board",
+            "direct_image_url": img_url,
+            "metadata_level": "catalog",
+            "in_cas": True,
+        }
+        sconn = sqlite3.connect(str(ds / "local_search_index.sqlite"))
+        sconn.execute(
+            "CREATE TABLE screens (uuid TEXT PRIMARY KEY, screen_id TEXT, platform TEXT, site_name TEXT, domain TEXT, "
+            "page_title TEXT, page_url TEXT, image_url TEXT, image_sha256 TEXT, in_cas INTEGER, metadata_level TEXT, "
+            "search_text TEXT, raw_json TEXT)"
+        )
+        sconn.execute(
+            "CREATE TABLE flows (flow_id TEXT PRIMARY KEY, platform TEXT, title TEXT, site_name TEXT, domain TEXT, "
+            "description TEXT, step_count INTEGER, search_text TEXT, filename TEXT)"
+        )
+        sconn.execute(
+            "INSERT INTO screens VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, "26_2", "web", "Linear", "linear.app", "Issues Board", "", img_url, sha, 1, "catalog",
+             "linear linear.app issues board", json.dumps(rec_obj)),
+        )
+        sconn.execute(
+            "INSERT INTO flows VALUES (?,?,?,?,?,?,?,?,?)",
+            ("8717", "web", "Switching theme", "ElevenLabs", "elevenlabs.io", "", 2, "switching theme elevenlabs", "8717.json"),
+        )
+        sconn.commit()
+        sconn.close()
+
+        zconn = sqlite3.connect(str(ds / "zip_cas_index.sqlite"))
+        zconn.execute("CREATE TABLE shards (shard_key TEXT PRIMARY KEY, filename TEXT, total_size INTEGER, entry_count INTEGER, upstream_file_id TEXT)")
+        zconn.execute("CREATE TABLE entries (sha256 TEXT PRIMARY KEY, shard_key TEXT, loc_off INTEGER, comp_size INTEGER, uncomp_size INTEGER, method INTEGER, crc32 INTEGER, name_len INTEGER)")
+        zconn.execute("INSERT INTO shards VALUES ('00_3f', 'shard.zip', ?, 1, 'up')", (len(zbytes),))
+        zconn.execute("INSERT INTO entries VALUES (?, '00_3f', 0, ?, ?, 0, ?, ?)", (sha, len(fake_jpeg), len(fake_jpeg), crc, len(entry_name)))
+        zconn.commit()
+        zconn.close()
+
+        secret_tok = "ya29.super-secret-oauth-token-never-print"
+        rc_cfg = self.tmp_path / "rclone.conf"
+        rc_cfg.write_text(
+            f"[refero-gdrive]\ntype = drive\ntoken = {{\"access_token\":\"{secret_tok}\",\"expiry\":\"2099-01-01T00:00:00Z\"}}\n",
+            encoding="utf-8",
+        )
+        (ds / "gdrive_shards.json").write_text(
+            json.dumps({"mode": "oauth", "remote_name": "refero-gdrive", "rclone_config": str(rc_cfg), "shards": {"00_3f": "fake-id"}}),
+            encoding="utf-8",
+        )
+
+        env = {"REFERO_MCP_SERVER": str(self.server_221), "REFERO_DATA_DIR": str(ds)}
+        # 1. doctor sees dataset + gdrive ready, never leaks secret token
+        r_doc = self._run_cli(["doctor", "--format", "json"], env)
+        self.assertEqual(r_doc.returncode, 0, r_doc.stderr)
+        self.assertNotIn(secret_tok, r_doc.stdout)
+        doc = json.loads(r_doc.stdout)
+        self.assertTrue(doc["offline_requested"])
+        self.assertEqual(doc["dataset"]["screens_indexed"], 1)
+        self.assertEqual(doc["dataset"]["flows_count"], 1)
+        self.assertEqual(doc["dataset"]["zip_cas_entries"], 1)
+        self.assertTrue(doc["capabilities"]["gdrive_range_images"])
+
+        # 2. Cross-process offline search -> get -> download
+        r_srch = self._run_cli(["search-screens", "linear"], env)
+        self.assertEqual(r_srch.returncode, 0, r_srch.stderr)
+        self.assertIn(uid, r_srch.stdout)
+        self.assertIn("local_dataset_index", r_srch.stdout)
+
+        r_empty = self._run_cli(["search-screens", "nonexistent-xyz-term"], env)
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+
+        r_get = self._run_cli(["get-screen", uid], env)
+        self.assertEqual(r_get.returncode, 0, r_get.stderr)
+        self.assertIn("Issues Board", r_get.stdout)
+
+        r_flw = self._run_cli(["search-flows", "theme"], env)
+        self.assertEqual(r_flw.returncode, 0, r_flw.stderr)
+        self.assertIn("ElevenLabs", r_flw.stdout)
+
+        dl_out = self.tmp_path / "cas_dl_out"
+        r_dl = self._run_cli(["download-screen", uid, "--output-dir", str(dl_out)], env)
+        self.assertEqual(r_dl.returncode, 0, r_dl.stderr)
+        self.assertIn("local_cas", r_dl.stdout)
+        self.assertEqual((dl_out / f"screen_{uid}.jpg").read_bytes(), fake_jpeg)
 
 
 if __name__ == "__main__":

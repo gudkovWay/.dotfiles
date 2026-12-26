@@ -11,9 +11,20 @@ Load only the minimum level needed for the task. Never bulk-read the wiki or arc
 | **L2 — Targeted Evidence** | Open **only 2–3** relevant cards from `~/storage/projects/design/wiki/{primitives,products,contexts,cases,references}/` or linked `~/storage/projects/design/web/<id>/analysis.md` and `web/components/<slug>/{dossier,animation}.md`. | After L1 locates exact candidates. Remember: SL UI dossiers are **static source analysis** (runtime unverified); `recent.design` tmp media paths are volatile. |
 | **L3 — External On-Demand** | Bundled `refero-query.py`, `recent.design` (respect `robots.txt` reference-only signal), `60fps.design` / `60fps.design/mcp` (on-demand only — never auto-connect globally), or curated references in `wiki/references/awarded-galleries-and-kits.md`. | Only when L0–L2 do not cover the pattern and external product/flow inspiration is genuinely needed. |
 
-## 2. Reference Extraction Rubric
+## 2. Reference Extraction Rubric & L3 Discipline
 
-Reading a reference does **not** prove its mechanism was applied. Before coding from any reference (local or external), distill five short lines:
+Reading metadata or URLs does **not** prove a reference was visually inspected or applied.
+
+- **Keep local Refero archives logically L3:** Even when styles, flows, and catalogs live locally under `~/storage/projects/design/refero/`, they remain external references (L3, Authority level 8) — **never** bulk-ingest external Refero design systems into the `design` RAG store (`~/storage/projects/design/wiki/`).
+- **Task-based L3 routing:**
+  - Composition, hierarchy, visual density → real screenshots (`search-screens` + `download-screen` + `read_file`).
+  - Onboarding, checkout, settings, recovery journeys → multi-step flows (`search-flows` + `get-flow`).
+  - Typography, color tokens, spacing geometry → design systems (`search-styles` + `get-style`) paired with visual verification.
+  - Motion, transitions, spring/easing → local motion cards (`L1/L2`) or `60fps.design` (not static screenshots).
+- **Visual gate:** Never claim visual borrowing from URLs, UUIDs, or metadata alone — download the image to scratch and inspect it with the image reader before synthesizing.
+- **Privacy gate:** Never send client names, internal URLs, private product terms, or financial data to any external search; phrase queries generically by UI mechanic (and prefer local-only Refero dataset mode by default).
+
+Before coding from any reference (local or external), distill five short lines:
 
 ```text
 borrow: <exact structural, spacing, state, or motion mechanism>
@@ -25,24 +36,29 @@ verify: <observable runtime/visual check proving the adapted mechanism works>
 
 ## 3. On-Demand Refero CLI (`scripts/refero-query.py`)
 
-Zero-dependency wrapper around the local Refero proxy (AST version-selected `2.2.1` over `2.2.0`; `REFERO_OFFLINE=1` fails closed on `2.2.0`). Never edit cached snapshots under `~/.local/share/omp/mcp-servers/refero/`.
+Zero-dependency wrapper pinned to MIT `348a042` (`2.2.1`, verified SHA-256; rejects `2.2.0` under offline mode). Never edit cached snapshots under `~/.local/share/omp/mcp-servers/refero/`.
+
+- **Local-first / zero-Refero-API architecture:** When `~/storage/projects/design/refero/` (or `$REFERO_DATA_DIR`) is present, `refero-query.py` defaults to **offline local-only mode** (zero calls to official `refero.design` / CloudFront):
+  - Metadata, 1,342 design systems (`styles/`), 13,698 UX flows (`fleet/flows/`), and 139k+ deduplicated screens (`local_search_index.sqlite`, stripped of `/backgrounds/` and `/favicon/`) resolve locally in milliseconds.
+  - `download-screen` resolves full-res JPGs via local CAS cache (`fleet/images/<sha[:2]>/<sha>.jpg`) → private Google Drive OAuth ZIP64 HTTP Range (`zip_cas_index.sqlite` + `gdrive_shards.json`, token stored `0600` in `~/.secrets/rclone-refero.conf`), then caches locally.
+  - Opt in to live upstream Refero API only when explicitly needed via `REFERO_REMOTE=1`.
 
 ```bash
 REFERO="python3 $HOME/.agents/skills/ui-craft/scripts/refero-query.py"
 
-# Zero-network local diagnostics (server version, offline support, mirror status)
+# Zero-network local diagnostics (pinned server SHA, dataset counts, Google Drive Range status)
 $REFERO doctor --format json
 
-# Real product screens & visually similar screens (UUID-first!)
+# Real product screens & local same-domain screens (UUID-first!)
 $REFERO search-screens "checkout" --platform web --per-page 8
 $REFERO get-screen <SCREEN_UUID> --content
 $REFERO similar-screens <SCREEN_UUID> --platform web --limit 5
 
-# Multi-step user flows
+# Multi-step user flows (13,698 local flows)
 $REFERO search-flows "onboarding" --platform ios
 $REFERO get-flow 8717
 
-# Sites, apps, static catalogs & discovered styles.refero.design featured catalog
+# Sites, apps, static catalogs & design systems (1,342 local styles when mirror present)
 $REFERO search-site "linear" --page 1 --per-page 10
 $REFERO search-app "wallet" --page 1 --per-page 10
 $REFERO catalog --type sites --search "linear" --limit 15
@@ -50,17 +66,17 @@ $REFERO search-styles --limit 20
 $REFERO search-styles Raycast
 $REFERO get-style Raycast --format md
 
-# Download full-res JPG (explicit --output-dir is REQUIRED; never writes to cwd)
+# Download full-res JPG (explicit ABSOLUTE --output-dir is REQUIRED; never writes to cwd)
 # AGY: use <appDataDir>/brain/<conversation-id>/scratch/refero/
 # OMP: use <worktree>/.superpowers/assets/refero/
 $REFERO download-screen <SCREEN_UUID> --output-dir /abs/scratch/path
 ```
 
 - **Honesty notes:**
-  - `search-styles` filters the discovered featured catalog by brand/site name and URL — it is **not** a keyword aesthetic search (use `ai ask --store design` for aesthetic/component lookup).
-  - Always pass **UUIDs** to `get-screen`, `similar-screens`, and `download-screen` (legacy numeric IDs rely on an in-memory cache absent in one-shot CLI runs).
-  - Under `REFERO_OFFLINE=1`, `similar-screens` local fallback returns same-domain/local records — never cite it as proven visual similarity.
-  - Exit codes: `0` success (including empty search), `1` runtime/partial failure, `2` bad arguments or missing/incompatible proxy.
+  - `search-styles` searches the local 1,342-style mirror when present (or page-1 featured catalog in remote mode) by brand/siteName/URL/tags/description — it is **not** a semantic aesthetic search (use `ai ask --store design` for aesthetic/component lookup).
+  - Always pass **UUIDs** to `get-screen`, `similar-screens`, and `download-screen`; inspect `metadata_level` (`full` | `catalog` | `url_only`) so `url_only` records are not mistaken for full token breakdowns.
+  - In local/offline mode (`local_dataset_index`, `local_offline_db`, `local_offline_catalog`), `similar-screens` returns same-domain/local records (`similarity_kind: same_domain | local_other`) — **never** cite it as proven visual similarity.
+  - Exit codes: `0` success (including empty search), `1` runtime/partial failure, `2` bad arguments, non-absolute `--output-dir`, invalid `REFERO_DATA_DIR`, or missing/incompatible proxy.
 
 ## 4. Regenerating `design/web/INDEX.md`
 

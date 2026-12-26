@@ -1,32 +1,57 @@
 #!/usr/bin/env python3
-"""On-demand CLI wrapper for the local Refero MCP proxy server.
+"""On-demand CLI wrapper for the local Refero dataset, private Google Drive CAS, and proxy server.
 
 Zero external dependencies; works identically from AGY, OMP, or a plain shell
 without keeping a global Refero MCP server resident in every session.
 
-Server discovery (AST-inspected, never mtime-based):
-  1. $REFERO_MCP_SERVER (explicit path override; invalid override fails with exit 2)
+Server discovery (AST + SHA-256 inspected, never mtime-based):
+  1. $REFERO_MCP_SERVER (explicit path override; invalid override fails closed with exit 2)
   2. $HOME/.local/share/omp/mcp-servers/refero/*/refero_mcp_server.py
-     Prefers SERVER_VERSION 2.2.1 over 2.2.0 with deterministic path tie-break.
-     Under REFERO_OFFLINE=1, server 2.2.0 is rejected (fail-closed, exit 2).
+     Prefers pinned MIT revision 348a042 (verified SHA-256), then newer capability-set 2.2.1,
+     then legacy 2.2.1, then 2.2.0. Under offline mode, 2.2.0 is rejected without importing (exit 2).
+
+Local-first / Zero-Refero-API mode:
+  When a local dataset exists at $REFERO_DATA_DIR or ~/storage/projects/design/refero
+  (and REFERO_REMOTE is not set to 1), search/metadata/flows/styles resolve strictly locally
+  via fast SQLite/JSON indexes, and download-screen resolves via local CAS cache -> private
+  Google Drive OAuth ZIP64 HTTP Range fetch (zero calls to official Refero API or CDN).
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import configparser
+from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import struct
+import subprocess
 import sys
+import tempfile
 from typing import Any
+import urllib.error
+import urllib.request
+import zlib
 
 SUPPORTED_VERSIONS: tuple[str, ...] = ("2.2.1", "2.2.0")
 OFFLINE_CAPABLE_VERSIONS: frozenset[str] = frozenset({"2.2.1"})
+PINNED_REVISION = "348a0429b9381a9f4c9270148872974ca0a0aa2c"
+PINNED_SERVER_SHA256 = "d96d124d46ac884885cfa81489598fab73600caa3814be7d1738500ceea4b48d"
+
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NUMERIC_ID_RE = re.compile(r"^\d+$")
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+NON_SCREEN_URL_RE = re.compile(r"/(?:backgrounds|favicon|favicons|icons|logo|logos)/", re.I)
+
+LOCAL_SIMILARITY_SOURCES: frozenset[str] = frozenset(
+    {"local_offline_db", "local_offline_catalog", "local_dataset_index"}
+)
 
 # Windows-1252 printable mappings for bytes 0x80..0x9F (used only in surgical mojibake repair).
 _CP1252_CHAR_TO_BYTE: dict[str, int] = {
@@ -64,32 +89,111 @@ class ReferoConfigError(Exception):
     """Invalid configuration, arguments, or incompatible proxy (exit 2)."""
 
 
-def is_offline_requested() -> bool:
-    return os.environ.get("REFERO_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+def _env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ReferoConfigError(f"Invalid boolean value for {name}={raw!r} (expected 0/1/true/false)")
 
 
 def default_server_root() -> Path:
     return Path.home() / ".local" / "share" / "omp" / "mcp-servers" / "refero"
 
 
-def read_server_version_ast(path: Path) -> str | None:
-    """Read literal top-level SERVER_VERSION via AST without executing the module."""
+def default_dataset_dir() -> Path:
+    return Path.home() / "storage" / "projects" / "design" / "refero"
+
+
+def _has_dataset_markers(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    markers = (
+        "styles",
+        "fleet",
+        "_catalogs",
+        "local_search_index.sqlite",
+        "zip_cas_index.sqlite",
+    )
+    return any((path / m).exists() for m in markers)
+
+
+def resolve_data_dir(*, strict: bool = True) -> Path | None:
+    """Resolve explicit REFERO_DATA_DIR (fail-closed) or auto-detect ~/storage/projects/design/refero."""
+    env_raw = os.environ.get("REFERO_DATA_DIR", "").strip()
+    if env_raw:
+        p = Path(env_raw).expanduser().resolve()
+        if not p.is_dir():
+            if strict:
+                raise ReferoConfigError(f"REFERO_DATA_DIR does not exist or is not a directory: {p}")
+            return None
+        return p
+    default_dir = default_dataset_dir()
+    if _has_dataset_markers(default_dir):
+        return default_dir.resolve()
+    return None
+
+
+def is_offline_requested(*, data_dir: Path | None = None) -> bool:
+    """Determine whether offline/local-first mode is active.
+
+    Explicit REFERO_OFFLINE always wins. Otherwise, if REFERO_REMOTE=1 is not set,
+    an installed local dataset defaults to local-only mode (zero official Refero calls)
+    unless an explicit REFERO_MCP_SERVER override without REFERO_DATA_DIR is used.
+    """
+    explicit_off = _env_bool("REFERO_OFFLINE")
+    if explicit_off is not None:
+        return explicit_off
+    if _env_bool("REFERO_REMOTE") is True:
+        return False
+    if data_dir is None:
+        data_dir = resolve_data_dir(strict=False)
+    if data_dir is not None and _has_dataset_markers(data_dir):
+        if os.environ.get("REFERO_MCP_SERVER", "").strip() and not os.environ.get("REFERO_DATA_DIR", "").strip():
+            return False
+        return True
+    return False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_server_ast(path: Path) -> tuple[str | None, set[str]]:
+    """Inspect top-level SERVER_VERSION and defined function names via AST without importing."""
     try:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):
-        return None
+        return None, set()
+    version: str | None = None
+    funcs: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.Assign):
+        if isinstance(node, ast.FunctionDef):
+            funcs.add(node.name)
+        elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "SERVER_VERSION":
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                        return node.value.value
+                        version = node.value.value
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name) and node.target.id == "SERVER_VERSION":
                 if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                    return node.value.value
-    return None
+                    version = node.value.value
+    return version, funcs
+
+
+def read_server_version_ast(path: Path) -> str | None:
+    version, _ = inspect_server_ast(path)
+    return version
 
 
 def locate_server_module(
@@ -119,15 +223,25 @@ def locate_server_module(
         return p, version
 
     root = search_root if search_root is not None else default_server_root()
-    candidates: list[tuple[int, str, Path, str]] = []
+    candidates: list[tuple[int, int, int, str, Path, str]] = []
     for cand in sorted(root.glob("*/refero_mcp_server.py"), key=lambda x: str(x.resolve())):
         if not cand.is_file():
             continue
-        ver = read_server_version_ast(cand)
-        if ver in SUPPORTED_VERSIONS:
-            rank = SUPPORTED_VERSIONS.index(ver)
-            resolved = cand.resolve()
-            candidates.append((rank, str(resolved), resolved, ver))
+        ver, funcs = inspect_server_ast(cand)
+        if ver not in SUPPORTED_VERSIONS:
+            continue
+        resolved = cand.resolve()
+        ver_rank = SUPPORTED_VERSIONS.index(ver)
+        try:
+            digest = _sha256_file(resolved)
+        except OSError:
+            digest = ""
+        # 0 = verified pinned MIT 348a042 hash, 1 = other verified candidate
+        pin_rank = 0 if (digest == PINNED_SERVER_SHA256) else 1
+        # 0 = newer dataset/CAS-capable 2.2.1, 1 = legacy 2.2.1/2.2.0
+        has_dataset_caps = "get_refero_data_dir" in funcs and "load_all_links_catalog" in funcs
+        cap_rank = 0 if has_dataset_caps else 1
+        candidates.append((ver_rank, pin_rank, cap_rank, str(resolved), resolved, ver))
 
     if not candidates:
         raise ReferoConfigError(
@@ -135,8 +249,8 @@ def locate_server_module(
             "Set REFERO_MCP_SERVER=/path/to/refero_mcp_server.py."
         )
 
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    _, _, chosen_path, chosen_ver = candidates[0]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    _, _, _, _, chosen_path, chosen_ver = candidates[0]
 
     if offline_requested and chosen_ver not in OFFLINE_CAPABLE_VERSIONS:
         raise ReferoConfigError(
@@ -147,7 +261,11 @@ def locate_server_module(
     return chosen_path, chosen_ver
 
 
-def load_refero(path: Path) -> Any:
+def load_refero(path: Path, *, data_dir: Path | None = None, offline: bool | None = None) -> Any:
+    if data_dir is not None:
+        os.environ["REFERO_DATA_DIR"] = str(data_dir)
+    if offline is not None:
+        os.environ["REFERO_OFFLINE"] = "1" if offline else "0"
     spec = importlib.util.spec_from_file_location("refero_mcp_server", path)
     if spec is None or spec.loader is None:
         raise ReferoConfigError(f"Failed to load module spec from {path}")
@@ -165,6 +283,587 @@ def require_callables(mod: Any, names: tuple[str, ...]) -> None:
         raise ReferoConfigError(
             f"Refero server module is missing required callable(s): {', '.join(missing)}"
         )
+
+
+# =====================================================================
+# Fast Local SQLite Index & Private Google Drive ZIP64 Range Backend
+# =====================================================================
+
+
+def _open_ro_sqlite(path: Path) -> sqlite3.Connection | None:
+    if not path.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def _local_search_index_path(data_dir: Path | None) -> Path | None:
+    if data_dir is None:
+        return None
+    p = data_dir / "local_search_index.sqlite"
+    return p if p.is_file() else None
+
+
+def _zip_cas_index_path(data_dir: Path | None) -> Path | None:
+    if data_dir is None:
+        return None
+    p = data_dir / "zip_cas_index.sqlite"
+    return p if p.is_file() else None
+
+
+def _gdrive_shards_path(data_dir: Path | None) -> Path | None:
+    env_p = os.environ.get("REFERO_GDRIVE_SHARDS", "").strip()
+    if env_p:
+        p = Path(env_p).expanduser().resolve()
+        return p if p.is_file() else None
+    if data_dir is None:
+        return None
+    p = data_dir / "gdrive_shards.json"
+    return p if p.is_file() else None
+
+
+def _local_index_search_screens(
+    data_dir: Path,
+    query: str,
+    *,
+    platform: str = "web",
+    page: int = 1,
+    per_page: int = 10,
+) -> dict[str, Any] | None:
+    db_path = _local_search_index_path(data_dir)
+    conn = _open_ro_sqlite(db_path) if db_path else None
+    if conn is None:
+        return None
+    try:
+        terms = [t for t in query.lower().strip().split() if t]
+        where = ["platform = ?"]
+        params: list[Any] = [platform]
+        for term in terms:
+            where.append("search_text LIKE ?")
+            params.append(f"%{term}%")
+        where_sql = " AND ".join(where)
+        total = conn.execute(f"SELECT COUNT(*) FROM screens WHERE {where_sql}", params).fetchone()[0]
+        offset = (page - 1) * per_page
+        rows = conn.execute(
+            f"""
+            SELECT raw_json FROM screens
+            WHERE {where_sql}
+            ORDER BY in_cas DESC,
+                     CASE metadata_level WHEN 'full' THEN 0 WHEN 'catalog' THEN 1 ELSE 2 END,
+                     uuid ASC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, per_page, offset],
+        ).fetchall()
+        records = [json.loads(r[0]) for r in rows]
+        return {
+            "source": "local_dataset_index",
+            "query": query,
+            "platform": platform,
+            "page": page,
+            "per_page": per_page,
+            "total_records": total,
+            "records": records,
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _local_index_get_screen(data_dir: Path, screen_id: str) -> dict[str, Any] | None:
+    db_path = _local_search_index_path(data_dir)
+    conn = _open_ro_sqlite(db_path) if db_path else None
+    if conn is None:
+        return None
+    try:
+        sid = str(screen_id).strip()
+        row = conn.execute(
+            "SELECT raw_json FROM screens WHERE uuid = ? OR screen_id = ? LIMIT 1",
+            (sid.lower(), sid),
+        ).fetchone()
+        if not row:
+            return None
+        rec = json.loads(row[0])
+        rec.setdefault("source", "local_dataset_index")
+        return rec
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _local_index_similar_screens(
+    data_dir: Path,
+    screen_id: str,
+    *,
+    platform: str = "web",
+    limit: int = 10,
+) -> dict[str, Any] | None:
+    db_path = _local_search_index_path(data_dir)
+    conn = _open_ro_sqlite(db_path) if db_path else None
+    if conn is None:
+        return None
+    try:
+        sid = str(screen_id).strip()
+        target = conn.execute(
+            "SELECT uuid, screen_id, domain, platform FROM screens WHERE uuid = ? OR screen_id = ? LIMIT 1",
+            (sid.lower(), sid),
+        ).fetchone()
+        if not target:
+            return None
+        t_uuid, t_sid, t_dom, t_plat = target
+        plat = platform or t_plat
+        rows = []
+        sim_kind = "same_domain"
+        if t_dom:
+            rows = conn.execute(
+                """
+                SELECT raw_json FROM screens
+                WHERE platform = ? AND domain = ? AND uuid != ? AND screen_id != ?
+                ORDER BY in_cas DESC, uuid ASC
+                LIMIT ?
+                """,
+                (plat, t_dom, t_uuid, t_sid, limit),
+            ).fetchall()
+        if not rows:
+            sim_kind = "local_other"
+            rows = conn.execute(
+                """
+                SELECT raw_json FROM screens
+                WHERE platform = ? AND uuid != ? AND screen_id != ?
+                ORDER BY in_cas DESC, uuid ASC
+                LIMIT ?
+                """,
+                (plat, t_uuid, t_sid, limit),
+            ).fetchall()
+        return {
+            "source": "local_dataset_index",
+            "similarity_kind": sim_kind,
+            "screen_id": screen_id,
+            "platform": plat,
+            "count": len(rows),
+            "records": [json.loads(r[0]) for r in rows],
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _local_index_search_flows(
+    data_dir: Path,
+    query: str,
+    *,
+    platform: str = "web",
+    page: int = 1,
+    per_page: int = 10,
+) -> dict[str, Any] | None:
+    db_path = _local_search_index_path(data_dir)
+    conn = _open_ro_sqlite(db_path) if db_path else None
+    if conn is None:
+        return None
+    try:
+        terms = [t for t in query.lower().strip().split() if t]
+        where = ["platform = ?"]
+        params: list[Any] = [platform]
+        for term in terms:
+            where.append("search_text LIKE ?")
+            params.append(f"%{term}%")
+        where_sql = " AND ".join(where)
+        total = conn.execute(f"SELECT COUNT(*) FROM flows WHERE {where_sql}", params).fetchone()[0]
+        offset = (page - 1) * per_page
+        rows = conn.execute(
+            f"""
+            SELECT flow_id, title, site_name, domain, description, step_count, platform
+            FROM flows
+            WHERE {where_sql}
+            ORDER BY step_count DESC, flow_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, per_page, offset],
+        ).fetchall()
+        records = []
+        for fid, title, sname, dom, desc, steps, plat in rows:
+            rec: dict[str, Any] = {
+                "id": int(fid) if fid.isdigit() else fid,
+                "title": title,
+                "description": desc,
+                "step_count": steps,
+                "platform": plat,
+            }
+            if plat == "ios":
+                rec["app"] = {"name": sname, "store_url": dom}
+            else:
+                rec["site"] = {"name": sname, "domain": dom}
+                rec["domain"] = dom
+            records.append(rec)
+        return {
+            "source": "local_dataset_index",
+            "query": query,
+            "platform": platform,
+            "page": page,
+            "per_page": per_page,
+            "total_records": total,
+            "records": records,
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _extract_image_url_from_record(rec: dict[str, Any]) -> str | None:
+    for key in ("direct_image_url",):
+        v = rec.get(key)
+        if isinstance(v, str) and v.startswith("http"):
+            return v
+    u = rec.get("url")
+    if isinstance(u, list) and u and isinstance(u[0], str) and u[0].startswith("http"):
+        return u[0]
+    if isinstance(u, str) and u.startswith("http"):
+        return u
+    return None
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    if len(data) < 16:
+        return False
+    if data[:3] == b"\xff\xd8\xff":  # JPEG
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":  # PNG
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # WebP
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):  # GIF
+        return True
+    return False
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_path.replace(dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _parse_iso_expiry(expiry_str: str) -> datetime | None:
+    if not expiry_str:
+        return None
+    s = expiry_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Trim nanoseconds (>6 fractional digits) for Python <3.11 / strict parsers
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-]\d{2}:\d{2})?$", s)
+    if m:
+        base, frac, tz = m.groups()
+        frac_part = f".{frac[:6]}" if frac else ""
+        s = f"{base}{frac_part}{tz or '+00:00'}"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _read_rclone_drive_token(rclone_cfg: Path, remote_name: str) -> tuple[str | None, bool]:
+    """Read OAuth access_token from rclone config without ever logging/printing it.
+
+    Returns (access_token, needs_refresh).
+    """
+    if not rclone_cfg.is_file():
+        return None, False
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(str(rclone_cfg), encoding="utf-8")
+    if not cp.has_section(remote_name) or not cp.has_option(remote_name, "token"):
+        return None, False
+    try:
+        tok = json.loads(cp.get(remote_name, "token"))
+    except ValueError:
+        return None, False
+    access_token = str(tok.get("access_token") or "").strip()
+    expiry_dt = _parse_iso_expiry(str(tok.get("expiry") or ""))
+    now = datetime.now(timezone.utc)
+    needs_refresh = (not access_token) or (expiry_dt is None) or ((expiry_dt - now).total_seconds() < 90)
+    return access_token or None, needs_refresh
+
+
+def _find_rclone_bin() -> str | None:
+    local_rc = Path.home() / ".local" / "bin" / "rclone"
+    if local_rc.is_file() and os.access(local_rc, os.X_OK):
+        return str(local_rc)
+    return shutil.which("rclone")
+
+
+def _get_fresh_gdrive_token(rclone_cfg: Path, remote_name: str) -> str:
+    token, needs_refresh = _read_rclone_drive_token(rclone_cfg, remote_name)
+    if token and not needs_refresh:
+        return token
+    rclone_bin = _find_rclone_bin()
+    if not rclone_bin:
+        if token:
+            return token
+        raise RuntimeError(f"rclone binary not found to refresh OAuth token for remote {remote_name!r}")
+    proc = subprocess.run(
+        [rclone_bin, "--config", str(rclone_cfg), "about", f"{remote_name}:", "--json"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to refresh Google Drive OAuth token via rclone (exit {proc.returncode})")
+    refreshed, _ = _read_rclone_drive_token(rclone_cfg, remote_name)
+    if not refreshed:
+        raise RuntimeError(f"No valid access_token in {rclone_cfg} after rclone refresh")
+    return refreshed
+
+
+def extract_zip_member_from_range_blob(
+    blob: bytes,
+    *,
+    comp_size: int,
+    method: int,
+    expected_crc32: int,
+) -> bytes:
+    """Parse ZIP Local File Header + extract & verify CRC32 from a single Range blob."""
+    if len(blob) < 30 or blob[:4] != b"PK\x03\x04":
+        raise RuntimeError("Invalid ZIP Local File Header magic in Range response")
+    lh_name_len, lh_extra_len = struct.unpack("<HH", blob[26:30])
+    data_start = 30 + lh_name_len + lh_extra_len
+    data_end = data_start + comp_size
+    if len(blob) < data_end:
+        raise RuntimeError(f"Truncated Range payload: got {len(blob)} bytes, need {data_end}")
+    raw = blob[data_start:data_end]
+    if method == 0:
+        payload = raw
+    elif method == 8:
+        payload = zlib.decompress(raw, -15)
+    else:
+        raise RuntimeError(f"Unsupported ZIP compression method: {method}")
+    actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    if actual_crc != (expected_crc32 & 0xFFFFFFFF):
+        raise RuntimeError(f"CRC32 mismatch on extracted asset (got {actual_crc:#x}, expected {expected_crc32:#x})")
+    if not _is_valid_image_bytes(payload):
+        raise RuntimeError("Extracted ZIP payload is not a valid image (failed magic header check)")
+    return payload
+
+
+def _fetch_cas_from_remote(
+    data_dir: Path,
+    sha256_hex: str,
+) -> tuple[bytes, str] | None:
+    """Fetch a single CAS screenshot from configured remote backend (Google Drive Range or SSH CAS)."""
+    shards_cfg_path = _gdrive_shards_path(data_dir)
+    if not shards_cfg_path:
+        return None
+    cfg = json.loads(shards_cfg_path.read_text(encoding="utf-8"))
+    mode = str(cfg.get("mode") or "oauth").strip().lower()
+
+    if mode == "ssh_cas":
+        ssh_host = str(cfg.get("ssh_host") or "").strip()
+        remote_root = str(cfg.get("remote_root") or "").strip().rstrip("/")
+        if not ssh_host or not remote_root or not re.fullmatch(r"[A-Za-z0-9._@-]+", ssh_host):
+            raise RuntimeError(f"Invalid ssh_cas config in {shards_cfg_path}")
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256_hex.lower()):
+            raise RuntimeError(f"Invalid sha256 key: {sha256_hex!r}")
+        remote_file = f"{remote_root}/{sha256_hex[:2].lower()}/{sha256_hex.lower()}.jpg"
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host, "--", "cat", remote_file],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        if not _is_valid_image_bytes(proc.stdout):
+            raise RuntimeError(f"Invalid image payload from ssh_cas {ssh_host}:{remote_file}")
+        return proc.stdout, "ssh_cas"
+
+    zip_db = _zip_cas_index_path(data_dir)
+    if not zip_db:
+        return None
+
+    conn = _open_ro_sqlite(zip_db)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT shard_key, loc_off, comp_size, method, crc32, name_len FROM entries WHERE sha256 = ? LIMIT 1",
+            (sha256_hex.lower(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+
+    shard_key, loc_off, comp_size, method, crc32_val, name_len = row
+    shards_map = cfg.get("shards") or {}
+    file_id = str(shards_map.get(shard_key) or "").strip()
+    if not file_id:
+        raise RuntimeError(f"Shard {shard_key!r} is not configured in {shards_cfg_path}")
+
+    headers = {"User-Agent": "refero-query/1.0"}
+    # Local header = 30 + name_len + extra_len (ZIP64 extra <= 32 bytes; pad 256 bytes safely)
+    range_end = loc_off + 30 + int(name_len) + 256 + int(comp_size) - 1
+    headers["Range"] = f"bytes={loc_off}-{range_end}"
+
+    if mode == "oauth":
+        remote_name = str(cfg.get("remote_name") or "refero-gdrive")
+        rclone_cfg = Path(str(cfg.get("rclone_config") or "~/.secrets/rclone-refero.conf")).expanduser()
+        token = _get_fresh_gdrive_token(rclone_cfg, remote_name)
+        url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
+        headers["Authorization"] = f"Bearer {token}"
+        storage_tag = "gdrive_oauth_range"
+    elif mode == "public_link":
+        url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+        storage_tag = "gdrive_link_range"
+    else:
+        raise RuntimeError(f"Unsupported gdrive_shards mode: {mode!r}")
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            blob = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Google Drive Range fetch failed for shard {shard_key}: HTTP {exc.code}") from exc
+
+    payload = extract_zip_member_from_range_blob(
+        blob,
+        comp_size=int(comp_size),
+        method=int(method),
+        expected_crc32=int(crc32_val),
+    )
+    return payload, storage_tag
+
+
+def _local_and_gdrive_download_screens(
+    data_dir: Path,
+    screen_ids: list[str],
+    output_dir: Path,
+    *,
+    refero_mod: Any | None = None,
+    allow_remote_fallback: bool = False,
+) -> dict[str, Any]:
+    """Resolve screen UUIDs locally and fetch full-res JPGs from local CAS or private Google Drive Range."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+
+    for sid in screen_ids:
+        rec = _local_index_get_screen(data_dir, sid)
+        if rec is None and refero_mod is not None and callable(getattr(refero_mod, "refero_get_screen", None)):
+            maybe = refero_mod.refero_get_screen(screen_id=sid)
+            if isinstance(maybe, dict) and not maybe.get("error"):
+                rec = maybe
+        if rec is None:
+            failures.append({"screen_id": sid, "error": "Screen not found in local dataset index"})
+            continue
+
+        img_url = _extract_image_url_from_record(rec)
+        if not img_url:
+            failures.append({"screen_id": sid, "error": "Screen record has no image URL"})
+            continue
+
+        sha = hashlib.sha256(img_url.encode("utf-8")).hexdigest()
+        cas_path = data_dir / "fleet" / "images" / sha[:2] / f"{sha}.jpg"
+        uid = str(rec.get("uuid") or sid)
+        out_file = output_dir / f"screen_{uid}.jpg"
+
+        try:
+            if cas_path.is_file() and cas_path.stat().st_size > 0:
+                data = cas_path.read_bytes()
+                _atomic_write_bytes(out_file, data)
+                files.append(
+                    {
+                        "screen_id": sid,
+                        "uuid": uid,
+                        "saved_to": str(out_file),
+                        "file_size_kb": round(len(data) / 1024, 2),
+                        "storage": "local_cas",
+                    }
+                )
+                continue
+
+            fetched = _fetch_cas_from_remote(data_dir, sha)
+            if fetched is not None:
+                data, storage_tag = fetched
+                # Cache locally into CAS so subsequent fetches are 0 ms offline
+                _atomic_write_bytes(cas_path, data)
+                _atomic_write_bytes(out_file, data)
+                files.append(
+                    {
+                        "screen_id": sid,
+                        "uuid": uid,
+                        "saved_to": str(out_file),
+                        "file_size_kb": round(len(data) / 1024, 2),
+                        "storage": storage_tag,
+                    }
+                )
+                continue
+
+            if allow_remote_fallback and refero_mod is not None and callable(getattr(refero_mod, "refero_download_screen", None)):
+                res = refero_mod.refero_download_screen(screen_id=sid, output_dir=str(output_dir))
+                if isinstance(res, dict) and res.get("files"):
+                    files.extend(res["files"])
+                    continue
+
+            failures.append(
+                {
+                    "screen_id": sid,
+                    "error": (
+                        "Image not found in local CAS or Google Drive ZIP index "
+                        f"(sha256={sha[:12]}...; check 'refero-query.py doctor')"
+                    ),
+                }
+            )
+        except Exception as exc:
+            failures.append({"screen_id": sid, "error": str(exc)})
+
+    status = "completed" if not failures else ("partial" if files else "failed")
+    return {
+        "status": status,
+        "output_directory": str(output_dir),
+        "total_downloaded": len(files),
+        "total_failed": len(failures),
+        "files": files,
+        "failures": failures,
+    }
+
+
+def _filter_non_screen_records(data: Any) -> Any:
+    """Filter decorative /backgrounds/ and /favicon/ entries leaked by upstream all_links fallback."""
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        return data
+    if data.get("source") != "local_offline_catalog":
+        return data
+    filtered = []
+    for r in data["records"]:
+        if isinstance(r, dict):
+            url = _extract_image_url_from_record(r) or ""
+            if url and NON_SCREEN_URL_RE.search(url):
+                continue
+        filtered.append(r)
+    out = dict(data)
+    out["records"] = filtered
+    return out
+
+
+# =====================================================================
+# Surgical Mojibake Repair
+# =====================================================================
 
 
 def _char_to_single_byte(ch: str) -> int | None:
@@ -188,11 +887,7 @@ _UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def _repair_escaped_mojibake(text: str) -> str:
-    """Repair literal \\uXXXX runs representing UTF-8-as-Latin-1/CP1252 mojibake.
-
-    E.g. '\\u00e2\\u0080\\u0094' -> '—' inside JSON strings emitted with ensure_ascii=True.
-    Valid single escapes (\\u00e9, \\u2014) and double-escaped sequences (\\\\u00e2) are preserved.
-    """
+    """Repair literal \\uXXXX runs representing UTF-8-as-Latin-1/CP1252 mojibake."""
     if "\\u" not in text:
         return text
     out: list[str] = []
@@ -200,7 +895,6 @@ def _repair_escaped_mojibake(text: str) -> str:
     i = 0
     while i < n:
         if i + 6 <= n and text[i : i + 2] == "\\u":
-            # Ensure the leading backslash is not itself escaped
             bs = 0
             k = i - 1
             while k >= 0 and text[k] == "\\":
@@ -246,12 +940,7 @@ def _repair_escaped_mojibake(text: str) -> str:
 
 
 def repair_mojibake_text(text: str) -> str:
-    """Surgically repair reversible UTF-8-as-Latin-1/CP1252 mojibake sequences.
-
-    Handles both raw mojibake characters and literal \\uXXXX escape runs emitted by
-    ensure_ascii=True JSON blocks. Leaves valid ASCII, valid Cyrillic, valid emoji,
-    and genuine Western European diacritics untouched. Never uses errors='ignore'.
-    """
+    """Surgically repair reversible UTF-8-as-Latin-1/CP1252 mojibake sequences."""
     if not text:
         return text
     text = _repair_escaped_mojibake(text)
@@ -276,11 +965,7 @@ def repair_mojibake_text(text: str) -> str:
                 except UnicodeDecodeError:
                     decoded = ""
                 if len(decoded) == 1 and ord(decoded) >= 0x80 and decoded != "\ufffd":
-                    # Confirm exact roundtrip reversibility to the candidate bytes
                     if decoded.encode("utf-8") == bytes(raw):
-                        # Extra guard for 2-byte sequences: require either a C1/CP1252
-                        # byte OR known mojibake lead (Â=0xC2, Ã=0xC3, Ð=0xD0, Ñ=0xD1)
-                        # so genuine rare Latin-1 pairs remain untouched.
                         if seq_len >= 3 or lead_b in (0xC2, 0xC3, 0xD0, 0xD1) or (raw[1] < 0xA0):
                             out.append(decoded)
                             i += seq_len
@@ -301,6 +986,11 @@ def repair_style_payload(obj: Any) -> Any:
             repaired["design_spec_length"] = len(repaired["design_spec"])
         return repaired
     return obj
+
+
+# =====================================================================
+# Payload Validation & Formatting
+# =====================================================================
 
 
 def _numeric_id_hint(item_id: Any, message: str) -> str:
@@ -350,7 +1040,7 @@ def validate_payload_shape(cmd: str, data: Any) -> list[str]:
             if not isinstance(it, dict) or not it:
                 return [f"Malformed {cmd} response: empty or non-object item"]
             if "error" not in it and not any(
-                k in it for k in ("id", "uuid", "screen_id", "flow_id", "screenshots", "site", "page_url", "direct_image_url")
+                k in it for k in ("id", "uuid", "screen_id", "flow_id", "screenshots", "site", "app", "page_url", "direct_image_url")
             ):
                 return [f"Malformed {cmd} response: missing expected metadata keys"]
         return []
@@ -457,6 +1147,17 @@ def _extract_total_count(data: dict[str, Any]) -> int | None:
     return None
 
 
+def _record_display_name(r: dict[str, Any]) -> str:
+    site = r.get("site")
+    app = r.get("app")
+    return (
+        (site.get("name") if isinstance(site, dict) else None)
+        or (app.get("name") if isinstance(app, dict) else None)
+        or r.get("domain")
+        or f"Screen {r.get('uuid') or r.get('id') or '?'}"
+    ).strip()
+
+
 def fmt_screens_md(data: dict[str, Any]) -> str:
     records = data.get("records") or []
     total = _extract_total_count(data)
@@ -477,16 +1178,17 @@ def fmt_screens_md(data: dict[str, Any]) -> str:
             continue
         sid = r.get("id")
         uuid = r.get("uuid")
-        site = r.get("site")
-        name = (
-            (site.get("name") if isinstance(site, dict) else None)
-            or r.get("domain")
-            or f"Screen {uuid or sid or '?'}"
-        ).strip()
-        title = (r.get("page_title") or "").strip()
+        name = _record_display_name(r)
+        title = (r.get("page_title") or r.get("title") or "").strip()
         img = r.get("direct_image_url") or ""
         meta = _format_id_pair(uuid, sid)
-        lines.append(f"- **{name}** {meta}" + (f" — {title}" if title else ""))
+        tags: list[str] = []
+        if r.get("metadata_level"):
+            tags.append(str(r["metadata_level"]))
+        if r.get("in_cas") is True:
+            tags.append("cas")
+        tag_str = f" [{' '.join(tags)}]" if tags else ""
+        lines.append(f"- **{name}** {meta}{tag_str}" + (f" — {title}" if title else ""))
         if img:
             lines.append(f"  - image: {img}")
     return "\n".join(lines)
@@ -495,9 +1197,10 @@ def fmt_screens_md(data: dict[str, Any]) -> str:
 def fmt_similar_screens_md(data: dict[str, Any]) -> str:
     records = data.get("records") or []
     source = data.get("source") or "remote_api"
+    sim_kind = data.get("similarity_kind")
     lines = [f"# Refero Similar Screens ({len(records)} shown)"]
-    lines.append(f"> Source: `{source}`")
-    if source == "local_offline_db":
+    lines.append(f"> Source: `{source}`" + (f" · kind: `{sim_kind}`" if sim_kind else ""))
+    if source in LOCAL_SIMILARITY_SOURCES or sim_kind in ("same_domain", "local_other"):
         lines.append(
             "> Note: Local offline fallback returns same-domain/local records; "
             "this is NOT proven visual similarity."
@@ -507,13 +1210,8 @@ def fmt_similar_screens_md(data: dict[str, Any]) -> str:
             continue
         sid = r.get("id")
         uuid = r.get("uuid")
-        site = r.get("site")
-        name = (
-            (site.get("name") if isinstance(site, dict) else None)
-            or r.get("domain")
-            or f"Screen {uuid or sid or '?'}"
-        ).strip()
-        title = (r.get("page_title") or "").strip()
+        name = _record_display_name(r)
+        title = (r.get("page_title") or r.get("title") or "").strip()
         img = r.get("direct_image_url") or ""
         meta = _format_id_pair(uuid, sid)
         lines.append(f"- **{name}** {meta}" + (f" — {title}" if title else ""))
@@ -525,7 +1223,7 @@ def fmt_similar_screens_md(data: dict[str, Any]) -> str:
 def fmt_styles_md(data: dict[str, Any]) -> str:
     styles = data.get("styles") or []
     lines = [
-        f"# Refero Styles ({data.get('count', len(styles))} / {data.get('total_cached', '?')} in discovered catalog)"
+        f"# Refero Styles ({data.get('count', len(styles))} / {data.get('total_cached', '?')} in catalog)"
     ]
     for s in styles:
         if not isinstance(s, dict):
@@ -536,7 +1234,12 @@ def fmt_styles_md(data: dict[str, Any]) -> str:
 
 def fmt_flows_md(data: dict[str, Any]) -> str:
     records = data.get("records") or []
-    lines = [f"# Refero Flows ({len(records)} shown)"]
+    total = _extract_total_count(data)
+    lines = [
+        f"# Refero Flows ({len(records)} shown"
+        + (f" / {total} total" if total is not None else "")
+        + ")"
+    ]
     if data.get("source"):
         lines.append(f"> Source: `{data['source']}`")
     for r in records:
@@ -545,8 +1248,10 @@ def fmt_flows_md(data: dict[str, Any]) -> str:
         fid = r.get("id", "?")
         title = r.get("title") or r.get("name") or f"Flow {fid}"
         site = r.get("site")
+        app = r.get("app")
         sname = (
             (site.get("name") if isinstance(site, dict) else None)
+            or (app.get("name") if isinstance(app, dict) else None)
             or r.get("site_name")
             or r.get("domain")
             or ""
@@ -570,8 +1275,10 @@ def fmt_flow_detail_md(item: Any) -> str:
     fid = item.get("id", item.get("flow_id", "?"))
     title = item.get("title") or item.get("name") or f"Flow {fid}"
     site = item.get("site")
+    app = item.get("app")
     sname = (
         (site.get("name") if isinstance(site, dict) else None)
+        or (app.get("name") if isinstance(app, dict) else None)
         or item.get("site_name")
         or item.get("domain")
         or ""
@@ -587,13 +1294,7 @@ def fmt_flow_detail_md(item: Any) -> str:
             continue
         meta = _format_id_pair(scr.get("uuid"), scr.get("id"))
         stitle = (scr.get("page_title") or scr.get("title") or "").strip()
-        img = scr.get("direct_image_url") or ""
-        if not img:
-            raw_url = scr.get("url")
-            if isinstance(raw_url, list) and raw_url:
-                img = str(raw_url[0])
-            elif isinstance(raw_url, str):
-                img = raw_url
+        img = _extract_image_url_from_record(scr) or ""
         step_line = f"{idx}. {meta}" + (f" — {stitle}" if stitle else "")
         lines.append(step_line)
         if img:
@@ -645,7 +1346,11 @@ def fmt_sites_or_apps_md(data: dict[str, Any], kind: str) -> str:
         )
         entries.append((str(name), uid_part, domain, desc))
 
-    shown_label = f"{len(entries)} records shown" if unique_names and len(unique_names) != len(entries) else f"{len(entries)} shown"
+    shown_label = (
+        f"{len(entries)} records shown"
+        if unique_names and len(unique_names) != len(entries)
+        else f"{len(entries)} shown"
+    )
     if unique_names and len(unique_names) != len(entries):
         unit = "app" if kind.lower() == "apps" else "site"
         plural = "" if len(unique_names) == 1 else "s"
@@ -670,7 +1375,7 @@ def fmt_catalog_md(data: dict[str, Any]) -> str:
         if not isinstance(item, dict):
             continue
         name = item.get("name") or item.get("title") or "Unknown"
-        domain = item.get("domain") or item.get("url") or ""
+        domain = item.get("domain") or item.get("store_url") or item.get("url") or ""
         desc = (item.get("description") or "").strip().replace("\n", " ")
         if len(desc) > 110:
             desc = desc[:107] + "..."
@@ -734,15 +1439,15 @@ def fmt_single_screen_md(item: Any) -> str:
         msg = _numeric_id_hint(sid, str(item["error"]))
         return f"ERROR (`{sid}`): {msg}"
 
-    site = item.get("site")
-    name = (
-        (site.get("name") if isinstance(site, dict) else None)
-        or item.get("domain")
-        or f"Screen {item.get('uuid') or item.get('id') or item.get('screen_id') or '?'}"
-    )
+    name = _record_display_name(item)
     meta = _format_id_pair(item.get("uuid"), item.get("id", item.get("screen_id")))
     lines = [f"## {name} {meta}"]
 
+    if item.get("metadata_level"):
+        lines.append(f"- metadata_level: `{item['metadata_level']}`" + (" (CAS indexed)" if item.get("in_cas") else ""))
+    title = (item.get("page_title") or item.get("title") or "").strip()
+    if title:
+        lines.append(f"- title: {title}")
     if item.get("page_url"):
         lines.append(f"- page: {item['page_url']}")
     if item.get("direct_image_url"):
@@ -793,7 +1498,8 @@ def fmt_download_md(data: dict[str, Any]) -> str:
     lines.append(f"- output_dir: `{data.get('output_directory', '')}`")
     for f in data.get("files") or []:
         path = f.get("saved_to") or f.get("local_path") or ""
-        lines.append(f"- saved `{f.get('screen_id')}` -> `{path}` ({f.get('file_size_kb', '?')} KB)")
+        stor = f" [{f['storage']}]" if f.get("storage") else ""
+        lines.append(f"- saved `{f.get('screen_id')}` -> `{path}` ({f.get('file_size_kb', '?')} KB){stor}")
     for fail in data.get("failures") or []:
         sid = fail.get("screen_id")
         err = _numeric_id_hint(sid, str(fail.get("error", "")))
@@ -801,18 +1507,37 @@ def fmt_download_md(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _check_sqlite_valid(db_path: Path) -> bool:
+# =====================================================================
+# Doctor Diagnostics
+# =====================================================================
+
+
+def _check_sqlite_valid(db_path: Path, required_tables: tuple[str, ...] = ()) -> bool:
     if not db_path.is_file():
         return False
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if required_tables:
+                return all(t in tables for t in required_tables)
             return True
         finally:
             conn.close()
     except sqlite3.Error:
         return False
+
+
+def _sqlite_count(db_path: Path, table: str) -> int:
+    conn = _open_ro_sqlite(db_path)
+    if conn is None:
+        return 0
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
 
 
 def _check_json_list_valid(path: Path) -> bool:
@@ -825,22 +1550,58 @@ def _check_json_list_valid(path: Path) -> bool:
         return False
 
 
+def _inspect_gdrive_status(data_dir: Path | None) -> dict[str, Any]:
+    shards_path = _gdrive_shards_path(data_dir)
+    if not shards_path:
+        return {"configured": False, "mode": None, "shards_count": 0, "oauth_ready": False}
+    try:
+        cfg = json.loads(shards_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"configured": False, "mode": "invalid", "shards_count": 0, "oauth_ready": False}
+    shards = cfg.get("shards") if isinstance(cfg.get("shards"), dict) else {}
+    configured_shards = sum(1 for v in shards.values() if isinstance(v, str) and v.strip())
+    mode = str(cfg.get("mode") or "oauth").strip().lower()
+    oauth_ready = False
+    if mode == "oauth":
+        remote_name = str(cfg.get("remote_name") or "refero-gdrive")
+        rclone_cfg = Path(str(cfg.get("rclone_config") or "~/.secrets/rclone-refero.conf")).expanduser()
+        tok, _ = _read_rclone_drive_token(rclone_cfg, remote_name)
+        oauth_ready = bool(tok)
+    elif mode == "public_link":
+        oauth_ready = configured_shards > 0
+    elif mode == "ssh_cas":
+        ssh_host = str(cfg.get("ssh_host") or "").strip()
+        remote_root = str(cfg.get("remote_root") or "").strip()
+        configured_shards = 1 if (ssh_host and remote_root) else 0
+        oauth_ready = bool(ssh_host and remote_root)
+    return {
+        "configured": configured_shards > 0,
+        "mode": mode,
+        "shards_count": configured_shards,
+        "oauth_ready": oauth_ready,
+    }
+
+
 def run_doctor(*, search_root: Path | None = None) -> dict[str, Any]:
-    offline_req = is_offline_requested()
+    data_dir = resolve_data_dir(strict=True)
+    offline_req = is_offline_requested(data_dir=data_dir)
     server_path, server_version = locate_server_module(
         offline_requested=offline_req,
         search_root=search_root,
     )
-    data_dir = server_path.parent / "data"
-    db_path = data_dir / "refero_local.db"
-    styles_index = data_dir / "styles" / "index.json"
-    catalogs_dir = data_dir / "catalogs"
+    server_sha = _sha256_file(server_path)
+
+    # Legacy server-relative mirror paths (preserved for backward compatibility)
+    legacy_data = server_path.parent / "data"
+    db_path = legacy_data / "refero_local.db"
+    styles_index = legacy_data / "styles" / "index.json"
+    catalogs_dir = legacy_data / "catalogs"
     catalog_files = [
         catalogs_dir / "sites.json",
         catalogs_dir / "apps.json",
         catalogs_dir / "sites_full.json",
     ]
-    media_dir = data_dir / "media"
+    media_dir = legacy_data / "media"
 
     db_present = db_path.is_file()
     styles_present = styles_index.is_file()
@@ -852,22 +1613,97 @@ def run_doctor(*, search_root: Path | None = None) -> dict[str, Any]:
     catalogs_valid = any(_check_json_list_valid(p) for p in catalog_files) if catalogs_present else False
     media_valid = media_present and any(p.is_file() for p in media_dir.rglob("*"))
 
+    # New separated dataset (REFERO_DATA_DIR / ~/storage/projects/design/refero)
+    ds_styles_count = 0
+    ds_flows_count = 0
+    ds_screens_count = 0
+    ds_zip_cas_count = 0
+    ds_local_cas_files = 0
+    ds_catalogs_valid = False
+    ds_styles_index_valid = False
+    ds_search_index_valid = False
+    ds_zip_cas_valid = False
+
+    if data_dir is not None:
+        s_idx = data_dir / "styles" / "index.json"
+        if s_idx.is_file():
+            try:
+                parsed_styles = json.loads(s_idx.read_text(encoding="utf-8"))
+                if isinstance(parsed_styles, list):
+                    ds_styles_index_valid = len(parsed_styles) > 0
+                    ds_styles_count = len(parsed_styles)
+            except (OSError, ValueError):
+                pass
+        elif (data_dir / "styles").is_dir():
+            ds_styles_count = sum(1 for p in (data_dir / "styles").iterdir() if p.is_dir() and (p / "spec.json").is_file())
+
+        search_db = data_dir / "local_search_index.sqlite"
+        if _check_sqlite_valid(search_db, ("screens", "flows")):
+            ds_search_index_valid = True
+            ds_screens_count = _sqlite_count(search_db, "screens")
+            ds_flows_count = _sqlite_count(search_db, "flows")
+        elif (data_dir / "fleet" / "flows").is_dir():
+            ds_flows_count = sum(1 for _ in (data_dir / "fleet" / "flows").glob("*.json"))
+
+        zip_db = data_dir / "zip_cas_index.sqlite"
+        if _check_sqlite_valid(zip_db, ("entries", "shards")):
+            ds_zip_cas_valid = True
+            ds_zip_cas_count = _sqlite_count(zip_db, "entries")
+
+        cas_img_dir = data_dir / "fleet" / "images"
+        if cas_img_dir.is_dir():
+            ds_local_cas_files = sum(1 for p in cas_img_dir.rglob("*.jpg") if p.is_file())
+
+        cat_dir = data_dir / "_catalogs"
+        ds_catalogs_valid = any(
+            _check_json_list_valid(cat_dir / name)
+            for name in ("sites_available.json", "apps_available.json", "sites_full.json", "sites.json", "apps.json")
+        )
+
+    gdrive_info = _inspect_gdrive_status(data_dir)
+
     return {
         "server_version": server_version,
         "server_path": str(server_path),
+        "server_sha256": server_sha,
+        "server_revision_pinned": server_sha == PINNED_SERVER_SHA256,
         "offline_requested": offline_req,
         "offline_supported": server_version in OFFLINE_CAPABLE_VERSIONS,
+        "data_dir": str(data_dir) if data_dir else None,
         "mirror": {
             "database": db_present,
-            "styles": styles_present,
-            "catalogs": catalogs_present,
-            "media": media_present,
+            "styles": styles_present or ds_styles_count > 0,
+            "catalogs": catalogs_present or ds_catalogs_valid,
+            "media": media_present or ds_local_cas_files > 0,
         },
         "mirror_valid": {
             "database": db_valid,
-            "styles": styles_valid,
-            "catalogs": catalogs_valid,
-            "media": media_valid,
+            "styles": styles_valid or ds_styles_index_valid or ds_styles_count > 0,
+            "catalogs": catalogs_valid or ds_catalogs_valid,
+            "media": media_valid or ds_local_cas_files > 0,
+        },
+        "dataset": {
+            "detected": data_dir is not None,
+            "styles_count": ds_styles_count,
+            "flows_count": ds_flows_count,
+            "screens_indexed": ds_screens_count,
+            "search_index_valid": ds_search_index_valid,
+            "catalogs_valid": ds_catalogs_valid,
+            "zip_cas_valid": ds_zip_cas_valid,
+            "zip_cas_entries": ds_zip_cas_count,
+            "local_cas_cached_files": ds_local_cas_files,
+            "gdrive": gdrive_info,
+        },
+        "capabilities": {
+            "styles": ds_styles_count > 0 or styles_valid or not offline_req,
+            "flows": ds_flows_count > 0 or db_valid or not offline_req,
+            "screen_search": ds_search_index_valid or ds_catalogs_valid or db_valid or not offline_req,
+            "product_catalog": ds_catalogs_valid or catalogs_valid or not offline_req,
+            "local_images": ds_local_cas_files > 0 or media_valid,
+            "gdrive_range_images": (
+                (ds_zip_cas_valid and gdrive_info["configured"] and gdrive_info["oauth_ready"])
+                or (gdrive_info["mode"] == "ssh_cas" and gdrive_info["configured"])
+            ),
         },
         "token_configured": bool(os.environ.get("REFERO_TOKEN", "").strip()),
     }
@@ -876,12 +1712,15 @@ def run_doctor(*, search_root: Path | None = None) -> dict[str, Any]:
 def fmt_doctor_md(data: dict[str, Any]) -> str:
     m = data["mirror"]
     mv = data["mirror_valid"]
+    ds = data.get("dataset") or {}
+    gd = ds.get("gdrive") or {}
+    caps = data.get("capabilities") or {}
     lines = [
         "# Refero CLI Doctor",
-        f"- server_version: `{data['server_version']}`",
+        f"- server_version: `{data['server_version']}` (pinned_348a042=`{data.get('server_revision_pinned')}`)",
         f"- server_path: `{data['server_path']}`",
-        f"- offline_requested: `{data['offline_requested']}`",
-        f"- offline_supported: `{data['offline_supported']}`",
+        f"- offline_requested: `{data['offline_requested']}` (offline_supported=`{data['offline_supported']}`)",
+        f"- data_dir: `{data.get('data_dir')}`",
         f"- token_configured: `{data['token_configured']}`",
         (
             "- mirror (present / valid): "
@@ -890,8 +1729,29 @@ def fmt_doctor_md(data: dict[str, Any]) -> str:
             f"catalogs={m['catalogs']}/{mv['catalogs']}, "
             f"media={m['media']}/{mv['media']}"
         ),
+        (
+            "- dataset: "
+            f"styles={ds.get('styles_count', 0)}, "
+            f"flows={ds.get('flows_count', 0)}, "
+            f"screens_indexed={ds.get('screens_indexed', 0)}, "
+            f"zip_cas_entries={ds.get('zip_cas_entries', 0)}, "
+            f"local_cas_cached={ds.get('local_cas_cached_files', 0)}"
+        ),
+        (
+            "- gdrive_range: "
+            f"configured={gd.get('configured', False)}, "
+            f"mode={gd.get('mode')}, "
+            f"shards={gd.get('shards_count', 0)}, "
+            f"oauth_ready={gd.get('oauth_ready', False)}"
+        ),
+        "- capabilities: " + ", ".join(f"{k}={v}" for k, v in caps.items()),
     ]
     return "\n".join(lines)
+
+
+# =====================================================================
+# Argument Validation & Styles Helpers
+# =====================================================================
 
 
 def _positive_int(name: str, value: int) -> int:
@@ -912,8 +1772,8 @@ def _validate_ids(kind: str, ids: list[str]) -> list[str]:
     return cleaned
 
 
-def _search_styles_single_pass(refero: Any, query: str, limit: int) -> dict[str, Any]:
-    """Single-pass featured catalog load + honest matching across siteName/url/description/tags."""
+def _search_styles_single_pass(refero: Any, query: str, limit: int, *, offline: bool) -> dict[str, Any]:
+    """Single-pass styles catalog load + honest matching across siteName/url/description/tags."""
     load_fn = getattr(refero, "load_styles_catalog", None)
     style_cache = getattr(refero, "STYLE_CACHE", None)
     if callable(load_fn) and isinstance(style_cache, dict):
@@ -923,7 +1783,7 @@ def _search_styles_single_pass(refero: Any, query: str, limit: int) -> dict[str,
             except TypeError:
                 load_fn()
         if not style_cache:
-            if is_offline_requested():
+            if offline:
                 return {"error": "Styles catalog not found in local offline mirror"}
             return {"error": "Failed to fetch styles catalog from styles.refero.design (0 styles discovered)"}
         q_lower = query.lower().strip()
@@ -978,7 +1838,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="refero-query.py",
-        description="On-demand CLI for Refero UI/UX screens, design systems, flows, and catalogs.",
+        description="On-demand CLI for Refero UI/UX screens, design systems, flows, and private Google Drive CAS.",
     )
     p.add_argument(
         "--format",
@@ -998,12 +1858,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_sty = sub.add_parser(
         "search-styles",
         parents=[fmt_parent],
-        help=(
-            "List or filter styles in the discovered styles.refero.design featured catalog "
-            "(matches siteName/URL/tags/description; e.g. 'search-styles --limit 20' or 'search-styles Raycast')."
-        ),
+        help="List or filter design systems from the local mirror (1,342 styles) or featured catalog.",
     )
-    s_sty.add_argument("query", nargs="?", default="", help="Optional filter (brand/site name or URL).")
+    s_sty.add_argument("query", nargs="?", default="", help="Optional filter (brand/site name, URL, tags, description).")
     s_sty.add_argument("--limit", type=int, default=20)
 
     g_sty = sub.add_parser(
@@ -1032,7 +1889,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim = sub.add_parser(
         "similar-screens",
         parents=[fmt_parent],
-        help="Fetch visually/functionally similar screens for a screen UUID.",
+        help="Fetch similar screens for a screen UUID (local fallback is same-domain/local, not visual similarity).",
     )
     sim.add_argument("screen_id", help="Target screen UUID (legacy numeric ID also accepted).")
     sim.add_argument("--platform", choices=("web", "ios"), default="web")
@@ -1041,16 +1898,16 @@ def build_parser() -> argparse.ArgumentParser:
     d_scr = sub.add_parser(
         "download-screen",
         parents=[fmt_parent],
-        help="Download full-resolution screenshot JPG(s) to an explicit --output-dir.",
+        help="Download full-resolution screenshot JPG(s) to an explicit absolute --output-dir.",
     )
     d_scr.add_argument("screen_ids", nargs="+", help="One or more screen UUIDs (legacy numeric IDs also accepted).")
     d_scr.add_argument(
         "--output-dir",
         required=True,
-        help="Explicit destination directory (required; never defaults to cwd).",
+        help="Explicit absolute destination directory (required; never defaults to cwd).",
     )
-    d_scr.add_argument("--all-slices", action="store_true", help="Download all vertical slices.")
-    d_scr.add_argument("--stitch", action="store_true", help="Stitch vertical slices (requires Pillow).")
+    d_scr.add_argument("--all-slices", action="store_true", help="Download all vertical slices (remote mode).")
+    d_scr.add_argument("--stitch", action="store_true", help="Stitch vertical slices (requires Pillow, remote mode).")
 
     s_site = sub.add_parser("search-site", parents=[fmt_parent], help="Search web sites and design collections.")
     s_site.add_argument("query", help="Site/domain keyword (e.g. linear).")
@@ -1067,7 +1924,7 @@ def build_parser() -> argparse.ArgumentParser:
     cat.add_argument("--search", default="", help="Optional substring filter.")
     cat.add_argument("--limit", type=int, default=20)
 
-    sub.add_parser("doctor", parents=[fmt_parent], help="Run local zero-network server & offline-mirror diagnostics.")
+    sub.add_parser("doctor", parents=[fmt_parent], help="Run local zero-network server, dataset & Google Drive CAS diagnostics.")
 
     return p
 
@@ -1098,7 +1955,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        # Validate CLI parameters before importing/calling proxy
+        data_dir = resolve_data_dir(strict=True)
+        offline = is_offline_requested(data_dir=data_dir)
+
         if cmd == "search-screens":
             _positive_int("page", args.page)
             _positive_int("per-page", args.per_page)
@@ -1115,33 +1974,49 @@ def main(argv: list[str] | None = None) -> int:
             _positive_int("limit", args.limit)
         elif cmd == "download-screen":
             args.screen_ids = _validate_ids("screen", args.screen_ids)
-            if not str(args.output_dir).strip():
-                raise ReferoConfigError("--output-dir must be a non-empty directory path")
+            raw_out = str(args.output_dir).strip()
+            if not raw_out:
+                raise ReferoConfigError("--output-dir must be a non-empty absolute directory path")
+            expanded_out = Path(raw_out).expanduser()
+            if not expanded_out.is_absolute():
+                raise ReferoConfigError(f"--output-dir must be an absolute path (got {raw_out!r})")
+            args.output_dir = str(expanded_out)
         elif cmd in ("search-site", "search-app"):
             _positive_int("page", args.page)
             _positive_int("per-page", args.per_page)
         elif cmd == "catalog":
             _positive_int("limit", args.limit)
 
-        server_path, _server_ver = locate_server_module()
-        refero = load_refero(server_path)
+        server_path, _server_ver = locate_server_module(offline_requested=offline)
+        refero = load_refero(server_path, data_dir=data_dir, offline=offline)
     except ReferoConfigError as exc:
         _emit_error(fmt, cmd, str(exc))
         return 2
 
     try:
+        has_local_index = data_dir is not None and _local_search_index_path(data_dir) is not None
+
         if cmd == "search-screens":
-            require_callables(refero, ("refero_search_screens",))
-            data = refero.refero_search_screens(
-                args.query, platform=args.platform, order=args.order, page=args.page, per_page=args.per_page
-            )
-            if isinstance(data, dict) and isinstance(data.get("records"), list) and len(data["records"]) > args.per_page:
-                data["records"] = data["records"][: args.per_page]
+            data = None
+            if offline and has_local_index and data_dir is not None:
+                data = _local_index_search_screens(
+                    data_dir, args.query, platform=args.platform, page=args.page, per_page=args.per_page
+                )
+            if data is None:
+                require_callables(refero, ("refero_search_screens",))
+                data = refero.refero_search_screens(
+                    args.query, platform=args.platform, order=args.order, page=args.page, per_page=args.per_page
+                )
+                data = _filter_non_screen_records(data)
+                if isinstance(data, dict) and isinstance(data.get("records"), list) and len(data["records"]) > args.per_page:
+                    data["records"] = data["records"][: args.per_page]
             render_md = fmt_screens_md
+
         elif cmd == "search-styles":
-            data = _search_styles_single_pass(refero, args.query, args.limit)
+            data = _search_styles_single_pass(refero, args.query, args.limit, offline=offline)
             data = repair_style_payload(data)
             render_md = fmt_styles_md
+
         elif cmd == "get-style":
             require_callables(refero, ("refero_get_style",))
             _preload_styles_once(refero)
@@ -1153,10 +2028,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             data = repair_style_payload(data)
             render_md = lambda d: "\n\n---\n\n".join(str(x) for x in d) if isinstance(d, list) else str(d)
+
         elif cmd == "search-flows":
-            require_callables(refero, ("refero_search_flows",))
-            data = refero.refero_search_flows(args.query, platform=args.platform, page=args.page)
+            data = None
+            if offline and has_local_index and data_dir is not None:
+                data = _local_index_search_flows(data_dir, args.query, platform=args.platform, page=args.page)
+            if data is None:
+                require_callables(refero, ("refero_search_flows",))
+                data = refero.refero_search_flows(args.query, platform=args.platform, page=args.page)
             render_md = fmt_flows_md
+
         elif cmd == "get-flow":
             require_callables(refero, ("refero_get_flow",))
             ids = args.flow_ids
@@ -1165,9 +2046,19 @@ def main(argv: list[str] | None = None) -> int:
                 flow_ids=ids if len(ids) > 1 else None,
             )
             render_md = fmt_flow_detail_md
+
         elif cmd == "get-screen":
             ids = args.screen_ids
-            if args.content:
+            if offline and has_local_index and data_dir is not None:
+                items = []
+                for sid in ids:
+                    rec = _local_index_get_screen(data_dir, sid)
+                    if rec is not None:
+                        items.append(rec)
+                    else:
+                        items.append({"error": "Screen not found in local dataset index", "screen_id": sid})
+                data = items[0] if len(items) == 1 else items
+            elif args.content:
                 require_callables(refero, ("refero_get_screen_content",))
                 data = (
                     refero.refero_get_screen_content(ids[0])
@@ -1181,40 +2072,67 @@ def main(argv: list[str] | None = None) -> int:
                     screen_ids=ids if len(ids) > 1 else None,
                 )
             render_md = fmt_single_screen_md
+
         elif cmd == "similar-screens":
-            require_callables(refero, ("refero_get_similar_screens",))
-            data = refero.refero_get_similar_screens(
-                args.screen_id, limit=args.limit, platform=args.platform
-            )
+            data = None
+            if offline and has_local_index and data_dir is not None:
+                data = _local_index_similar_screens(
+                    data_dir, args.screen_id, platform=args.platform, limit=args.limit
+                )
+            if data is None:
+                require_callables(refero, ("refero_get_similar_screens",))
+                data = refero.refero_get_similar_screens(
+                    args.screen_id, limit=args.limit, platform=args.platform
+                )
             render_md = fmt_similar_screens_md
+
         elif cmd == "download-screen":
-            require_callables(refero, ("refero_download_screen",))
             ids = args.screen_ids
-            out_dir = str(Path(args.output_dir).expanduser())
-            data = refero.refero_download_screen(
-                screen_id=ids[0] if len(ids) == 1 else None,
-                screen_ids=ids if len(ids) > 1 else None,
-                output_dir=out_dir,
-                all_slices=args.all_slices,
-                stitch=args.stitch,
+            out_dir = Path(args.output_dir)
+            use_local_cas_engine = (
+                data_dir is not None
+                and (_local_search_index_path(data_dir) is not None or _zip_cas_index_path(data_dir) is not None)
+                and not args.all_slices
+                and not args.stitch
             )
+            if use_local_cas_engine and data_dir is not None:
+                data = _local_and_gdrive_download_screens(
+                    data_dir,
+                    ids,
+                    out_dir,
+                    refero_mod=refero,
+                    allow_remote_fallback=not offline,
+                )
+            else:
+                require_callables(refero, ("refero_download_screen",))
+                data = refero.refero_download_screen(
+                    screen_id=ids[0] if len(ids) == 1 else None,
+                    screen_ids=ids if len(ids) > 1 else None,
+                    output_dir=str(out_dir),
+                    all_slices=args.all_slices,
+                    stitch=args.stitch,
+                )
             render_md = fmt_download_md
+
         elif cmd == "search-site":
             require_callables(refero, ("refero_search_site",))
             data = refero.refero_search_site(args.query, page=args.page, per_page=args.per_page)
             if isinstance(data, dict) and isinstance(data.get("records"), list) and len(data["records"]) > args.per_page:
                 data["records"] = data["records"][: args.per_page]
             render_md = lambda d: fmt_sites_or_apps_md(d, "Sites")
+
         elif cmd == "search-app":
             require_callables(refero, ("refero_search_app",))
             data = refero.refero_search_app(args.query, page=args.page, per_page=args.per_page)
             if isinstance(data, dict) and isinstance(data.get("records"), list) and len(data["records"]) > args.per_page:
                 data["records"] = data["records"][: args.per_page]
             render_md = lambda d: fmt_sites_or_apps_md(d, "Apps")
+
         elif cmd == "catalog":
             require_callables(refero, ("refero_get_catalog",))
             data = refero.refero_get_catalog(args.catalog_type, search=args.search, limit=args.limit)
             render_md = fmt_catalog_md
+
         else:
             parser.error(f"Unknown command: {cmd}")
             return 2
