@@ -198,6 +198,9 @@ while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
 link "$REPO" agents/skills/tern-android-deploy "$HOME/.gemini/config/skills/tern-android-deploy"
+for rule in verdict-first.md multipart-answer.md; do
+  link "$REPO" "omp/rules/$rule" "$HOME/.gemini/config/rules/$rule"
+done
 
 # ── Optional private overlay ───────────────────────────────────────────────
 WT_LOCAL=""
