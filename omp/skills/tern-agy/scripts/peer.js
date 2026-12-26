@@ -3,7 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -206,13 +206,24 @@ export function confirmOmpAnchor(view, anchor, foreground, journal, processes) {
   return pane;
 }
 
+export function resolveExe(path, { realpath = realpathSync, readlink = readlinkSync } = {}) {
+  try {
+    return realpath(path);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    const raw = path.startsWith('/proc/') ? readlink(path) : path;
+    if (!raw.endsWith(' (deleted)')) throw error;
+    return realpath(raw.slice(0, -' (deleted)'.length));
+  }
+}
+
 export function procIdentity(pid) {
   const { parent, started } = procStat(pid);
   const root = `/proc/${pid}`;
   return {
     parent,
     started,
-    exe: realpathSync(`${root}/exe`),
+    exe: resolveExe(`${root}/exe`),
     args: readFileSync(`${root}/cmdline`, 'utf8').split('\0').slice(1, -1),
   };
 }
@@ -365,7 +376,7 @@ export function exchange(query, anchor, block, target, payload) {
 
 export function connect(env = process.env) {
   requireThat(!env.OPENTERN_PANE && env.TERN_EXE?.startsWith('/') && env.TERN_PANE_SOCKET && env.XDG_RUNTIME_DIR, 'Requires native Tern, not OpenTern or a detached CLI');
-  const exe = realpathSync(env.TERN_EXE);
+  const exe = resolveExe(env.TERN_EXE);
   const socket = env.TERN_PANE_SOCKET;
   requireThat(lstatSync(socket).isSocket() && (!env.TERN_DAEMON_SOCKET || env.TERN_DAEMON_SOCKET === socket), 'Inconsistent Tern socket');
   function query(key, op, ...tail) {

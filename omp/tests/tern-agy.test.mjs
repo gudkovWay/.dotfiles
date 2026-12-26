@@ -14,7 +14,7 @@ import {
 import { afterFlush, hash, journalWindow, verifiedTurn } from '../skills/tern-agy/scripts/turn.mjs';
 import {
   ancestors, binding, confirmOmpAnchor, decodeState, finalReply, isLaunching, launchInfo, locate,
-  marker, nextTurn, observe, planOpen, procIdentity, procStat, resolveOmpForeground, sameTab, validatePeer,
+  marker, nextTurn, observe, planOpen, procIdentity, procStat, resolveExe, resolveOmpForeground, sameTab, validatePeer,
 } from '../skills/tern-agy/scripts/peer.js';
 
 const session = 'cccccccc-1111-2222-3333-444444444444';
@@ -661,4 +661,71 @@ test('window.luau ensure_split validates lowercase UUID sessionId and launches e
   assert.match(luau, /if not isLowerUuid\(r\.sessionId\) then[\s\S]*invalid-session-id/);
   assert.match(luau, /local parts = \{ 'exec' \}/);
   assert.match(luau, /table\.insert\(parts, '--session-id=' \.\. r\.sessionId\)/);
+});
+
+test('resolveExe handles (deleted) /proc/<pid>/exe and TERN_EXE paths after live binary updates', t => {
+  const dir = sandbox(t);
+  const realBin = join(dir, 'tern-real');
+  const linkBin = join(dir, 'tern');
+  writeFileSync(realBin, '#!/bin/sh\n');
+  symlinkSync(realBin, linkBin);
+
+  // Regular path and symlink resolve directly
+  assert.equal(resolveExe(realBin), realBin);
+  assert.equal(resolveExe(linkBin), realBin);
+
+  // TERN_EXE ending with " (deleted)" resolves to the live replacement binary
+  assert.equal(resolveExe(`${linkBin} (deleted)`), realBin);
+  assert.equal(resolveExe(`${realBin} (deleted)`), realBin);
+
+  // Non-deleted ENOENT and unreplaced deleted binary fail closed with ENOENT
+  assert.throws(() => resolveExe(join(dir, 'missing')), { code: 'ENOENT' });
+  assert.throws(() => resolveExe(`${join(dir, 'missing')} (deleted)`), { code: 'ENOENT' });
+
+  // Non-/proc symlink pointing to a " (deleted)" target does NOT call readlink
+  const fakeLink = join(dir, 'fake-link');
+  symlinkSync(`${realBin} (deleted)`, fakeLink);
+  assert.throws(() => resolveExe(fakeLink), { code: 'ENOENT' });
+
+  // /proc/<pid>/exe returning "<path> (deleted)" re-resolves via realpath
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  assert.equal(
+    resolveExe('/proc/4242/exe', {
+      realpath: p => {
+        if (p === '/proc/4242/exe') throw enoent();
+        if (p === linkBin) return realBin;
+        throw enoent();
+      },
+      readlink: p => {
+        assert.equal(p, '/proc/4242/exe');
+        return `${linkBin} (deleted)`;
+      },
+    }),
+    realBin,
+  );
+
+  // /proc/<pid>/exe whose target does NOT end with " (deleted)" fails closed
+  assert.throws(
+    () => resolveExe('/proc/4242/exe', {
+      realpath: () => { throw enoent(); },
+      readlink: () => '/opt/tern',
+    }),
+    { code: 'ENOENT' },
+  );
+
+  // Non-ENOENT errors (e.g. EACCES) propagate without calling readlink
+  assert.throws(
+    () => resolveExe('/proc/4242/exe', {
+      realpath: () => { throw eacces(); },
+      readlink: () => { throw new Error('readlink must not run on EACCES'); },
+    }),
+    { code: 'EACCES' },
+  );
+
+  // Double " (deleted)" suffix only strips once and fails closed
+  assert.throws(
+    () => resolveExe(`${realBin} (deleted) (deleted)`),
+    { code: 'ENOENT' },
+  );
 });
