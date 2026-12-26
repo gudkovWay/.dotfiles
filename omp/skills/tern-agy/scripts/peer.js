@@ -53,13 +53,24 @@ export function sameTab(view, anchor, block) {
 
 // Tern's configured login shell usually wraps `split -- PROGRAM ARGS` in one -c argument.
 // This metadata is only for duplicate suppression and launch reporting; identity uses /proc.
-export function launchInfo(peer, home) {
-  const args = peer.args ?? [];
+export function launchCommand(peer) {
+  const args = peer?.args ?? [];
   const shell = args.findIndex(arg => /^-[a-z]*c$/.test(arg));
-  const command = shell < 0 ? [peer.program, ...args].join(' ') : args[shell + 1] ?? '';
+  return shell < 0 ? [peer?.program ?? '', ...args].join(' ') : args[shell + 1] ?? '';
+}
+
+export function isLaunching(peer, kind, home = homedir()) {
+  const command = launchCommand(peer);
+  if (kind === 'agy') return /(?:^|[\s/'"])tern\s+acp\s+(?:agy|--typed=agy)(?:\s|$)/.test(command);
+  if (kind === 'omp') return /(?:^|[\s/'"])omp(?:-client|-runtime)?(?:\s|$)/.test(command);
+  return false;
+}
+
+export function launchInfo(peer, home) {
+  const command = launchCommand(peer);
   const guard = join(home, '.config/worktrunk/projects/guarded-run');
   const guarded = command.startsWith(`${guard} --need 3200M --wait 60 --runtime 0 -- `);
-  const launching = /(?:^|[\s/])tern\s+acp\s+(?:agy|--typed=agy)(?:\s|$)/.test(command);
+  const launching = isLaunching(peer, 'agy', home);
   return { guarded, launching };
 }
 // Include a split whose AGY command is still starting. Never address a peer by title.
@@ -108,24 +119,65 @@ export function binding(state, block) {
   return { id, pid, started };
 }
 
-export function proc(pid) {
-  const root = `/proc/${pid}`;
-  const stat = readFileSync(`${root}/stat`, 'utf8');
-  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-  return { parent: Number(fields[1]), started: fields[19], exe: realpathSync(`${root}/exe`),
-    args: readFileSync(`${root}/cmdline`, 'utf8').split('\0').slice(1, -1) };
+export function procStat(pid) {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const end = stat.lastIndexOf(')');
+  requireThat(end > 0, 'Malformed /proc stat');
+  const fields = stat.slice(end + 2).split(' ');
+  const parent = Number(fields[1]);
+  const started = fields[19];
+  requireThat(Number.isSafeInteger(parent) && parent >= 0 && /^\d+$/.test(started ?? ''), 'Malformed /proc stat');
+  return { parent, started };
 }
 
-export function validatePeer(target, info, processFor, ternExe) {
+export function procIdentity(pid) {
+  const { parent, started } = procStat(pid);
+  const root = `/proc/${pid}`;
+  return {
+    parent,
+    started,
+    exe: realpathSync(`${root}/exe`),
+    args: readFileSync(`${root}/cmdline`, 'utf8').split('\0').slice(1, -1),
+  };
+}
+
+export const proc = procIdentity;
+
+export function ancestors(startPid, statFor = procStat, limit = 32) {
+  const parents = new Set();
+  let pid = startPid;
+  while (Number.isSafeInteger(pid) && pid > 1 && parents.size < limit && !parents.has(pid)) {
+    parents.add(pid);
+    let next;
+    try { next = statFor(pid).parent; }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'ESRCH') break;
+      throw error;
+    }
+    if (!Number.isSafeInteger(next) || next <= 1) break;
+    pid = next;
+  }
+  return parents;
+}
+
+export function validatePeer(target, info, processFor = procIdentity, ternExe, statFor = processFor === procIdentity ? procStat : processFor) {
   const p = processFor(target.pid);
   const [cmd, agent] = p.args;
   requireThat(p.started === target.started && p.exe === ternExe && cmd === 'acp' &&
     (agent === 'agy' || agent === '--typed=agy' || (agent === '--resume' && p.args[2] === `agy:${target.id}`)),
     'ACP process changed or is not Tern AGY');
-  let pid = target.pid;
-  for (let i = 0; i < 12 && pid > 1; i++) {
+  if (target.pid === info.child?.pid) return p.args;
+  let pid = p.parent;
+  for (let i = 1; i < 12 && Number.isSafeInteger(pid) && pid > 1; i++) {
     if (pid === info.child?.pid) return p.args;
-    pid = processFor(pid).parent;
+    let next;
+    try { next = statFor(pid).parent; }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'ESRCH') break;
+      throw error;
+    }
+    if (!Number.isSafeInteger(next) || next === pid) break;
+    pid = next;
   }
   throw new Error('ACP process does not belong to this Tern block');
 }
@@ -188,9 +240,18 @@ export function exchange(query, anchor, block, target, payload) {
   const path = join(dir, randomBytes(16).toString('hex') + '.request');
   const ack = path + '.ack';
   const timeout = payload.action === 'wait' ? 125000 : 15000;
-  const record = JSON.stringify({ ...payload, expires: Math.floor((Date.now() + timeout) / 1000),
-    anchor: Number(anchor.pane), anchorPid: anchor.pid, anchorStart: proc(anchor.pid).started, tab: anchor.tab, block,
-    sender: process.pid, senderStart: proc(process.pid).started, pid: target.pid, started: target.started });
+  const record = JSON.stringify({
+    ...payload,
+    expires: Math.floor((Date.now() + timeout) / 1000),
+    anchor: Number(anchor.pane),
+    anchorPid: anchor.pid,
+    anchorStart: procStat(anchor.pid).started,
+    tab: anchor.tab,
+    ...(block != null ? { block } : {}),
+    sender: process.pid,
+    senderStart: procStat(process.pid).started,
+    ...(target ? { pid: target.pid, started: target.started } : {}),
+  });
   requireThat(Buffer.byteLength(record) <= 65536, 'Question too large');
   return new Promise((resolve, reject) => {
     const watcher = watch(dir, check);

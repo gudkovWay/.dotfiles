@@ -2,12 +2,20 @@
 if (process.env.OMP_TEST_PEER !== 'offline') process.exit(71);
 const marker = process.argv[2];
 process.title = 'omp';
-if (marker === 'tsp-peer') {
+if (marker === 'tsp-peer' || marker?.startsWith('--model=')) {
   // Minimal native composer and transcript, using the Tern TSP wire contract.
   process.stdin.setRawMode(true);
-  const { appendFileSync, writeFileSync } = require('node:fs');
-  const journal = `${process.env.HOME}/.omp/agent/sessions/test_12345678-1111-2222-3333-444444444444.jsonl`;
-  writeFileSync(journal, JSON.stringify({ type: 'session', id: '12345678-1111-2222-3333-444444444444' }) + '\n');
+  const { appendFileSync, mkdirSync, writeFileSync } = require('node:fs');
+  const { randomUUID } = require('node:crypto');
+  const cold = marker?.startsWith('--model=');
+  const sid = cold ? randomUUID() : '12345678-1111-2222-3333-444444444444';
+  const sessDir = `${process.env.HOME}/.omp/agent/sessions`;
+  mkdirSync(sessDir, { recursive: true });
+  const journal = `${sessDir}/${cold ? 'cold' : 'test'}_${sid}.jsonl`;
+  let initialized = !cold;
+  if (!cold) {
+    writeFileSync(journal, JSON.stringify({ type: 'session', id: sid }) + '\n');
+  }
   process.stdout.write(`\x1b]1337;SetUserVar=omp_session_file=${Buffer.from(journal).toString('base64')}\x07`);
   const send = (verb, data) => process.stdout.write(`\x1b_tsp;${verb};${JSON.stringify(data)}\x1b\\`);
   const sf = 's:1';
@@ -16,7 +24,7 @@ if (marker === 'tsp-peer') {
   send('q', { q: 'hello', v: [1], app: 'omp', features: ['send', 'edit'] });
   send('o', { id: sf, mode: 'inline', role: 'omp.session' });
   frame([
-    ['add', 'main', sf, null, { id: 'main', k: 'col', c: [
+    ['add', 'main', sf, null, { id: 'main', k: 'col', c: cold ? [] : [
       { id: 'question', k: 'text', p: { role: 'omp.user', text: 'Example?' } },
       { id: 'example', k: 'col', p: { role: 'omp.assistant' }, c: [
         { id: 'hidden', k: 'text', p: { role: 'omp.thinking', text: 'not-for-peer' } },
@@ -39,12 +47,17 @@ if (marker === 'tsp-peer') {
       if (!match) continue;
       const event = JSON.parse(match[1]);
       if (event.ev !== 'send' || event.id !== 'input' || event.sf !== sf) continue;
+      if (!initialized) {
+        writeFileSync(journal, JSON.stringify({ type: 'session', id: sid, version: 3 }) + '\n');
+        initialized = true;
+      }
       const record = (id, message) => appendFileSync(journal, JSON.stringify({ type: 'message', id, message }) + '\n');
-      record('u', { role: 'user', content: [{ type: 'text', text: event.text }] });
-      record('a', { role: 'assistant', model: 'gpt-6.3-astra', stopReason: 'stop', content: [
-        { type: 'thinking', thinking: 'not-for-peer' }, { type: 'text', text: 'OMP response' }] });
+      const replyText = cold ? 'Cold-start Astra reply' : 'OMP response';
+      record('u', { role: 'user', ...(cold ? { attribution: 'agent' } : {}), content: [{ type: 'text', text: event.text }] });
+      record('a', { role: 'assistant', model: 'gpt-6.3-astra', provider: 'openai-codex', stopReason: 'stop', content: [
+        { type: 'thinking', thinking: 'not-for-peer' }, { type: 'text', text: replyText }] });
       frame([['add', 'q', 'main', null, { id: 'q', k: 'text', p: { role: 'omp.user', text: event.text } }],
-        ['add', 'a', 'main', null, { id: 'a', k: 'text', p: { role: 'omp.assistant', text: 'OMP response' } }]]);
+        ['add', 'a', 'main', null, { id: 'a', k: 'text', p: { role: 'omp.assistant', text: replyText } }]]);
     }
   });
 } else {

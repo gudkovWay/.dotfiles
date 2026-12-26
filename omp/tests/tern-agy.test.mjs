@@ -2,13 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openPeer, peerCommand } from '../extensions/agy/index.js';
-import { contextData, pair, reserve, safeHistory } from '../skills/tern-agy/scripts/api.mjs';
+import {
+  acquireEnsureReservation, contextData, extractSessionId, ompJournal, pair,
+  parseEnsureArgs, planEnsure, releaseEnsureReservation, reserve, resolveEnsureProfile, safeHistory,
+} from '../skills/tern-agy/scripts/api.mjs';
 import { afterFlush, hash, journalWindow, verifiedTurn } from '../skills/tern-agy/scripts/turn.mjs';
-import { binding, decodeState, finalReply, launchInfo, locate, marker, nextTurn, observe, planOpen, sameTab, validatePeer } from '../skills/tern-agy/scripts/peer.js';
+import {
+  ancestors, binding, decodeState, finalReply, isLaunching, launchInfo, locate,
+  marker, nextTurn, observe, planOpen, procIdentity, procStat, sameTab, validatePeer,
+} from '../skills/tern-agy/scripts/peer.js';
 
 const session = 'cccccccc-1111-2222-3333-444444444444';
 const conversation = 'dddddddd-1111-2222-3333-444444444444';
@@ -244,4 +250,218 @@ test('watcher distinguishes receipt from answer, and rejects replacement after r
     if (replaced) await assert.rejects(turn, /replaced/);
     else { await turn; assert.deepEqual(history, ['bound', 'received', 'answered']); }
   }
+});
+
+test('procStat vs procIdentity: parent ancestry ignores inaccessible ancestor exe and stops cleanly on EACCES/ENOENT', () => {
+  const eacces = Object.assign(new Error('EACCES: /proc/998/exe'), { code: 'EACCES' });
+  const enoent = Object.assign(new Error('ENOENT: /proc/777/stat'), { code: 'ENOENT' });
+  const statMap = new Map([
+    [500, { parent: 400, started: '100' }],
+    [400, { parent: 998, started: '90' }],
+    [998, { parent: 1, started: '1' }],
+  ]);
+  const statFor = pid => {
+    if (!statMap.has(pid)) throw enoent;
+    return statMap.get(pid);
+  };
+  const chain = ancestors(500, statFor);
+  assert.deepEqual([...chain], [500, 400, 998]);
+  // Stops cleanly if an ancestor's stat itself is unreadable (ENOENT/EACCES)
+  const partial = ancestors(500, pid => {
+    if (pid === 400) throw eacces;
+    return statFor(pid);
+  });
+  assert.deepEqual([...partial], [500, 400]);
+
+  // validatePeer calls procIdentity ONLY on target.pid, and procStat on ancestors
+  const identityCalls = [];
+  const procId = pid => {
+    identityCalls.push(pid);
+    if (pid === 111) return { parent: 998, started: '8765', exe: '/tern', args: ['acp', 'agy'] };
+    throw eacces;
+  };
+  const ancestorStat = pid => {
+    if (pid === 998) return { parent: 45, started: '10' };
+    if (pid === 45) return { parent: 1, started: '5' };
+    throw enoent;
+  };
+  assert.deepEqual(validatePeer(target, { child: { pid: 45 } }, procId, '/tern', ancestorStat), ['acp', 'agy']);
+  assert.deepEqual(identityCalls, [111]);
+  assert.throws(() => validatePeer(target, { child: { pid: 999 } }, procId, '/tern', () => { throw eacces; }), /belong/);
+
+  // Real procStat on self works without reading exe
+  const selfStat = procStat(process.pid);
+  assert.equal(selfStat.parent, process.ppid);
+  assert.match(selfStat.started, /^\d+$/);
+  const selfId = procIdentity(process.pid);
+  assert.equal(selfId.started, selfStat.started);
+  assert.ok(selfId.exe.startsWith('/'));
+});
+
+test('cold-start OMP: ompJournal allows non-existent canonical session file and rejects escapes', t => {
+  const dir = sandbox(t);
+  const sessions = join(dir, '.omp/agent/sessions');
+  mkdirSync(sessions, { recursive: true });
+  const coldFile = join(sessions, `2026-12-26T10-00-00-000Z_${session}.jsonl`);
+  assert.deepEqual(ompJournal(coldFile, dir, join(dir, '.local/share')), { journal: coldFile, journalReady: false });
+  assert.equal(extractSessionId(coldFile), session);
+
+  writeFileSync(coldFile, '{}\n');
+  assert.deepEqual(ompJournal(coldFile, dir, join(dir, '.local/share')), { journal: coldFile, journalReady: true });
+
+  // Traversal & outside paths rejected
+  assert.equal(ompJournal(join(sessions, '../../escape.jsonl'), dir, join(dir, '.local/share')), null);
+  assert.equal(ompJournal('/tmp/other.jsonl', dir, join(dir, '.local/share')), null);
+  assert.equal(ompJournal(join(sessions, 'not-jsonl.txt'), dir, join(dir, '.local/share')), null);
+
+  // Symlink escape rejected even before target file exists
+  const outside = join(dir, 'outside');
+  mkdirSync(outside, { recursive: true });
+  symlinkSync(outside, join(sessions, 'link'));
+  assert.equal(ompJournal(join(sessions, 'link/cold.jsonl'), dir, join(dir, '.local/share')), null);
+});
+
+test('cold-start OMP verifiedTurn: single expected session header, agent attribution only on exact peer digest, verified_model', () => {
+  const peerPrompt = '[peer:cold-req1:0123456789abcdef01234567] Check cold start.';
+  const peerDigest = hash(peerPrompt);
+  const row = message => ({ type: 'message', message });
+  const header = { type: 'session', id: session, version: 3 };
+  const userAgent = row({ role: 'user', attribution: 'agent', content: [{ type: 'text', text: peerPrompt }] });
+  const stopAstra = row({ role: 'assistant', model: 'gpt-6.3-astra', provider: 'openai-codex', stopReason: 'stop',
+    content: [{ type: 'text', text: 'Astra cold reply' }] });
+  const stopOther = row({ role: 'assistant', model: 'deepseek-flash', provider: 'deepseek', stopReason: 'stop',
+    content: [{ type: 'text', text: 'Wrong model reply' }] });
+
+  // Cold-start with matching initial session header + agent attribution + expectedModel
+  const ok = verifiedTurn(log(header, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session, expectedModel: 'openai-codex/gpt-6.3-astra',
+  });
+  assert.equal(ok.answer, 'Astra cold reply');
+  assert.equal(ok.model, 'gpt-6.3-astra');
+  assert.equal(ok.verified_model, true);
+
+  // Model drift sets verified_model: false
+  const drift = verifiedTurn(log(header, userAgent, stopOther), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session, expectedModel: 'openai-codex/gpt-6.3-astra',
+  });
+  assert.equal(drift.model, 'deepseek-flash');
+  assert.equal(drift.verified_model, false);
+
+  // Mismatched session ID rejected
+  assert.throws(() => verifiedTurn(log({ type: 'session', id: conversation }, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+
+  // Second session header rejected
+  assert.throws(() => verifiedTurn(log(header, userAgent, stopAstra, header), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+
+  // Session header when NOT coldStart or cursorOffset > 0 rejected
+  assert.throws(() => verifiedTurn(log(header, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: false, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+  assert.throws(() => verifiedTurn(log(header, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 42, expectedSessionId: session,
+  }), /OMP session replaced/);
+
+  // Session header after message rejected even on coldStart
+  assert.throws(() => verifiedTurn(log(userAgent, header, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+
+  // attribution: 'agent' on non-[peer:...] text is REJECTED even if digest matches
+  const nonPeerUser = row({ role: 'user', attribution: 'agent', content: brief });
+  assert.throws(() => verifiedTurn(log(nonPeerUser, stopAstra), 'omp', hash(brief)), /Unexpected OMP request source/);
+
+  // attribution: 'agent' with wrong digest is REJECTED
+  assert.throws(() => verifiedTurn(log(userAgent, stopAstra), 'omp', hash('something else')), /Unexpected OMP request source/);
+
+  // attribution: 'system' is REJECTED
+  const systemUser = row({ role: 'user', attribution: 'system', content: peerPrompt });
+  assert.throws(() => verifiedTurn(log(systemUser, stopAstra), 'omp', peerDigest), /Unexpected OMP request source/);
+
+  // AGY verified_model check
+  const agyOk = verifiedTurn(log(input, answer), 'agy', hash(brief), { expectedModel: 'gemini-4-neon-high' });
+  assert.equal(agyOk.verified_model, true);
+  const agyDrift = verifiedTurn(log(input, answer), 'agy', hash(brief), { expectedModel: 'other-model' });
+  assert.equal(agyDrift.verified_model, false);
+});
+
+test('peer ensure: profile resolution guarantees gpt-6.3-astra, allowHome only at home, neon pinned high', t => {
+  const dir = sandbox(t);
+  const selectorsPath = join(dir, 'model-selectors.json');
+  const ompConfigPath = join(dir, 'config.yml');
+  writeFileSync(selectorsPath, JSON.stringify({
+    clients: {
+      omp: { models: { astra: { selector: 'openai-codex/gpt-6.3-astra', default_thinking: 'medium' } } },
+      agy: { models: { neon: { selector: 'gemini-4-neon' } } },
+    },
+  }));
+  // Even if config.yml default is NOT Astra, astra ensure MUST still launch gpt-6.3-astra!
+  writeFileSync(ompConfigPath, 'defaultThinkingLevel: high\nmodelRoles:\n  default: deepseek/deepseek-flash:low\n');
+  const astraProj = resolveEnsureProfile('astra', { home: dir, cwd: join(dir, 'proj'), selectorsPath, ompConfigPath });
+  assert.equal(astraProj.kind, 'omp');
+  assert.equal(astraProj.model, 'openai-codex/gpt-6.3-astra');
+  assert.equal(astraProj.thinking, 'high');
+  assert.equal(astraProj.allowHome, false);
+
+  const astraHome = resolveEnsureProfile('astra', { home: dir, cwd: dir, thinking: 'xhigh', selectorsPath, ompConfigPath });
+  assert.equal(astraHome.thinking, 'xhigh');
+  assert.equal(astraHome.allowHome, true);
+
+  // If config.yml default IS Astra with :low, pick that tier when --thinking not given
+  writeFileSync(ompConfigPath, 'defaultThinkingLevel: medium\nmodelRoles:\n  default: openai-codex/gpt-6.3-astra:low\n');
+  const astraRole = resolveEnsureProfile('astra', { home: dir, cwd: join(dir, 'proj'), selectorsPath, ompConfigPath });
+  assert.equal(astraRole.thinking, 'low');
+
+  assert.throws(() => resolveEnsureProfile('astra', { home: dir, thinking: 'turbo', selectorsPath, ompConfigPath }), /Invalid thinking/);
+
+  const neon = resolveEnsureProfile('neon', { home: dir, cwd: dir, selectorsPath, ompConfigPath });
+  assert.equal(neon.kind, 'agy');
+  assert.equal(neon.model, 'gemini-4-neon');
+  assert.equal(neon.effort, 'high');
+  assert.equal(neon.expectedModel, 'gemini-4-neon-high');
+  assert.throws(() => resolveEnsureProfile('neon', { home: dir, thinking: 'low', selectorsPath, ompConfigPath }), /pinned to high/);
+
+  // CLI argument parsing
+  assert.deepEqual(parseEnsureArgs(['astra', proof, '--cwd', '/tmp', '--thinking=high', '--new']), {
+    profile: 'astra', proof, cwd: '/tmp', thinking: 'high', forceNew: true,
+  });
+  assert.throws(() => parseEnsureArgs(['astra', '--cwd', 'relative/path']), /absolute/);
+  assert.throws(() => parseEnsureArgs(['unknown']), /peer/);
+});
+
+test('peer ensure: concurrent reservation lock prevents duplicates, stale lock reclaimed, planEnsure & isLaunching', t => {
+  const dir = sandbox(t);
+  const key = hash('daemon:win:tab:omp');
+  const statFor = pid => pid === 12345 ? { parent: 1, started: '9999' } : (() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); })();
+  const lock1 = acquireEnsureReservation(dir, key, { pid: 12345, started: '9999', now: 1000, ttl: 30000, statFor });
+  assert.throws(() => acquireEnsureReservation(dir, key, { pid: 12345, started: '9999', now: 2000, ttl: 30000, statFor }), /already in progress/);
+
+  // Wrong token cannot release someone else's lock
+  releaseEnsureReservation(dir, key, 'wrong-token');
+  assert.throws(() => acquireEnsureReservation(dir, key, { pid: 12345, started: '9999', now: 2000, ttl: 30000, statFor }), /already in progress/);
+
+  // Expired lock is reclaimed automatically
+  const lock2 = acquireEnsureReservation(dir, key, { pid: 12345, started: '9999', now: 40000, ttl: 30000, statFor });
+  assert.notEqual(lock2.token, lock1.token);
+
+  // Dead PID lock is reclaimed automatically
+  const deadStat = () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
+  const lock3 = acquireEnsureReservation(dir, key, { pid: 22222, started: '5555', now: 41000, ttl: 30000, statFor: deadStat });
+  releaseEnsureReservation(dir, key, lock3.token);
+
+  // planEnsure decision matrix
+  assert.equal(planEnsure([], false), 'spawn');
+  assert.equal(planEnsure([{ block: 1 }], false), 'reuse');
+  assert.equal(planEnsure([{ block: 1 }, { block: 2 }], false), 'ambiguous');
+  assert.equal(planEnsure([{ block: 1 }, { block: 2 }], true), 'spawn');
+
+  // isLaunching detects both omp/omp-client/omp-runtime and agy
+  assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'omp --model=openai-codex/gpt-6.3-astra --thinking=medium'] }, 'omp'), true);
+  assert.equal(isLaunching({ program: '/opt/omp-client', args: [] }, 'omp'), true);
+  assert.equal(isLaunching({ program: '/opt/omp-runtime', args: [] }, 'omp'), true);
+  assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'tern acp agy --model gemini-4-neon --effort high'] }, 'agy'), true);
+  assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'git status'] }, 'omp'), false);
 });

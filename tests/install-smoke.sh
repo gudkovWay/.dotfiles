@@ -53,7 +53,7 @@ test "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py" -ef "$REPO/a
 test "$agent/rules/frontend-design-flow.md" -ef "$REPO/omp/rules/frontend-design-flow.md"
 test "$agent/tests/tern-agy.native.test.mjs" -ef "$REPO/omp/tests/tern-agy.native.test.mjs"
 test "$(cat "$TMP/config/tern/plugins/omp-agy-peer.path")/window.luau" -ef "$REPO/omp/skills/tern-agy/bridge/window.luau"
-for cmd in peer peer.list peer.read peer.ask peer.wait peer.context; do
+for cmd in peer peer.list peer.ensure peer.read peer.ask peer.wait peer.context; do
   test -x "$TMP/h/.local/bin/$cmd"
   test "$TMP/h/.local/bin/$cmd" -ef "$agent/skills/tern-agy/scripts/api.mjs"
 done

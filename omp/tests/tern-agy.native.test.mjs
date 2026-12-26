@@ -192,6 +192,50 @@ Compare “A” and “B”; don't change the song.`;
     assert.equal(next.phase, 'answered');
     assert.match(next.answer, /Next round\?$/);
     await assert.rejects(api(['wait', ref, 'test-1234']), /additional peer question/);
+    // peer ensure: reuse existing single Astra, detect ambiguous Neon (2 AGY siblings),
+    // and split cold-start Astra without stealing focus + verify cold-start ask/wait!
+    const reuseAstra = await api(['ensure', 'astra', proof]);
+    assert.equal(reuseAstra.created, false);
+    assert.equal(reuseAstra.block, omp.block);
+    assert.equal(reuseAstra.phase, 'ready');
+    assert.equal(reuseAstra.sendable, true);
+    const ambigNeon = await api(['ensure', 'neon', proof]);
+    assert.equal(ambigNeon.phase, 'ambiguous');
+    assert.equal(ambigNeon.created, false);
+    assert.equal(ambigNeon.candidates.length, 2);
+    if (existsSync(dummy)) {
+      await call('focus', current.block);
+      const spawned = await api(['ensure', 'astra', proof, '--cwd', home, '--new']);
+      assert.equal(spawned.created, true);
+      assert.equal(spawned.phase, 'ready');
+      assert.equal(spawned.bound, true);
+      assert.equal(spawned.journalReady, false);
+      assert.equal(spawned.sendable, true);
+      assert.ok(spawned.ref);
+      const postState = JSON.parse((await run(exe, ['ctl', '--control', control, 'state'])).stdout);
+      assert.equal(postState.focused.id, current.block);
+      await api(['ask', spawned.ref, 'cold-1234'], 'Cold start question?');
+      const coldReply = await api(['wait', spawned.ref, 'cold-1234']);
+      assert.equal(coldReply.phase, 'answered');
+      assert.equal(coldReply.answer, 'Cold-start Astra reply');
+      assert.equal(coldReply.model, 'gpt-6.3-astra');
+      assert.equal(coldReply.verified_model, true);
+      const ambigAstra = await api(['ensure', 'astra', proof]);
+      assert.equal(ambigAstra.phase, 'ambiguous');
+      assert.equal(ambigAstra.candidates.length, 2);
+      // Also verify ensure_split for Neon (AGY): focus-neutral right split, zero firstPrompt, pinned high!
+      await call('focus', current.block);
+      const spawnedNeon = await api(['ensure', 'neon', proof, '--cwd', home, '--new']);
+      assert.equal(spawnedNeon.created, true);
+      assert.equal(spawnedNeon.phase, 'ready');
+      assert.equal(spawnedNeon.kind, 'agy');
+      assert.equal(spawnedNeon.bound, true);
+      assert.equal(spawnedNeon.sendable, true);
+      assert.ok(spawnedNeon.ref);
+      const postNeonState = JSON.parse((await run(exe, ['ctl', '--control', control, 'state'])).stdout);
+      assert.equal(postNeonState.focused.id, current.block);
+      t.diagnostic('peer.ensure: reuse, ambiguous, focus-neutral cold-start Astra + Neon splits + ask/wait verified');
+    }
     t.diagnostic('peer.list/read/ask/wait/context: both directions and isolated tools');
   }
   // The other OMP asks only for an empty sibling. Its session, tab and new chat must stay separate.

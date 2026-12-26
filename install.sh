@@ -85,7 +85,7 @@ install_peer() {
   done
   link "$REPO" agents/skills/tern-peer/SKILL.md "$HOME/.agents/skills/tern-peer/SKILL.md"
   link "$REPO" agents/skills/tern-peer "$HOME/.gemini/config/skills/tern-peer"
-  for cmd in peer peer.list peer.read peer.ask peer.wait peer.context; do
+  for cmd in peer peer.list peer.ensure peer.read peer.ask peer.wait peer.context; do
     link "$REPO" omp/skills/tern-agy/scripts/api.mjs "$HOME/.local/bin/$cmd"
   done
   if [[ ! -e $plugin && ! -L $plugin ]]; then

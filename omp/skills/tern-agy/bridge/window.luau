@@ -5,20 +5,107 @@ local dir = runtime .. '/omp-agy-peer'
 if not tern.fs.exists(dir) then return end
 
 local function started(pid)
-    local stat = tern.fs.read('/proc/' .. tostring(pid) .. '/stat', 4096)
-    return string.split(stat:match('^.*%) (.*)$'), ' ')[20]
+    if type(pid) ~= 'number' then return nil end
+    local ok, stat = pcall(tern.fs.read, '/proc/' .. tostring(pid) .. '/stat', 4096)
+    if not ok or type(stat) ~= 'string' then return nil end
+    local tail = stat:match('^.*%) (.*)$')
+    return tail and string.split(tail, ' ')[20] or nil
+end
+
+local function boundAnchor(cx, r)
+    return type(r.expires) == 'number' and os.time() < r.expires
+        and started(r.sender) == r.senderStart
+        and started(r.anchorPid) == r.anchorStart
+        and cx.session:tab_of(r.anchor) == r.tab
 end
 
 local function bound(cx, r)
-    return os.time() < r.expires and started(r.sender) == r.senderStart
-        and started(r.anchorPid) == r.anchorStart and started(r.pid) == r.started
-        and r.anchor ~= r.block and cx.session:tab_of(r.anchor) == r.tab and cx.session:tab_of(r.block) == r.tab
+    return boundAnchor(cx, r) and started(r.pid) == r.started
+        and r.anchor ~= r.block and cx.session:tab_of(r.block) == r.tab
+end
+
+local THINKING_ALLOW = {
+    off = true, minimal = true, low = true, medium = true, high = true, xhigh = true, max = true,
+}
+
+local function safeAbsPath(p)
+    return type(p) == 'string' and #p > 0 and #p <= 4096 and p:sub(1, 1) == '/'
+        and not p:find('[%c%z]') and tern.fs.exists(p)
+end
+
+-- Build launch commands ONLY from a strict internal allowlist; never execute
+-- arbitrary command strings from RPC payloads.
+local function ensureSplitCommand(r)
+    if not safeAbsPath(r.cwd) then return nil, 'invalid-cwd' end
+    local home = tern.getenv('HOME')
+    local offline = tern.getenv('OMP_TEST_PEER') == 'offline'
+        and type(home) == 'string' and home:match('^/case/native%-[%w%._%-]+$') ~= nil
+    if r.targetKind == 'omp' then
+        if type(r.model) ~= 'string' or not r.model:match('^[%w%.%-_]+/[%w%.%-_]+$')
+            or not r.model:find('gpt%-6%.3%-astra') then
+            return nil, 'invalid-model'
+        end
+        if type(r.thinking) ~= 'string' or not THINKING_ALLOW[r.thinking] then
+            return nil, 'invalid-thinking'
+        end
+        if r.allowHome ~= nil and type(r.allowHome) ~= 'boolean' then
+            return nil, 'invalid-allow-home'
+        end
+        local parts = {}
+        if offline then
+            table.insert(parts, '/usr/bin/env')
+            table.insert(parts, 'OMP_TEST_PEER=offline')
+            table.insert(parts, 'HOME=' .. home)
+            table.insert(parts, 'PATH=/opt/agent/tests/fixtures/tern-agy:/usr/bin:/bin')
+        end
+        table.insert(parts, 'omp')
+        table.insert(parts, '--model=' .. r.model)
+        table.insert(parts, '--thinking=' .. r.thinking)
+        if r.allowHome == true then table.insert(parts, '--allow-home') end
+        return table.concat(parts, ' '), nil
+    elseif r.targetKind == 'agy' then
+        if tern.getenv('TERN_PROXY_US') == '0' then return nil, 'proxy-disabled' end
+        local ternExe = tern.getenv('TERN_EXE')
+        if type(ternExe) ~= 'string' or not ternExe:match('^/[%w%._/%-]+$') or not tern.fs.exists(ternExe) then
+            ternExe = 'tern'
+        end
+        if offline then
+            return table.concat({
+                '/usr/bin/env', 'OMP_TEST_PEER=offline', 'HOME=' .. home, 'PATH=/usr/bin:/bin',
+                ternExe, 'acp', 'agy', '--model', 'gemini-4-neon', '--effort', 'high',
+            }, ' '), nil
+        end
+        local guard = type(home) == 'string' and (home .. '/.config/worktrunk/projects/guarded-run') or nil
+        local proxy = 'http://127.0.0.1:10090'
+        local parts = {}
+        if guard and guard:match('^/[%w%._/%-]+$') and tern.fs.exists(guard) then
+            for _, tok in { guard, '--need', '3200M', '--wait', '60', '--runtime', '0', '--' } do
+                table.insert(parts, tok)
+            end
+        end
+        for _, tok in {
+            '/usr/bin/env',
+            'HTTPS_PROXY=' .. proxy,
+            'HTTP_PROXY=' .. proxy,
+            'https_proxy=' .. proxy,
+            'http_proxy=' .. proxy,
+            'ALL_PROXY=socks5h://127.0.0.1:10089',
+            "'NO_PROXY=localhost,127.0.0.1,::1,*.local'",
+            "'no_proxy=localhost,127.0.0.1,::1,*.local'",
+            'AGY_CLI_DISABLE_AUTO_UPDATE=1',
+            ternExe, 'acp', 'agy', '--model', 'gemini-4-neon', '--effort', 'high',
+        } do
+            table.insert(parts, tok)
+        end
+        return table.concat(parts, ' '), nil
+    end
+    return nil, 'invalid-target'
 end
 
 local function editor(cx, r)
     local tree = cx.session:surface(r.block, {root = 'dock', nodes = 512})
     if not tree or tree.surface.role ~= 'omp.session' or not tree.main then return nil, 'no-chat' end
-    if (tree.surface.id == 'acp') ~= (r.kind ~= 'omp') then return nil, 'wrong-harness' end
+    if r.kind ~= nil and (tree.surface.id == 'acp') ~= (r.kind ~= 'omp') then return nil, 'wrong-harness' end
     local input, blocked
     local function walk(n, composer)
         local p = n.p or {}
@@ -70,14 +157,39 @@ local function history(cx, r)
 end
 
 local function process(cx, r, reply)
+    if r.action == 'ensure_split' then
+        if not boundAnchor(cx, r) then return {error = 'unbound'} end
+        local cmd, err = ensureSplitCommand(r)
+        if not cmd then return {error = err} end
+        local created = cx.layout:split(r.anchor, 'right', { cwd = r.cwd, command = cmd }, { focus = false })
+        if not created then return {error = 'split-failed'} end
+        return { phase = 'created', block = created }
+    end
+    if r.action == 'list' then
+        if not boundAnchor(cx, r) then return {error = 'unbound'} end
+        local agents = {}
+        for _, a in cx.agents:list() do
+            if a.pane ~= r.anchor and cx.session:tab_of(a.pane) == r.tab then
+                agents[tostring(a.pane)] = {
+                    state = a.state,
+                    model = a.model,
+                    sendable = editor(cx, { block = a.pane, prompt = '' }) ~= nil,
+                }
+            end
+        end
+        return {agents = agents}
+    end
     if not bound(cx, r) then return {error = 'unbound'} end
     local agents = {}
     for _, a in cx.agents:list() do
         if a.pane ~= r.anchor and cx.session:tab_of(a.pane) == r.tab then
-            agents[tostring(a.pane)] = {state = a.state, model = a.model}
+            agents[tostring(a.pane)] = {
+                state = a.state,
+                model = a.model,
+                sendable = editor(cx, { block = a.pane, prompt = '' }) ~= nil,
+            }
         end
     end
-    if r.action == 'list' then return {agents = agents} end
     local agent = agents[tostring(r.block)]
     local pane = cx.session:pane(r.block)
     if not agent or not pane or pane.exited ~= nil and pane.exited ~= tern.json.null then return {error = 'unavailable'} end
@@ -104,7 +216,8 @@ end
 local function deliver(cx, name)
     local path = dir .. '/' .. name
     local r = tern.json.decode(tern.fs.read(path, 65536))
-    if not cx.session:tab_of(r.anchor) or not cx.session:tab_of(r.block) then return end
+    if not cx.session:tab_of(r.anchor) then return end
+    if r.action ~= 'ensure_split' and r.action ~= 'list' and not cx.session:tab_of(r.block) then return end
     -- A second request can reload this VM. Only a read-only wait may be
     -- reattached by the new VM; claim every side effect before acting.
     local waiting = r.action == 'wait'

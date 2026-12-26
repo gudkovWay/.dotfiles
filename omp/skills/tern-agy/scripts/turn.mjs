@@ -76,7 +76,12 @@ export function afterFlush(path, receipt, kind) {
           });
           watcher.on('error', finish);
         }
-        finish(null, verifiedTurn(journalWindow(path, receipt.cursor), kind, receipt.digest));
+        finish(null, verifiedTurn(journalWindow(path, receipt.cursor), kind, receipt.digest, {
+          coldStart: Boolean(receipt.coldStart && (receipt.cursor?.offset ?? 0) === 0),
+          cursorOffset: receipt.cursor?.offset ?? 0,
+          expectedSessionId: receipt.expectedSessionId,
+          expectedModel: receipt.expectedModel,
+        }));
       } catch (error) { if (error.code !== 'PENDING_WRITE') finish(error); }
     }
     update();
@@ -88,9 +93,24 @@ function text(message) {
   return (message.content ?? []).filter(p => p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n');
 }
 
-export function verifiedTurn(log, kind, digest) {
-  let seen = false, terminal;
+function modelMatches(actual, expected, provider) {
+  if (!expected) return undefined;
+  if (actual === expected) return true;
+  const slash = expected.indexOf('/');
+  if (slash > 0) {
+    const expProvider = expected.slice(0, slash);
+    const expModel = expected.slice(slash + 1);
+    if (actual === expModel && (!provider || provider === expProvider)) return true;
+  }
+  return false;
+}
+
+const peerPrefix = /^\[peer:[A-Za-z0-9_-]{8,64}:[a-f0-9]{24}\]\s/;
+
+export function verifiedTurn(log, kind, digest, opts = {}) {
+  let seen = false, terminal, recordIndex = 0, sawSessionHeader = false;
   const pending = new Set();
+  const allowColdHeader = Boolean(opts?.coldStart && (!opts.cursorOffset || opts.cursorOffset === 0));
   const accept = value => {
     check(!seen && typeof value === 'string' && hash(value) === digest, 'Different or additional peer question; refusing attribution');
     seen = true;
@@ -98,6 +118,7 @@ export function verifiedTurn(log, kind, digest) {
   for (const line of log.split('\n')) {
     if (!line) continue;
     const row = JSON.parse(line);
+    const idx = recordIndex++;
     if (kind === 'agy') {
       if (row.type === 'USER_INPUT') {
         check(row.source === 'USER_EXPLICIT', 'Unexpected AGY request source');
@@ -110,23 +131,46 @@ export function verifiedTurn(log, kind, digest) {
       }
       continue;
     }
-    check(row.type !== 'session', 'OMP session replaced');
+    if (row.type === 'session') {
+      check(allowColdHeader && idx === 0 && !sawSessionHeader, 'OMP session replaced');
+      if (opts?.expectedSessionId) check(row.id === opts.expectedSessionId, 'OMP session replaced');
+      sawSessionHeader = true;
+      continue;
+    }
     if (row.type !== 'message') continue;
     const m = row.message;
     if (m.role === 'user') {
-      check(!m.attribution || m.attribution === 'user', 'Unexpected OMP request source');
-      accept(text(m).trim());
+      const content = text(m).trim();
+      if (m.attribution === 'agent') {
+        check(peerPrefix.test(content) && !seen && hash(content) === digest, 'Unexpected OMP request source');
+        seen = true;
+      } else {
+        check(!m.attribution || m.attribution === 'user', 'Unexpected OMP request source');
+        accept(content);
+      }
     } else if (seen && m.role === 'assistant') {
       check(['stop', 'toolUse'].includes(m.stopReason), 'OMP failed or cancelled');
       for (const block of Array.isArray(m.content) ? m.content : []) {
         if (block.type === 'toolCall') pending.add(block.id);
       }
-      terminal = m.stopReason === 'stop' && !pending.size ? { model: m.model, answer: text(m), step: row.id } : null;
+      terminal = m.stopReason === 'stop' && !pending.size
+        ? { model: m.model, provider: m.provider ?? null, answer: text(m), step: row.id }
+        : null;
     } else if (seen && m.role === 'toolResult') {
       pending.delete(m.toolCallId);
       terminal = null;
     }
   }
   if (!seen || !terminal?.model || !terminal.answer?.trim()) throw pendingWrite();
-  return { phase: 'answered', ...terminal, sha256: hash(terminal.answer) };
+  const result = {
+    phase: 'answered',
+    model: terminal.model,
+    answer: terminal.answer,
+    step: terminal.step,
+    sha256: hash(terminal.answer),
+  };
+  if (opts?.expectedModel) {
+    result.verified_model = modelMatches(terminal.model, opts.expectedModel, terminal.provider);
+  }
+  return result;
 }
