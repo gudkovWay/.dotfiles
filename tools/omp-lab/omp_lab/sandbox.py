@@ -90,6 +90,7 @@ class SandboxConfig:
     tasks: int = 128
     out_dir: Path | None = None
     quiet: bool = False
+    hostile: bool = False
     gateway_isolated_home: Path | None = None
 
 
@@ -795,16 +796,18 @@ def _extract_quarantine(
     baseline_index: dict[str, _BaselineEntry],
     staging_dir: Path,
     run_dir: Path,
-) -> tuple[Path, Path, list[str], list[str], list[str], bool, bool, str | None]:
+) -> tuple[Path, Path, list[str], list[str], list[str], str, dict[str, str], bool, bool, str | None]:
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     patch_path = run_dir / "patch.diff"
     artifacts_dir = run_dir / "artifacts"
     changed_files: list[str] = []
     artifact_files: list[str] = []
+    artifact_sha256: dict[str, str] = {}
     symlink_warnings: list[str] = []
     git_tampered = False
     export_failed = False
     export_error: str | None = None
+    patch_sha256 = hashlib.sha256(b"").hexdigest()
     export_state = {"files": 0, "bytes": 0}
 
     _restore_work_permissions(work_dir)
@@ -838,7 +841,7 @@ def _extract_quarantine(
                 patch_path.write_bytes(b"")
             else:
                 try:
-                    _, _, diff_err = _stream_host_git_diff(
+                    _, patch_sha256, diff_err = _stream_host_git_diff(
                         staging_dir,
                         host_baseline_sha,
                         patch_path,
@@ -849,11 +852,13 @@ def _extract_quarantine(
                     export_failed = True
                     export_error = f"git diff failed: {exc}"
                     patch_path.write_bytes(b"")
+                    patch_sha256 = hashlib.sha256(b"").hexdigest()
                 else:
                     if diff_err is not None:
                         export_failed = True
                         export_error = diff_err
                         patch_path.write_bytes(b"")
+                        patch_sha256 = hashlib.sha256(b"").hexdigest()
                     else:
                         try:
                             names_res = _run_host_git(
@@ -872,6 +877,7 @@ def _extract_quarantine(
                             export_failed = True
                             export_error = f"git diff --name-only failed: {exc}"
                             patch_path.write_bytes(b"")
+                            patch_sha256 = hashlib.sha256(b"").hexdigest()
                         else:
                             if names_res.returncode != 0:
                                 stderr = _decode_stderr(names_res.stderr)
@@ -881,6 +887,7 @@ def _extract_quarantine(
                                     + (f": {stderr}" if stderr else "")
                                 )
                                 patch_path.write_bytes(b"")
+                                patch_sha256 = hashlib.sha256(b"").hexdigest()
                             else:
                                 raw_names = names_res.stdout
                                 if isinstance(raw_names, bytes):
@@ -949,7 +956,7 @@ def _extract_quarantine(
                         )
                     dst_f = artifacts_dir / rel_f
                     dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    _stream_copy_bounded(
+                    _, art_digest = _stream_copy_bounded(
                         src_f,
                         dst_f,
                         max_single=max_single,
@@ -960,12 +967,14 @@ def _extract_quarantine(
                     # Strip execute bits on extracted artifacts (non-executable quarantine).
                     os.chmod(dst_f, 0o600)
                     artifact_files.append(rel_f)
+                    artifact_sha256[rel_f] = art_digest
         except (_ExportBudgetExceeded, OSError) as exc:
             export_failed = True
             err_str = str(exc) if isinstance(exc, _ExportBudgetExceeded) else f"Artifact export failed: {exc}"
             export_error = f"{export_error}; {err_str}" if export_error else err_str
             # Fail closed: clear patch.diff so a partial/failed export cannot look clean.
             patch_path.write_bytes(b"")
+            patch_sha256 = hashlib.sha256(b"").hexdigest()
 
     return (
         patch_path,
@@ -973,6 +982,8 @@ def _extract_quarantine(
         changed_files,
         artifact_files,
         symlink_warnings,
+        patch_sha256,
+        artifact_sha256,
         git_tampered,
         export_failed,
         export_error,
@@ -1197,6 +1208,8 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 changed_files,
                 artifact_files,
                 symlink_warnings,
+                patch_sha256,
+                artifact_sha256,
                 git_tampered,
                 export_failed,
                 export_error,
@@ -1222,6 +1235,8 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
             manifest = {
                 "run_id": run_id,
                 "mode": cfg.mode,
+                "hostile": bool(cfg.hostile),
+                "promote_allowed": not bool(cfg.hostile),
                 "source_path": snapshot_info.source_path,
                 "source_is_git": snapshot_info.is_git,
                 "source_rev": snapshot_info.source_rev,
@@ -1240,6 +1255,8 @@ def run_sandbox(cfg: SandboxConfig) -> SandboxResult:
                 "allowed_models": allowed_models,
                 "changed_files": changed_files,
                 "artifact_files": artifact_files,
+                "patch_sha256": patch_sha256,
+                "artifact_sha256": artifact_sha256,
                 "symlink_warnings": symlink_warnings,
                 "git_tampered": git_tampered,
                 "stdout_truncated": stdout_truncated,

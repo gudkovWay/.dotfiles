@@ -40,6 +40,11 @@ def _add_common_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--memory", default="2G", help="External guarded-run cgroup memory cap (default 2G)")
     p.add_argument("--tasks", type=int, default=128, help="External guarded-run PID/task cap (4..256, default 128)")
     p.add_argument("--with-history", action="store_true", help="Explicit opt-in: include git history (default strips history)")
+    p.add_argument(
+        "--hostile",
+        action="store_true",
+        help="Mark run as hostile/untrusted (inspection-only: records hostile=true, promote_allowed=false; blocks promote --apply unless --force)",
+    )
     p.add_argument("--out-dir", type=Path, default=None, help="Quarantine output base directory")
     p.add_argument("--quiet", action="store_true", help="Suppress forwarding guest stdout/stderr to terminal")
     p.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON summary (with embedded quarantine audit) for orchestrators")
@@ -170,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             tasks=args.tasks,
             out_dir=args.out_dir,
             quiet=args.quiet or json_out,
+            hostile=bool(getattr(args, "hostile", False)),
         )
         result = run_sandbox(cfg)
         if json_out:
@@ -184,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
                 "run_id": result.run_id,
                 "run_dir": str(result.run_dir),
                 "mode": cfg.mode,
+                "hostile": manifest.get("hostile", cfg.hostile),
+                "promote_allowed": manifest.get("promote_allowed", not cfg.hostile),
                 "exit_code": result.exit_code,
                 "timed_out": result.timed_out,
                 "duration_s": result.duration_s,

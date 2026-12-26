@@ -675,7 +675,13 @@ class TestLabIsolation(unittest.TestCase):
         (run_dir / "patch.diff").write_text(valid_diff, encoding="utf-8")
         (run_dir / "artifacts").mkdir()
         if manifest is not None:
-            (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            enriched = {
+                "changed_files": ["hello.txt"],
+                "patch_sha256": hashlib.sha256(valid_diff.encode("utf-8")).hexdigest(),
+                "artifact_sha256": {},
+                **manifest,
+            }
+            (run_dir / "manifest.json").write_text(json.dumps(enriched, indent=2) + "\n", encoding="utf-8")
         return run_dir
 
     def test_11_export_fails_closed_on_git_add_intent_failure(self) -> None:
@@ -1294,6 +1300,171 @@ class TestLabIsolation(unittest.TestCase):
         report = audit_quarantine(huge_run)
         self.assertFalse(report.clean)
         self.assertIn("PATCH_TOO_LARGE", {f.code for f in report.findings})
+
+    def test_26_promote_unescapes_quoted_and_octal_git_paths_and_cross_checks_manifest(self) -> None:
+        """26) P0.4: promote.py unescapes Git C-quoted/octal UTF-8 paths and cross-checks manifest['changed_files']."""
+        from omp_lab.promote import unescape_git_path
+
+        self.assertEqual(
+            unescape_git_path(r'"a/dir/\"quoted\"/.git/hooks/evil"'),
+            'a/dir/"quoted"/.git/hooks/evil',
+        )
+        self.assertEqual(
+            unescape_git_path(r'"a/\056github/workflows/ci.yml"'),
+            "a/.github/workflows/ci.yml",
+        )
+        self.assertEqual(
+            unescape_git_path(r'"a/\321\202\320\265\321\201\321\202/package.json"'),
+            "a/тест/package.json",
+        )
+
+        # Quoted + octal hidden dangerous paths inside patch.diff
+        tricky_dir = self.tmp / "tricky-quoted-run"
+        tricky_dir.mkdir()
+        (tricky_dir / "artifacts").mkdir()
+        tricky_diff = "\n".join([
+            r'diff --git "a/dir/\"quoted\"/.git/hooks/evil" "b/dir/\"quoted\"/.git/hooks/evil"',
+            "new file mode 100644",
+            "--- /dev/null",
+            r'+++ "b/dir/\"quoted\"/.git/hooks/evil"',
+            "@@ -0,0 +1 @@",
+            "+echo evil",
+            r'diff --git "a/\056github/workflows/ci.yml" "b/\056github/workflows/ci.yml"',
+            "new file mode 100644",
+            "--- /dev/null",
+            r'+++ "b/\056github/workflows/ci.yml"',
+            "@@ -0,0 +1 @@",
+            "+name: evil",
+            r'diff --git "a/\321\202\320\265\321\201\321\202/package.json" "b/\321\202\320\265\321\201\321\202/package.json"',
+            "new file mode 100644",
+            "--- /dev/null",
+            r'+++ "b/\321\202\320\265\321\201\321\202/package.json"',
+            "@@ -0,0 +1 @@",
+            "+{}",
+            "",
+        ])
+        (tricky_dir / "patch.diff").write_text(tricky_diff, encoding="utf-8")
+        (tricky_dir / "manifest.json").write_text(
+            json.dumps({
+                "exit_code": 0,
+                "timed_out": False,
+                "export_failed": False,
+                "changed_files": ["hello.txt"],  # Intentionally omits the sneaky paths
+                "patch_sha256": hashlib.sha256(tricky_diff.encode("utf-8")).hexdigest(),
+                "artifact_sha256": {},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        report = audit_quarantine(tricky_dir)
+        codes = {f.code for f in report.findings}
+        self.assertIn("GIT_HOOK_OR_META", codes)
+        self.assertIn("HOOK_OR_WORKFLOW_DIR", codes)
+        self.assertIn("MANIFEST_OR_LOCKFILE", codes)
+        self.assertIn("DIFF_MANIFEST_MISMATCH", codes)
+        self.assertIn('dir/"quoted"/.git/hooks/evil', report.touched_files)
+        self.assertIn(".github/workflows/ci.yml", report.touched_files)
+        self.assertIn("тест/package.json", report.touched_files)
+
+    def test_27_promote_blocks_tampered_patch_and_artifact_sha256(self) -> None:
+        """27) P0.4: Tampering patch.diff, an artifact, or omitting manifest SHA-256 triggers fail-closed INTEGRITY_MISMATCH."""
+        res = _run_lab([
+            "explore",
+            str(self.repo),
+            "--exec",
+            "echo 'v3-signed' > /work/hello.txt && mkdir -p /work/.sandbox-artifacts && echo 'report' > /work/.sandbox-artifacts/note.txt",
+            "--memory",
+            "256M",
+            "--tasks",
+            "32",
+            "--timeout",
+            "15",
+            "--out-dir",
+            str(self.out_dir),
+        ])
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        run_dir = _single_run_dir(self.out_dir)
+        orig_patch = (run_dir / "patch.diff").read_bytes()
+        orig_art = (run_dir / "artifacts" / "note.txt").read_bytes()
+        orig_manifest = (run_dir / "manifest.json").read_text(encoding="utf-8")
+
+        # Clean initially
+        self.assertTrue(audit_quarantine(run_dir).clean)
+        manifest_data = json.loads(orig_manifest)
+        self.assertEqual(manifest_data["patch_sha256"], hashlib.sha256(orig_patch).hexdigest())
+        self.assertEqual(manifest_data["artifact_sha256"]["note.txt"], hashlib.sha256(orig_art).hexdigest())
+
+        target_clone = self.tmp / "target-integrity"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(target_clone)], check=True)
+
+        # Case A: tamper patch.diff -> INTEGRITY_MISMATCH blocks even with --allow-incomplete
+        (run_dir / "patch.diff").write_bytes(orig_patch + b"\n")
+        rep_patch = audit_quarantine(run_dir)
+        self.assertIn("INTEGRITY_MISMATCH", {f.code for f in rep_patch.findings})
+        apply_tampered = _run_lab(["promote", str(run_dir), "--apply", "--allow-incomplete", "--target", str(target_clone)])
+        self.assertEqual(apply_tampered.returncode, 2)
+        self.assertEqual((target_clone / "hello.txt").read_text(encoding="utf-8"), "v2\n")
+
+        # Case B: restore patch.diff, tamper artifact -> INTEGRITY_MISMATCH
+        (run_dir / "patch.diff").write_bytes(orig_patch)
+        (run_dir / "artifacts" / "note.txt").write_bytes(b"tampered-artifact\n")
+        rep_art = audit_quarantine(run_dir)
+        self.assertIn("INTEGRITY_MISMATCH", {f.code for f in rep_art.findings})
+
+        # Case C: restore artifact, omit patch_sha256 from manifest -> fail-closed INTEGRITY_MISMATCH
+        (run_dir / "artifacts" / "note.txt").write_bytes(orig_art)
+        manifest_missing_sha = dict(manifest_data)
+        manifest_missing_sha.pop("patch_sha256", None)
+        (run_dir / "manifest.json").write_text(json.dumps(manifest_missing_sha, indent=2) + "\n", encoding="utf-8")
+        rep_missing = audit_quarantine(run_dir)
+        self.assertIn("INTEGRITY_MISMATCH", {f.code for f in rep_missing.findings})
+
+    def test_28_hostile_mode_blocks_promote_fail_closed_unless_forced(self) -> None:
+        """28) P0.4: --hostile marks manifest promote_allowed=false and blocks promote --apply unless --force."""
+        res = _run_lab([
+            "explore",
+            str(self.repo),
+            "--hostile",
+            "--exec",
+            "echo 'hostile-edit' > /work/hello.txt",
+            "--memory",
+            "256M",
+            "--tasks",
+            "32",
+            "--timeout",
+            "15",
+            "--out-dir",
+            str(self.out_dir),
+            "--json",
+        ])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertTrue(payload["hostile"])
+        self.assertFalse(payload["promote_allowed"])
+        self.assertFalse(payload["promote_audit"]["clean"])
+        self.assertIn("HOSTILE_PROMOTE_BLOCKED", {f["code"] for f in payload["promote_audit"]["findings"]})
+
+        run_dir = Path(payload["run_dir"])
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["hostile"], True)
+        self.assertIs(manifest["promote_allowed"], False)
+
+        target_clone = self.tmp / "target-hostile"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(target_clone)], check=True)
+
+        # Default --apply and --allow-incomplete must BOTH block fail-closed
+        blocked = _run_lab(["promote", str(run_dir), "--apply", "--target", str(target_clone)])
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("HOSTILE_PROMOTE_BLOCKED", blocked.stderr)
+        self.assertEqual((target_clone / "hello.txt").read_text(encoding="utf-8"), "v2\n")
+
+        still_blocked = _run_lab(["promote", str(run_dir), "--apply", "--allow-incomplete", "--target", str(target_clone)])
+        self.assertEqual(still_blocked.returncode, 2)
+        self.assertEqual((target_clone / "hello.txt").read_text(encoding="utf-8"), "v2\n")
+
+        # Explicit --force overrides after manual review
+        forced = _run_lab(["promote", str(run_dir), "--apply", "--force", "--target", str(target_clone)])
+        self.assertEqual(forced.returncode, 0, msg=forced.stdout + forced.stderr)
+        self.assertEqual((target_clone / "hello.txt").read_text(encoding="utf-8"), "hostile-edit\n")
 
 
 if __name__ == "__main__":
