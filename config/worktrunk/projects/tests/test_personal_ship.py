@@ -1016,6 +1016,421 @@ class PersonalShipTests(unittest.TestCase):
         self.assertFalse(mis_deploy_marker.exists())
         self.assertTrue(wt_mis.exists())
 
+    def test_stage2c_skips_verify_on_pure_tree_equal_auto_squash(self) -> None:
+        bare = self.tmp / "remote-tree-eq.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "tree-eq-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+
+        verify_log = self.tmp / "tree-eq-verify.log"
+        audit_log = self.tmp / "tree-eq-audit.log"
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "tree-eq-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "public_audit = true\n"
+            f'public_audit_cmd = "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {audit_log}"\n'
+            "verify = [\n"
+            f'  "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {verify_log}",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        # 1. JSON mode: 7 single-topic commits -> auto-squash on unchanged base_ref skips Stage 2c verify rerun
+        wt = repo / ".worktrees" / "feat-pure-squash"
+        run_cmd(["git", "worktree", "add", "-b", "feat-pure-squash", str(wt)], cwd=repo)
+        (wt / "src").mkdir()
+        for i in range(7):
+            (wt / "src" / "app.py").write_text(f"val={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "src/app.py"], cwd=wt)
+            msg = "feat(src): init app" if i == 0 else f"fix(src): tweak {i}"
+            run_cmd(["git", "commit", "-m", msg], cwd=wt)
+
+        pre_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        pre_tree = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt).stdout.strip()
+
+        res = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        landed_sha = data["integrate"]["landed_sha"]
+
+        self.assertEqual(data["status"], "shipped")
+        self.assertEqual(data["hygiene"]["action"], "auto-squashed")
+        self.assertNotEqual(landed_sha, pre_head)
+        self.assertEqual(run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=repo).stdout.strip(), pre_tree)
+        self.assertFalse(data["verify_receipt"]["reverified"])
+        self.assertTrue(data["verify_receipt"]["reused_via_tree_equivalence"])
+        self.assertFalse(data["verify_receipt"]["verify_depends_on_sha"])
+        self.assertIn(pre_tree[:12], data["verify_receipt"]["reuse_reason"])
+        self.assertEqual(data["verify_receipt"]["initial_sha"], pre_head)
+        self.assertEqual(data["verify_receipt"]["verified_sha"], landed_sha)
+        self.assertEqual(data["verify_receipt"]["verified_tree"], pre_tree)
+        self.assertTrue(
+            any(step.get("status") == "reused-tree-equivalent" for step in data["verify"]),
+            data["verify"],
+        )
+        # Verify and public_audit ran ONCE (initial only, no redundant Stage 2c rerun)
+        self.assertEqual(verify_log.read_text(encoding="utf-8").strip().splitlines(), [f"{pre_head} {pre_tree}"])
+        self.assertEqual(audit_log.read_text(encoding="utf-8").strip().splitlines(), [f"{pre_head} {pre_tree}"])
+
+        # 2. Non-JSON mode: logs clear tree-equivalence reuse message to stderr
+        verify_log.unlink()
+        audit_log.unlink()
+        wt2 = repo / ".worktrees" / "feat-pure-squash-log"
+        run_cmd(["git", "worktree", "add", "-b", "feat-pure-squash-log", str(wt2)], cwd=repo)
+        for i in range(7):
+            (wt2 / "src" / "app.py").write_text(f"val2={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "src/app.py"], cwd=wt2)
+            run_cmd(["git", "commit", "-m", f"fix(src): iter {i}"], cwd=wt2)
+
+        res_human = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt2)], env=self.base_env)
+        self.assertEqual(res_human.returncode, 0, res_human.stderr + res_human.stdout)
+        self.assertIn("skipped redundant Stage 2c re-verify via tree-equivalence", res_human.stderr)
+        self.assertEqual(len(verify_log.read_text(encoding="utf-8").strip().splitlines()), 1)
+
+    def test_stage2c_verify_depends_on_sha_forces_rerun_and_candidate_cannot_disable(self) -> None:
+        bare = self.tmp / "remote-sha-dep.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "sha-dep-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+
+        verify_log = self.tmp / "sha-dep-verify.log"
+        audit_log = self.tmp / "sha-dep-audit.log"
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "sha-dep-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify_depends_on_sha = true\n"
+            "public_audit = true\n"
+            f'public_audit_cmd = "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {audit_log}"\n'
+            "verify = [\n"
+            f'  "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {verify_log}",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        wt = repo / ".worktrees" / "feat-sha-dep"
+        run_cmd(["git", "worktree", "add", "-b", "feat-sha-dep", str(wt)], cwd=repo)
+        # Candidate even attempts to set verify_depends_on_sha = false in .wt-ship.toml; host must win!
+        (wt / ".wt-ship.toml").write_text("[ship]\nverify_depends_on_sha = false\n", encoding="utf-8")
+        run_cmd(["git", "add", ".wt-ship.toml"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "chore: try disabling verify_depends_on_sha"], cwd=wt)
+        for i in range(6):
+            (wt / "app.py").write_text(f"s={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "app.py"], cwd=wt)
+            run_cmd(["git", "commit", "-m", f"fix: tweak {i}"], cwd=wt)
+
+        pre_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+        pre_tree = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt).stdout.strip()
+
+        res = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        landed_sha = data["integrate"]["landed_sha"]
+
+        self.assertEqual(data["hygiene"]["action"], "auto-squashed")
+        self.assertTrue(data["verify_receipt"]["verify_depends_on_sha"])
+        self.assertTrue(data["verify_receipt"]["reverified"])
+        self.assertFalse(data["verify_receipt"]["reused_via_tree_equivalence"])
+        self.assertTrue(
+            any("ship.verify_depends_on_sha" in msg for msg in data["manifest_trust"]["ignored_candidate_overrides"]),
+            data["manifest_trust"]["ignored_candidate_overrides"],
+        )
+        # Both verify and public_audit MUST have run twice (pre-squash SHA and post-squash SHA)
+        self.assertEqual(
+            verify_log.read_text(encoding="utf-8").strip().splitlines(),
+            [f"{pre_head} {pre_tree}", f"{landed_sha} {pre_tree}"],
+        )
+        self.assertEqual(
+            audit_log.read_text(encoding="utf-8").strip().splitlines(),
+            [f"{pre_head} {pre_tree}", f"{landed_sha} {pre_tree}"],
+        )
+
+    def test_stage2c_base_ref_move_or_tree_change_forces_rerun(self) -> None:
+        bare = self.tmp / "remote-base-move.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "base-move-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+
+        verify_log = self.tmp / "base-move-verify.log"
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "base-move-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify = [\n"
+            f'  "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {verify_log}",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        # Case 1: base_ref moves during fetch + --rebase changes tree + auto-squash -> Stage 2c MUST run
+        wt1 = repo / ".worktrees" / "feat-rebase-squash"
+        run_cmd(["git", "worktree", "add", "-b", "feat-rebase-squash", str(wt1)], cwd=repo)
+        (wt1 / "src").mkdir()
+        for i in range(7):
+            (wt1 / "src" / "a.py").write_text(f"a={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "src/a.py"], cwd=wt1)
+            run_cmd(["git", "commit", "-m", f"fix(src): step {i}"], cwd=wt1)
+        pre_head_1 = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt1).stdout.strip()
+        pre_tree_1 = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt1).stdout.strip()
+
+        peer = self.tmp / "peer-base-move"
+        run_cmd(["git", "clone", str(bare), str(peer)])
+        run_cmd(["git", "config", "user.name", "Peer"], cwd=peer)
+        run_cmd(["git", "config", "user.email", "peer@example.invalid"], cwd=peer)
+        (peer / "upstream.txt").write_text("moved\n", encoding="utf-8")
+        run_cmd(["git", "add", "upstream.txt"], cwd=peer)
+        run_cmd(["git", "commit", "-m", "upstream: move main"], cwd=peer)
+        run_cmd(["git", "push", "origin", "main"], cwd=peer)
+
+        res1 = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt1), "--rebase", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        d1 = json.loads(res1.stdout)
+        self.assertEqual(d1["hygiene"]["action"], "auto-squashed")
+        self.assertTrue(d1["verify_receipt"]["reverified"])
+        self.assertFalse(d1["verify_receipt"]["reused_via_tree_equivalence"])
+        self.assertNotEqual(d1["verify_receipt"]["verified_tree"], pre_tree_1)
+        lines1 = verify_log.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines1), 2)
+        self.assertEqual(lines1[0], f"{pre_head_1} {pre_tree_1}")
+        self.assertTrue(lines1[1].startswith(d1["integrate"]["landed_sha"] + " "))
+
+        # Case 2: base_ref moves WITHOUT rebase AND with identical tree (origin/main fast-forwards to
+        # commit #1 of an 8-commit single-topic branch before fetch, then remaining 7 commits auto-squash)
+        verify_log.unlink()
+        wt2 = repo / ".worktrees" / "feat-base-move-same-tree"
+        run_cmd(["git", "worktree", "add", "-b", "feat-base-move-same-tree", str(wt2)], cwd=repo)
+        commit_shas: list[str] = []
+        for i in range(8):
+            (wt2 / "src" / "a.py").write_text(f"b={i}\n", encoding="utf-8")
+            run_cmd(["git", "add", "src/a.py"], cwd=wt2)
+            run_cmd(["git", "commit", "-m", f"fix(src): same-tree step {i}"], cwd=wt2)
+            commit_shas.append(run_cmd(["git", "rev-parse", "HEAD"], cwd=wt2).stdout.strip())
+        # Push commit #0 directly to bare origin/main without updating local origin/main tracking ref
+        run_cmd(["git", "push", "origin", f"{commit_shas[0]}:refs/heads/main"], cwd=wt2)
+        # Restore local tracking ref origin/main to pre-move SHA so Stage 2 fetch sees base_ref move!
+        pre_move_main = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        run_cmd(["git", "update-ref", "refs/remotes/origin/main", pre_move_main], cwd=repo)
+
+        pre_head_2 = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt2).stdout.strip()
+        pre_tree_2 = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt2).stdout.strip()
+
+        res2 = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt2), "--json"], env=self.base_env)
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        d2 = json.loads(res2.stdout)
+        self.assertEqual(d2["hygiene"]["action"], "auto-squashed")
+        self.assertEqual(d2["verify_receipt"]["verified_tree"], pre_tree_2)
+        # Even though tree stayed identical and no rebase occurred, base_ref moved -> Stage 2c MUST run!
+        self.assertTrue(d2["verify_receipt"]["reverified"])
+        self.assertFalse(d2["verify_receipt"]["reused_via_tree_equivalence"])
+        lines2 = verify_log.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(
+            lines2,
+            [f"{pre_head_2} {pre_tree_2}", f"{d2['integrate']['landed_sha']} {pre_tree_2}"],
+        )
+
+        # Case 3: Direct unit guard test — tip_tree != pre_sync_tree always rejects reuse
+        loader = importlib.machinery.SourceFileLoader("personal_ship_mod_tree", str(SCRIPT))
+        spec = importlib.util.spec_from_loader("personal_ship_mod_tree", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ok_reuse, reason = mod.can_reuse_tree_equivalent_verify(
+            tip_sha="2222222222",
+            tip_tree="tree-changed",
+            pre_sync_head="1111111111",
+            pre_sync_tree="tree-initial",
+            verified_sha="1111111111",
+            verified_tree="tree-initial",
+            pre_sync_base_ref="origin/main",
+            post_sync_base_ref="origin/main",
+            pre_sync_base_sha="base000000",
+            post_sync_base_sha="base000000",
+            rebased=False,
+            hygiene_info={"action": "auto-squashed", "old_head": "1111111111", "new_head": "2222222222"},
+            hygiene_tree_match=True,
+            pre_sync_ship_cfg={"verify": ["true"]},
+            post_sync_ship_cfg={"verify": ["true"]},
+            verify_depends_on_sha=False,
+        )
+        self.assertFalse(ok_reuse)
+        self.assertIsNone(reason)
+
+    def test_stage5_cleanup_no_fetch_passed_only_with_fresh_push_proof(self) -> None:
+        # Install a spy post-merge-cleanup inside fake_home to capture exact CLI args
+        spy_log = self.tmp / "cleanup-args.jsonl"
+        cleanup_dir = self.fake_home / ".config" / "worktrunk" / "projects"
+        cleanup_dir.mkdir(parents=True, exist_ok=True)
+        spy_cleanup = cleanup_dir / "post-merge-cleanup"
+        spy_cleanup.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            f"with open({str(spy_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "cwd = args[args.index('--cwd') + 1]\n"
+            "branch = args[args.index('--branch') + 1]\n"
+            "out = subprocess.check_output(['git', '-C', cwd, 'worktree', 'list', '--porcelain'], text=True)\n"
+            "wt_path = None\n"
+            "cur = None\n"
+            "for line in out.splitlines():\n"
+            "    if line.startswith('worktree '):\n"
+            "        cur = line.split(' ', 1)[1]\n"
+            "    elif line == f'branch refs/heads/{branch}':\n"
+            "        wt_path = cur\n"
+            "if wt_path:\n"
+            "    subprocess.check_call(['git', '-C', cwd, 'worktree', 'remove', wt_path], stdout=subprocess.DEVNULL)\n"
+            "subprocess.check_call(['git', '-C', cwd, 'branch', '-d', branch], stdout=subprocess.DEVNULL)\n"
+            "print(json.dumps({'state': 'cleaned', 'branch': branch}))\n",
+            encoding="utf-8",
+        )
+        spy_cleanup.chmod(spy_cleanup.stat().st_mode | stat.S_IXUSR)
+
+        # 1. Normal FF + push to origin -> MUST pass --no-fetch
+        bare1 = self.tmp / "remote-nf-ok.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare1)])
+        repo1 = self.qol_root / "nf-ok-rice"
+        init_repo(repo1, branch="main", remote_url=str(bare1))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo1)
+
+        wt1 = repo1 / ".worktrees" / "feat-nf-ok"
+        run_cmd(["git", "worktree", "add", "-b", "feat-nf-ok", str(wt1)], cwd=repo1)
+        (wt1 / "a.txt").write_text("ok\n", encoding="utf-8")
+        run_cmd(["git", "add", "a.txt"], cwd=wt1)
+        run_cmd(["git", "commit", "-m", "feat: push proof"], cwd=wt1)
+
+        res1 = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt1), "--json"], env=self.base_env)
+        self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
+        d1 = json.loads(res1.stdout)
+        self.assertEqual(d1["cleanup"]["status"], "ok")
+        self.assertTrue(d1["cleanup"]["no_fetch"])
+        logged = [json.loads(line) for line in spy_log.read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(logged), 1)
+        self.assertIn("--no-fetch", logged[0])
+        self.assertIn("--no-forge", logged[0])
+
+        # 2. --pr mode (did NOT push default_branch directly) -> MUST NOT pass --no-fetch
+        spy_log.unlink()
+        bare2 = self.tmp / "remote-nf-pr.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare2)])
+        repo2 = self.qol_root / "nf-pr-rice"
+        init_repo(repo2, branch="main", remote_url=str(bare2))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo2)
+
+        wt2 = repo2 / ".worktrees" / "feat-nf-pr"
+        run_cmd(["git", "worktree", "add", "-b", "feat-nf-pr", str(wt2)], cwd=repo2)
+        (wt2 / "b.txt").write_text("pr\n", encoding="utf-8")
+        run_cmd(["git", "add", "b.txt"], cwd=wt2)
+        run_cmd(["git", "commit", "-m", "feat: pr flow"], cwd=wt2)
+
+        # Fake `gh` binary that fast-forwards bare2 refs/heads/main on `gh pr merge`
+        fake_gh_bin = self.tmp / "fake-gh-bin"
+        fake_gh_bin.mkdir()
+        gh_shim = fake_gh_bin / "gh"
+        gh_shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "if sys.argv[1:3] == ['pr', 'merge']:\n"
+            "    branch = sys.argv[-1]\n"
+            f"    sha = subprocess.check_output(['git', '-C', {str(bare2)!r}, 'rev-parse', f'refs/heads/{{branch}}'], text=True).strip()\n"
+            f"    subprocess.check_call(['git', '-C', {str(bare2)!r}, 'update-ref', 'refs/heads/main', sha])\n"
+            f"    subprocess.check_call(['git', '-C', {str(bare2)!r}, 'update-ref', '-d', f'refs/heads/{{branch}}'])\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        gh_shim.chmod(gh_shim.stat().st_mode | stat.S_IXUSR)
+        env_pr = dict(self.base_env)
+        env_pr["PATH"] = f"{fake_gh_bin}{os.pathsep}{env_pr.get('PATH', '')}"
+
+        res2 = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt2), "--pr", "--json"], env=env_pr)
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        d2 = json.loads(res2.stdout)
+        self.assertEqual(d2["cleanup"]["status"], "ok")
+        self.assertFalse(d2["cleanup"]["no_fetch"])
+        logged_pr = [json.loads(line) for line in spy_log.read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(logged_pr), 1)
+        self.assertNotIn("--no-fetch", logged_pr[0])
+
+        # 3. Stale/mutated origin/<default_branch> before Stage 5 -> MUST NOT pass --no-fetch
+        spy_log.unlink()
+        bare3 = self.tmp / "remote-nf-stale.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare3)])
+        repo3 = self.qol_root / "nf-stale-rice"
+        init_repo(repo3, branch="main", remote_url=str(bare3))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo3)
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        # Deploy hook simulates stale refs/remotes/origin/main by resetting it back to $WT_PREV_SHA
+        (deploy_dir / "nf-stale-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            'activation = "immediate"\n'
+            'install = ["git -C \\"$WT_DEPLOY_ROOT\\" update-ref refs/remotes/origin/main \\"$WT_PREV_SHA\\""]\n'
+            'health = ["true"]\n',
+            encoding="utf-8",
+        )
+
+        wt3 = repo3 / ".worktrees" / "feat-nf-stale"
+        run_cmd(["git", "worktree", "add", "-b", "feat-nf-stale", str(wt3)], cwd=repo3)
+        (wt3 / "c.txt").write_text("stale\n", encoding="utf-8")
+        run_cmd(["git", "add", "c.txt"], cwd=wt3)
+        run_cmd(["git", "commit", "-m", "feat: stale tracking ref"], cwd=wt3)
+
+        res3 = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt3), "--json"], env=self.base_env)
+        self.assertEqual(res3.returncode, 0, res3.stderr + res3.stdout)
+        d3 = json.loads(res3.stdout)
+        self.assertEqual(d3["cleanup"]["status"], "ok")
+        self.assertFalse(d3["cleanup"]["no_fetch"])
+        logged_stale = [json.loads(line) for line in spy_log.read_text(encoding="utf-8").strip().splitlines()]
+        self.assertEqual(len(logged_stale), 1)
+        self.assertNotIn("--no-fetch", logged_stale[0])
+
+        # 4. Real post-merge-cleanup --no-fetch remains fail-closed on a stale ref (exit 2, zero mutations)
+        real_cleanup = SCRIPT.parent / "post-merge-cleanup"
+        bare4 = self.tmp / "remote-pmc-stale.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare4)])
+        repo4 = self.qol_root / "pmc-stale-rice"
+        init_repo(repo4, branch="main", remote_url=str(bare4))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo4)
+        wt4 = repo4 / ".worktrees" / "feat-unmerged-stale"
+        run_cmd(["git", "worktree", "add", "-b", "feat-unmerged-stale", str(wt4)], cwd=repo4)
+        (wt4 / "d.txt").write_text("unmerged\n", encoding="utf-8")
+        run_cmd(["git", "add", "d.txt"], cwd=wt4)
+        run_cmd(["git", "commit", "-m", "feat: unmerged"], cwd=wt4)
+
+        pmc_res = run_cmd(
+            [
+                sys.executable,
+                str(real_cleanup),
+                "--cwd",
+                str(repo4),
+                "--branch",
+                "feat-unmerged-stale",
+                "--target",
+                "main",
+                "--no-forge",
+                "--no-fetch",
+            ],
+            env=self.base_env,
+        )
+        self.assertEqual(pmc_res.returncode, 2, pmc_res.stderr + pmc_res.stdout)
+        self.assertIn("NOT confirmed", pmc_res.stderr)
+        self.assertTrue(wt4.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
