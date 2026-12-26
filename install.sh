@@ -15,15 +15,27 @@ DRY=false
 ADOPT=false
 USE_PRIVATE=true
 PEER_ONLY=false
+AGENTS_ONLY=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=true ;;
     --adopt) ADOPT=true ;;
     --no-private) USE_PRIVATE=false ;;
     --peer-only) PEER_ONLY=true ;;
-    *) echo "usage: install.sh [--dry-run] [--adopt] [--no-private] [--peer-only]" >&2; exit 2 ;;
+    --agents-only) AGENTS_ONLY=true ;;
+    *) echo "usage: install.sh [--dry-run] [--adopt] [--no-private] [--peer-only|--agents-only]" >&2; exit 2 ;;
   esac
 done
+
+# A profile pointing into a temporary worktree breaks on cleanup. Disposable
+# HOME fixtures may still exercise the installer on the candidate files.
+if [[ -f $REPO/.git ]] || { $USE_PRIVATE && [[ -f $PRIVATE_DIR/.git ]]; }; then
+  IFS=: read -r _ _ _ _ _ login_home _ < <(getent passwd "$(id -u)")
+  if [[ $HOME -ef $login_home || $CONFIG -ef $login_home/.config ]]; then
+    echo "refusing install from linked worktree into login profile" >&2
+    exit 2
+  fi
+fi
 
 link() {  # link <base_dir> <rel_path> <dst>
   local src="$1/$2" dst="$3"
@@ -31,12 +43,14 @@ link() {  # link <base_dir> <rel_path> <dst>
     echo "skip  $2"
     return
   fi
+  if $AGENTS_ONLY && [[ -L $dst ]]; then
+    [[ $src -ef $dst ]] || echo "WARN  $dst — different symlink preserved" >&2
+    return
+  fi
   if [[ -e $dst && ! -L $dst ]]; then
     if $ADOPT && [[ -f $src && -f $dst ]] && cmp -s "$src" "$dst"; then
       $DRY && { echo "adopt $dst -> $src"; return; }
-      rm "$dst"
-      mkdir -p "$(dirname "$dst")"
-      ln -s "$src" "$dst"
+      ln -sfn "$src" "$dst"
       echo "adopt $dst"
       return
     fi
@@ -106,8 +120,7 @@ install_peer() {
   done
 }
 
-install_peer
-if $PEER_ONLY; then exit 0; fi
+install_desktop() {
 
 # ── Public core ────────────────────────────────────────────────────────────
 while IFS= read -r -d '' f; do
@@ -147,10 +160,26 @@ if [[ -d "$REPO/local/share/icons/Dot-Dark" ]]; then
   link "$REPO" "local/share/icons/Dot-Dark" "$HOME/.icons/Dot-Dark"
 fi
 
+}
+
+if $AGENTS_ONLY; then
+  if $PEER_ONLY; then echo "choose one install scope" >&2; exit 2; fi
+  # No process management, desktop files, agent credentials or writable defaults.
+  while IFS= read -r -d '' f; do
+    link "$REPO" "$f" "$CONFIG/${f#config/}"
+  done < <(list_repo_files "$REPO" config/agents)
+else
+  install_peer
+  if $PEER_ONLY; then exit 0; fi
+  install_desktop
+fi
+
 for f in omp/lsp.json; do
   [[ -e "$REPO/$f" ]] && link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done
-[[ -d "$REPO/omp/herdr-local-files" ]] && link "$REPO" "omp/herdr-local-files" "$HOME/.local/share/omp/herdr-local-files"
+if ! $AGENTS_ONLY && [[ -d "$REPO/omp/herdr-local-files" ]]; then
+  link "$REPO" "omp/herdr-local-files" "$HOME/.local/share/omp/herdr-local-files"
+fi
 while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/hooks)
@@ -175,6 +204,7 @@ WT_LOCAL=""
 if $USE_PRIVATE && [[ -d "$PRIVATE_DIR" ]]; then
   echo "overlay: $PRIVATE_DIR"
   while IFS= read -r -d '' f; do
+    if $AGENTS_ONLY && [[ $f != config/agents/* ]]; then continue; fi
     case "$f" in
       config/worktrunk/config.local.toml)
         WT_LOCAL="$PRIVATE_DIR/$f"
@@ -185,6 +215,7 @@ if $USE_PRIVATE && [[ -d "$PRIVATE_DIR" ]]; then
     link "$PRIVATE_DIR" "$f" "$CONFIG/${f#config/}"
   done < <(list_repo_files "$PRIVATE_DIR" config)
   while IFS= read -r -d '' u; do
+    $AGENTS_ONLY && continue
     link "$PRIVATE_DIR" "$u" "$CONFIG/$u"
   done < <(list_repo_files "$PRIVATE_DIR" systemd/user)
   while IFS= read -r -d '' f; do
@@ -198,7 +229,18 @@ if $USE_PRIVATE && [[ -d "$PRIVATE_DIR" ]]; then
     [[ $f == omp/config.yml ]] && continue
     link "$PRIVATE_DIR" "$f" "$HOME/.omp/agent/${f#omp/}"
   done < <(list_repo_files "$PRIVATE_DIR" omp)
+  if [[ -f $PRIVATE_DIR/local/bin/omp-bridge ]]; then
+    link "$PRIVATE_DIR" local/bin/omp-bridge "$HOME/.local/bin/omp-bridge"
+  fi
+  diagnostics="$PRIVATE_DIR/config/agents/config_diagnostics.py"
+  if ! $DRY && [[ -f $diagnostics && -e $PRIVATE_DIR/.git ]]; then
+    if ! python3 -B "$diagnostics" --home "$HOME" --config-home "$CONFIG" --check-drift "$PRIVATE_DIR" --human; then
+      echo "WARN  agent profile differs from source; local settings preserved" >&2
+      if $AGENTS_ONLY; then exit 1; fi
+    fi
+  fi
 fi
+if $AGENTS_ONLY; then exit 0; fi
 
 # ── Merge Worktrunk config.toml (base + optional local overlay) ────────────
 WT_BASE="$REPO/config/worktrunk/config.toml.example"

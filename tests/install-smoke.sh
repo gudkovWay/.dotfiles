@@ -65,6 +65,20 @@ grep -qx '  openai: default' "$TMP/peer/.omp/agent/config.yml"
 grep -Fqx '  manualSkills: [sample]' "$TMP/peer/.omp/agent/config.yml"
 test ! -e "$TMP/peer-config/worktrunk/config.toml"
 test ! -e "$TMP/peer-config/hypr"
+# Agent-only installation is safe for a host with a running desktop.
+mkdir -p "$TMP/priv/local/bin" "$TMP/skills/.omp/agent" "$TMP/priv/agents/skills/example"
+printf 'managed\n' > "$TMP/priv/local/bin/omp-bridge"
+printf 'shared\n' > "$TMP/priv/agents/skills/example/SKILL.md"
+printf 'personal\n' > "$TMP/skills/.omp/agent/config.yml"
+HOME="$TMP/skills" XDG_CONFIG_HOME="$TMP/agent-config" DOTFILES_PRIVATE="$TMP/priv" "$REPO/install.sh" --agents-only >/dev/null
+test "$TMP/skills/.local/bin/omp-bridge" -ef "$TMP/priv/local/bin/omp-bridge"
+test "$TMP/skills/.agents/skills/example/SKILL.md" -ef "$TMP/priv/agents/skills/example/SKILL.md"
+test -L "$TMP/skills/.agents/skills/ui-craft/SKILL.md"
+grep -qx personal "$TMP/skills/.omp/agent/config.yml"
+test ! -e "$TMP/agent-config/hypr"
+test ! -e "$TMP/agent-config/worktrunk/config.toml"
+test ! -e "$TMP/agent-config/systemd"
+
 # Test overlay systemd/user destination and TOML [aliases] dedup merge
 mkdir -p "$TMP/priv/systemd/user/sample.service.d" "$TMP/priv/config/worktrunk"
 printf '[Service]\n' > "$TMP/priv/systemd/user/sample.service.d/10-test.conf"
