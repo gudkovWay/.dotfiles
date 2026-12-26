@@ -25,6 +25,7 @@ Decision criterion:    <what observation/priority makes this option win>
 
 - **Variant count:** Follow the owner's requested count; for open exploration, **`3` distinct directions** is a sensible default.
 - **Comparison visuals:** Render an **N-up comparison strip** when comparing multiple directions side by side. Include a short **GIF/MP4** whenever comparing motion/micro-interactions or when explicitly requested.
+- **C3 interaction proof:** At the actual target size, show one short run in the chosen prototype: action → useful visible change → return. Use product fields with safe fixtures (e.g. select a track → queue updates → close and reopen with the same selection). Inspect the whole transition for flicker or unintended resets in adjacent media and confirm the restored state. C1/C2 need only the distinguishing states; routine fixes need evidence for the affected behavior, not a mandatory GIF.
 - **Real layout for dense UI:** For text- and data-heavy interfaces, build real interactive HTML/CSS prototypes using the product's actual typography and token mapping — **never** AI image-gen renders with pseudo-text.
 - **Reconciled, visibly labeled fixtures:** Keep totals, sums, units, dates, IDs, and status counts mathematically consistent across every view. Mark sample/demo data visibly (e.g., `[DEMO DATA]`); never disguise fabricated values as real production facts.
 - **Zero real side effects:** Prototypes must never trigger real payments, API mutations, publishes, or deployments.
