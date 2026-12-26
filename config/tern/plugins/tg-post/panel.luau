@@ -1,8 +1,14 @@
 --!nonstrict
 local delivery = require("./delivery")
 local render = require("./render")
+local feedback = require("./feedback")
+local voice = require("./voice")
 local ui = tern.ui
 local M = {}
+
+local function trim(text)
+	return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
 
 local function box(class, key, children)
 	return ui.el("div", {class = class, key = key}, children)
@@ -10,12 +16,28 @@ end
 local function label(class, value)
 	return ui.el("div", {class = class, text = tostring(value)})
 end
-local function button(name, action, icon, title, disabled)
-	return ui.button(name, {icon = icon, title = title, disabled = disabled == true, variant = "quiet",
-		key = action:gsub("=.*$", "") .. "_" .. tern.sha256(action):sub(1,10), actions = {click = action}})
+local function button(name, action, icon, title, disabled, extra)
+	local props = {
+		icon = icon,
+		title = title,
+		disabled = disabled == true,
+		variant = "quiet",
+		key = action:gsub("=.*$", "") .. "_" .. tern.sha256(action):sub(1, 10),
+		actions = { click = action },
+	}
+	if type(extra) == "table" then
+		for k, v in pairs(extra) do props[k] = v end
+	end
+	return ui.button(name, props)
 end
 local function close()
 	return button("", "cancel", "x", "Закрыть")
+end
+local function active_target(s)
+	for _, t in ipairs(s.targets or {}) do
+		if t.pane == s.target_pane then return t end
+	end
+	return (s.targets or {})[1]
 end
 local function phase(s)
 	local stage = s.gate and s.gate.stage
@@ -30,6 +52,13 @@ local function phase(s)
 	if s.block_copy then return "alert", "Возможна утечка" end
 	if not delivery.ready(s) then return "alert", "Нужны исправления" end
 	if s.verify_error then return "alert", s.verify_error end
+	if s.voice and s.voice.stage == "recording" then return "recording", "Запись " .. voice.elapsed_label(s.voice) end
+	if s.voice and s.voice.stage == "transcribing" then return "verifying", "Распознаём…" end
+	if s.agent_job then
+		if s.agent_job.stage == "queued" then return "verifying", "В очереди…" end
+		if s.agent_job.stage == "sending" then return "verifying", "Отправлено…" end
+		return "working", "Агент правит…"
+	end
 	if next(s.changed) then return "updating", "Пост обновлён" end
 	if s.check_visible then return "verifying", "Проверяем адрес…" end
 	if s.copied then return "watching", s.copied.message end
@@ -121,15 +150,86 @@ local function pocket(s, p)
 	return box("tg-pocket", "pocket", items)
 end
 
+local function composer(s, stale)
+	local target = active_target(s)
+	local targets = s.targets or {}
+	local multi = #targets > 1
+	local pill_text = target and ("→ " .. target.label .. (multi and " ▾" or "")) or "Нет агента"
+	local pill_title = target
+		and (multi and ("Переключить агента (" .. #targets .. " в вкладке) · " .. (target.detail or target.label))
+			or ("Целевой агент: " .. (target.detail or target.label)))
+		or "Откройте рядом AGY/OMP или скопируйте подборку"
+	local pill_cls = "tg-agent-pill" .. (not target and " missing" or (multi and " switchable" or ""))
+	local pill_props = { class = pill_cls, key = "agent", title = pill_title }
+	if multi then pill_props.actions = { click = "cycle_agent" } end
+	local pill = ui.el("div", pill_props, {
+		ui.node("icon", { name = "sparkle" }),
+		label("tg-agent-name", pill_text),
+	})
+
+	local status_node
+	if s.voice and s.voice.stage == "recording" then
+		status_node = label("tg-voice-badge recording", "● Запись " .. voice.elapsed_label(s.voice))
+	elseif s.voice and s.voice.stage == "transcribing" then
+		status_node = label("tg-voice-badge busy", "Распознаём…")
+	elseif stale then
+		status_node = label("tg-voice-badge warn", "Выберите заново")
+	else
+		status_node = label("tg-composer-hint", "Enter отправить · Shift+Enter перенос")
+	end
+
+	local recording = s.voice and s.voice.stage == "recording"
+	local transcribing = s.voice and s.voice.stage == "transcribing"
+	local mic_btn = box("tg-mic" .. (recording and " recording" or ""), "mic", {
+		button(
+			"",
+			"voice_toggle",
+			recording and "stop" or "mic",
+			recording and "Остановить запись и распознать" or (transcribing and "Распознаём речь…" or "Голосовая диктовка (GigaAM)"),
+			transcribing == true,
+			{ on = recording == true, busy = transcribing == true }
+		),
+	})
+
+	local editor = ui.node("editor", {
+		key = "prompt",
+		text = s.draft or "",
+		cursor = s.draft_cursor or 0,
+		placeholder = "Напишите или продиктуйте правку…",
+		maxLines = 4,
+		variant = "field",
+		aria = "Инструкция для агента",
+	})
+
+	return box("tg-composer", "composer", {
+		box("tg-composer-head", "head", { pill, status_node }),
+		box("tg-composer-row", "row", { editor, mic_btn }),
+	})
+end
+
 local function dock(s, p, state)
 	local row = {mascot(state)}
 	local items = {}
+	local composing = feedback.composer_open(s)
 	if p and s.marking then
-		local stale = false
-		for _, mark in ipairs(s.marks) do stale = stale or mark.stale end
+		local stale = feedback.has_stale(s)
+		if composing then
+			table.insert(items, composer(s, stale))
+		end
+		local target = active_target(s)
+		local has_draft = trim(s.draft) ~= ""
+		local send_disabled = stale or #s.marks == 0 or not target or not has_draft or s.voice ~= nil or s.agent_job ~= nil
+		local send_title = not target and "Нет активного агента — используйте Копировать"
+			or not has_draft and "Напишите или продиктуйте правку"
+			or "Отправить правку агенту (Enter)"
 		table.insert(row, label("tg-counter", stale and "Выберите заново" or s.copied and "Скопировано" or "Выбрано: " .. #s.marks))
 		table.insert(row, button("", "clear", "trash", "Сбросить отметки", #s.marks == 0))
-		table.insert(row, box("tg-cta", "collect", {button("Скопировать", "collect", "copy", "Скопировать подборку агенту", stale or #s.marks == 0)}))
+		table.insert(row, box("tg-copy-notes", "copy_notes", {
+			button("", "collect", "copy", "Скопировать подборку агенту", stale or #s.marks == 0),
+		}))
+		table.insert(row, box("tg-cta", "send_agent", {
+			button("Отправить", "send_agent", "send", send_title, send_disabled),
+		}))
 		table.insert(row, close())
 	else
 		if p then
@@ -148,8 +248,9 @@ local function dock(s, p, state)
 		table.insert(row, box("tg-cta", "cta", {button(name, action, nil, nil, s.loading or s.ask ~= nil)}))
 	end
 	table.insert(items, box("tg-controls", "controls", row))
+	local island_cls = "tg-island" .. (s.pocket and " open" or "") .. (composing and " composing" or "")
 	return ui.col({box("tg-dock" .. ((s.gate or s.sheet) and " covered" or ""), "dock", {
-		box("tg-island" .. (s.pocket and " open" or ""), "island", items),
+		box(island_cls, "island", items),
 	})})
 end
 

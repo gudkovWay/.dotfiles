@@ -1,8 +1,8 @@
 schema = 1
 id = "tg-post"
 name = "Telegram Post Preview"
-version = "0.4.0"
-description = "Read Rich Posts, collect feedback for an agent and publish with verified Telegram receipts."
+version = "0.5.0"
+description = "Read Rich Posts, send inline SkyDive edits (text or voice) to an agent, and publish with verified Telegram receipts."
 icon = "newspaper"
 host = "host.luau"
 window = "window.luau"

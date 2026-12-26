@@ -60,6 +60,9 @@ class TelegramPostSurface(unittest.IsolatedAsyncioTestCase):
         (conf / "hook-secret").write_text("isolated-test-only")
         self.checks = []
         self.history_ids = []
+        self.stt_calls = []
+        self.stt_reply = {"ok": True, "text": "удали этот абзац, вода", "noSpeech": False}
+        self.stt_status = 200
         self.race = self.update = None
 
         @web.middleware
@@ -83,13 +86,23 @@ class TelegramPostSurface(unittest.IsolatedAsyncioTestCase):
                             self.store.finish_publish_operation(operation_id="other-publisher", status="unknown")
             return response
 
+        async def handle_stt(request):
+            body = await request.read()
+            self.stt_calls.append({
+                "content_type": request.headers.get("Content-Type", ""),
+                "size": len(body),
+            })
+            return web.json_response(self.stt_reply, status=self.stt_status)
+
         app = web.Application(middlewares=[observe])
+        app.router.add_post("/v1/stt", handle_stt)
         with patch.object(publish, "CONF_DIR", conf):
             publish.register(app, notify.Mail(bot, self.store, lambda _: None), self.store)
         server = TestServer(app, host="127.0.0.1")
         await server.start_server()
         self.server = server
         self.addAsyncCleanup(server.close)
+        self.env["TG_POST_STT_URL"] = f"http://127.0.0.1:{server.port}/v1/stt"
         (conf / "config.json").write_text(json.dumps({"hooks_host": "127.0.0.1", "hooks_port": server.port,
                                                     "publish_media_roots": [str(self.root)]}))
         self.source = self.root / "post1.json"
@@ -311,7 +324,7 @@ plugins expect "Выбрано: 2"
 move 40 400
 wait 300
 shot notes
-click ".tg-cta .sf-button"
+click ".tg-copy-notes .sf-button"
 plugins expect "Подборка скопирована"
 key Escape
 plugins expect "Готово"
@@ -345,6 +358,226 @@ shot narrow''' if gallery else ""), review=False, size="940x1060")
                            if "sf-carousel-slide.on>" in e["path"] and "sf-image" in e["path"])
             self.assertNotIn("missing", current["path"])
             self.assertEqual(current["rect"][2:], [576, 360])
+
+    def _plugin_data_dir(self):
+        return self.root / "XDG_STATE_HOME/tern/plugin-data/tg-post"
+
+    def _install_mock_recorder(self):
+        bin_dir = self.root / "mock-bin"
+        bin_dir.mkdir(exist_ok=True)
+        marker = self.root / "recorder-exited"
+        script = bin_dir / "pw-record"
+        script.write_text(f"""#!/bin/sh
+out=""
+for arg in "$@"; do out="$arg"; done
+dd if=/dev/zero bs=3200 count=1 of="$out" 2>/dev/null
+trap 'touch "{marker}"; exit 0' INT TERM
+while :; do sleep 0.05; done
+""")
+        script.chmod(0o755)
+        self.env["TG_POST_RECORDER"] = str(script)
+        return marker
+
+    def _install_fake_agents_plugin(self, *, edit_on_prompt=True):
+        """Temporary fixture plugin inside self.root that spawns 2 real agent panes (agy + omp)."""
+        fake_agent = self.root / "fake_agent.py"
+        fake_agent.write_text("""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+
+name = sys.argv[1]
+out_file = Path(sys.argv[2])
+html_file = Path(sys.argv[3])
+do_edit = sys.argv[4] == "1"
+
+def prompt():
+    sys.stdout.write(f"\\x1b]7501;state=idle:app={name}\\x1b\\\\\\x1b]133;A\\x1b\\\\{name}> \\x1b]133;B\\x1b\\\\")
+    sys.stdout.flush()
+
+prompt()
+
+buf = []
+for line in sys.stdin:
+    if line.strip() == "boot":
+        sys.stdout.write(f"\\x1b]133;C\\x1b\\\\\\x1b]7501;state=working:app={name}\\x1b\\\\")
+        sys.stdout.flush()
+        sys.stdout.write(f"\\x1b]7501;state=done:app={name}\\x1b\\\\\\x1b]133;D;0\\x1b\\\\")
+        prompt()
+        continue
+    buf.append(line)
+    text = "".join(buf)
+    if "Не публикуй пост" in text:
+        out_file.write_text(text, encoding="utf-8")
+        sys.stdout.write(f"\\x1b]133;C\\x1b\\\\\\x1b]7501;state=working:app={name}\\x1b\\\\")
+        sys.stdout.flush()
+        if do_edit:
+            html_file.write_text("<h1>Release notes</h1><p>Отредактировано агентом без воды</p>", encoding="utf-8")
+        time.sleep(0.15)
+        sys.stdout.write(f"\\x1b]7501;state=done:app={name}\\x1b\\\\\\x1b]133;D;0\\x1b\\\\")
+        prompt()
+        buf.clear()
+""")
+        fake_agent.chmod(0o755)
+        helper_dir = self.root / "tern-plugins/fixtures/tg-post-test-agents"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        (helper_dir / "plugin.toml").write_text(
+            'schema = 1\nid = "tg-post-test-agents"\nname = "Test Agents"\nversion = "0.1.0"\nwindow = "window.luau"\n'
+        )
+        agy_out = self.root / "agy_prompt.txt"
+        omp_out = self.root / "omp_prompt.txt"
+        html_path = self.root / "post.html"
+        edit_flag = "1" if edit_on_prompt else "0"
+        py = sys.executable
+        (helper_dir / "window.luau").write_text(f"""--!nonstrict
+local started = false
+tern.on("window_start", function(cx)
+	if started then return end
+	started = true
+	local agy = cx.agents:start({{
+		prompt = "boot",
+		cwd = {json.dumps(str(self.root))},
+		command = {json.dumps(f'{py} {fake_agent} agy {agy_out} {html_path} {edit_flag}')},
+		how = "split",
+	}})
+	cx.agents:start({{
+		prompt = "boot",
+		cwd = {json.dumps(str(self.root))},
+		command = {json.dumps(f'{py} {fake_agent} omp {omp_out} {html_path} {edit_flag}')},
+		how = "split",
+	}})
+	if agy then cx.layout:focus(agy) end
+end)
+""")
+        return agy_out, omp_out
+
+    async def test_skydive_passive_click_and_inline_draft_suppresses_shortcuts(self):
+        await self.drive('''plugins expect "Готово"
+click ".tg-mark .sf-button"
+plugins expect "Выбрано: 0"
+click ".tg-body > .tg-block:nth-child(2) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+wait 150
+shot composer-empty
+type "mtflr "
+type "удали воду"
+key Shift+Return
+type "вторая строка"
+wait 150
+shot composer-typed
+key Backspace
+key Escape
+plugins expect "Готово"''', review=False, size="900x900")
+        # Passive clicks and typing must never send prompts or create outbox files.
+        outbox = self._plugin_data_dir() / "outbox"
+        outbox_reqs = list(outbox.glob("*.json")) if outbox.exists() else []
+        self.assertEqual(outbox_reqs, [])
+        self.assertEqual(self.transport.requests, [])
+        # Typing m/t/f/l/r must NOT toggle desktop mode, light theme, lint pocket, or reload.
+        self.assertEqual(len(self.checks), 1)
+        elems = self.elements("composer-typed")
+        self.assertTrue(any("tg-composer" in e["path"] for e in elems))
+        self.assertTrue(any("sf-editor" in e["path"] for e in elems))
+        self.assertFalse(any("tg-device.light" in e["path"] for e in elems))
+        self.assertFalse(any("tg-pocket" in e["path"] for e in elems))
+        body = next(e for e in elems if e["path"].endswith("tg-body"))
+        self.assertEqual(body["rect"][2], 342)
+
+    async def test_skydive_agent_binding_cycle_outbox_delivery_and_auto_reload(self):
+        agy_out, omp_out = self._install_fake_agents_plugin(edit_on_prompt=True)
+        await self.drive('''plugins expect "Готово"
+wait 450
+click ".tg-mark .sf-button"
+plugins expect "Выбрано: 0"
+click ".tg-body > .tg-block:nth-child(2) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+wait 500
+shot composer-agents
+click ".tg-agent-pill"
+wait 200
+type "mtflr убери воду"
+wait 150
+key Return
+plugins expect "Отредактировано агентом без воды"
+wait 350
+shot agent-reloaded''', before_open="wait 1000", review=False, size="1180x900")
+        # Origin agent (agy) was bound first, then 1-click switched to omp.
+        elems = self.elements("composer-agents")
+        self.assertTrue(any("tg-agent-pill.switchable" in e["path"] for e in elems),
+                        "With 2 live agents in the tab, target pill must be switchable")
+        self.assertFalse(agy_out.exists(), "Clicking blocks or cycling must never prompt the non-selected agent")
+        self.assertTrue(omp_out.exists(), "Selected target agent must receive outbox prompt via cx.agents:ask")
+        prompt = omp_out.read_text(encoding="utf-8")
+        self.assertIn(str(self.source), prompt)
+        self.assertIn("post.html", prompt)
+        self.assertIn("mtflr убери воду", prompt)
+        self.assertIn("Preview content", prompt)
+        self.assertEqual(self.transport.requests, [])
+        self.assertGreaterEqual(len(self.checks), 2)
+
+    async def test_voice_dictation_toggle_and_graceful_errors(self):
+        marker = self._install_mock_recorder()
+        await self.drive('''plugins expect "Готово"
+click ".tg-mark .sf-button"
+click ".tg-body > .tg-block:nth-child(2) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+click ".tg-mic .sf-button"
+plugins expect "Запись"
+wait 250
+shot voice-recording
+click ".tg-mic .sf-button"
+plugins expect "Выбрано: 1"
+wait 200
+shot voice-transcribed''', review=False, size="900x900")
+        self.assertTrue(marker.exists(), "Stopping voice recording must cleanly signal and exit recorder")
+        self.assertEqual(len(self.stt_calls), 1)
+        self.assertEqual(self.stt_calls[0]["content_type"], "audio/pcm; rate=16000; channels=1")
+        self.assertEqual(self.stt_calls[0]["size"], 3200)
+        # Verify the editor is no longer empty after voice transcription appended text.
+        transcribed_elems = self.elements("voice-transcribed")
+        self.assertFalse(any("sf-editor" in e["path"] and ".empty" in e["path"] for e in transcribed_elems))
+        voice_dir = self._plugin_data_dir() / "voice"
+        leftovers = list(voice_dir.iterdir()) if voice_dir.exists() else []
+        self.assertEqual(leftovers, [], f"Temp voice files leaked: {leftovers}")
+
+        # Graceful failure when STT returns error: UI stays responsive and cleans temp files.
+        self.stt_status = 503
+        self.stt_reply = {"ok": False, "error": "inference_failed"}
+        await self.drive('''plugins expect "Готово"
+click ".tg-mark .sf-button"
+plugins expect "Выбрано: 0"
+click ".tg-body > .tg-block:nth-child(2) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+click ".tg-mic .sf-button"
+plugins expect "Запись"
+wait 200
+click ".tg-mic .sf-button"
+plugins expect "Выбрано: 1"
+key Escape
+plugins expect "Готово"''', review=False, size="900x900")
+        leftovers = list(voice_dir.iterdir()) if voice_dir.exists() else []
+        self.assertEqual(leftovers, [], f"Temp voice files leaked on STT error: {leftovers}")
+
+    async def test_window_route_does_not_steal_focus(self):
+        window_src = (PLUGIN / "window.luau").read_text(encoding="utf-8")
+        route_section = window_src.split("tern.route.open(", 1)[1].split("local function collect_candidates", 1)[0]
+        self.assertNotIn("layout:focus", route_section)
+        self.assertNotIn("focus = true", route_section)
+        self.assertIn("resolve_origin_pane(cx, req.pane)", route_section)
+        # Verify missing-agent graceful handling: Send stays disabled while Copy still works.
+        await self.drive('''plugins expect "Готово"
+click ".tg-mark .sf-button"
+click ".tg-body > .tg-block:nth-child(1) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+type "проверка"
+wait 150
+shot no-agent
+click ".tg-copy-notes .sf-button"
+plugins expect "Подборка скопирована"''', review=False, size="900x900")
+        elems = self.elements("no-agent")
+        self.assertTrue(any("tg-agent-pill.missing" in e["path"] for e in elems))
+        self.assertTrue(any("tg-cta>button" in e["path"] and ".disabled" in e["path"] for e in elems))
+        outbox = self._plugin_data_dir() / "outbox"
+        self.assertEqual(list(outbox.glob("*.json")) if outbox.exists() else [], [])
 
 
 if __name__ == "__main__":
