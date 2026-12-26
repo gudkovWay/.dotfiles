@@ -30,7 +30,7 @@ For pure data/config/logic fixes, do **not** read `design-taste-frontend`/`app-s
 
 ## 3. Browser Driving, Previews & Verification
 
-- Read **`xd://eval/browser`** once before browser driving: its direct helpers and raw page context are **not** Playwright (do not assume `getByRole`, mixed role/CSS selectors, or array-shaped diagnostics; execute DOM predicates in page context).
+- Read **`help://eval/browser`** once before browser driving: its direct helpers and raw page context are **not** Playwright (do not assume `getByRole`, mixed role/CSS selectors, or array-shaped diagnostics; execute DOM predicates in page context).
 - After navigation, rerender, or an action error, re-observe and scope selectors to the current dialog/state before acting again; capture the settled final frame within the owned runtime window without blind retries.
 - Before claiming a preview serves your changes, confirm its owned readiness, actual URL, worktree/source identity, and expiry.
 - Follow `skill://repository-testing`, `rule://testing-policy`, and `rule://heavy-jobs-resource-guard`; Taste diagnostics never replace native regressions/typecheck or authorize an extra dev server.
