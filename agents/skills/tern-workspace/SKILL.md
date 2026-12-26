@@ -8,10 +8,11 @@ description: Use when running inside Tern ($TERN_PANE is set) to spawn sibling s
 When `$TERN_PANE` is set (`TERM_PROGRAM=tern`), use the native `tern` CLI (`tern --help` / `tern <cmd> --help`).
 
 ## Common actions
-- **Open code/docs beside your pane when explicitly requested** (`.org` / `.md` auto-route to Doom Emacs via `org-emacs`; code opens in native Tern blocks; **do NOT use `tern open` for screenshots/images** unless explicitly asked to open them in a Tern pane/split):
+- **Open code/docs/posts beside your pane without stealing focus** (`.org` / `.md` auto-route to Doom Emacs via `org-emacs`; `*.tg.json` opens in `tg-post` Living Stage; code opens in native Tern blocks; **ALWAYS pass `--no-focus` (or `--preview`)** unless the owner explicitly asks to focus the opened pane; **do NOT use `tern open` for screenshots/images** unless explicitly asked):
   ```bash
-  tern open --split down /abs/path/file.ts:42
-  tern open --tab /abs/path/notes.org
+  tern open --no-focus --split down /abs/path/file.ts:42
+  tern open --no-focus --split right /abs/path/post1.tg.json
+  tern open --no-focus --tab /abs/path/notes.org
   ```
 - **Spawn a sibling shell or peer agent beside `$TERN_PANE`:**
   ```bash
@@ -26,6 +27,7 @@ When `$TERN_PANE` is set (`TERM_PROGRAM=tern`), use the native `tern` CLI (`tern
   ```
 
 ## Boundaries
+- **Preserve focus by default:** ALWAYS pass `--no-focus` (or `--preview`) to `tern open` unless the owner explicitly asks to focus the opened pane.
 - **Never auto-open screenshots or images via `tern open`** (neither `--split` nor `--tab`) unless the owner explicitly asks to open them in a Tern split/pane. Instead, include all captured images in the chat reply as clickable markdown `[name.png](file:///abs/path/name.png)` links so clicking any of them opens Tern's built-in lightbox gallery across all images in the message.
 - Always pass absolute paths to `tern open`.
 - Never trust a stale `$TERN_PANE` blindly across shared hosts — verify via `tern inspect --json` when ambiguous.
