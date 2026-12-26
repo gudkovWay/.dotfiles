@@ -128,6 +128,7 @@ Singleton {
     property bool hasActivePersistentView: false
     property bool _sessionDirty: false
     property string _lastWrittenSessionJson: ""
+    property string _pendingSessionJson: ""
     property var savedSession: ({
         v: 1,
         rootTab: "queue",
@@ -156,6 +157,7 @@ Singleton {
     signal sourceSwitched(string src)
     signal queueContentChanged(string kind)
     signal sessionHydrated()
+    signal searchCompleted(int gen, string query)
 
     readonly property string title: track && track.title ? track.title : ""
     readonly property string artists: track && track.artists ? track.artists.join(", ") : ""
@@ -567,10 +569,24 @@ Singleton {
             return false;
         if ((ta?.album ?? "") !== (tb?.album ?? ""))
             return false;
+        if ((ta?.album_id ?? "") !== (tb?.album_id ?? ""))
+            return false;
         if ((ta?.art_url ?? "") !== (tb?.art_url ?? ""))
             return false;
         if ((ta?.artist_id ?? "") !== (tb?.artist_id ?? ""))
             return false;
+        const refsA = ta?.artist_refs;
+        const refsB = tb?.artist_refs;
+        const refsALen = (refsA && refsA.length !== undefined) ? refsA.length : 0;
+        const refsBLen = (refsB && refsB.length !== undefined) ? refsB.length : 0;
+        if (refsALen !== refsBLen)
+            return false;
+        if (refsALen > 0) {
+            if ((refsA[0]?.id ?? "") !== (refsB[0]?.id ?? ""))
+                return false;
+            if ((refsA[0]?.name ?? "") !== (refsB[0]?.name ?? ""))
+                return false;
+        }
         if ((ta?.page_url ?? "") !== (tb?.page_url ?? ""))
             return false;
         if (Math.round(root.secs(ta?.duration)) !== Math.round(root.secs(tb?.duration)))
@@ -955,110 +971,27 @@ Singleton {
         const normalized = root._normalizeSession(obj);
         root.savedSession = normalized;
         root._syncLegacySessionScalars(normalized);
-        root._sessionDirty = true;
-        if (root.sessionLoaded)
-            sessionSaveDebounce.restart();
+        root._sessionDirty = false;
     }
 
     function flushSessionToDisk() {
-        sessionSaveDebounce.stop();
-        if (!root.sessionLoaded)
-            return;
-        let serialized = "";
-        try {
-            serialized = JSON.stringify(root.savedSession);
-        } catch (e) {
-            return;
-        }
-        root._sessionDirty = false;
-        if (serialized === root._lastWrittenSessionJson)
-            return;
-        root._lastWrittenSessionJson = serialized;
-        sessionAdapter.sessionJson = serialized;
-        sessionFile.writeAdapter();
+        if (typeof TmusRouter !== "undefined" && typeof TmusRouter.flush === "function")
+            TmusRouter.flush();
     }
 
     function _appendResolvedArtistToSession(provider, artistId, name) {
         if (!provider || !artistId)
             return;
-        const key = provider + ":" + artistId;
-        const cur = root._normalizeSession(root.savedSession);
-        const stack = cur.viewStack.slice();
-        const top = stack.length > 0 ? stack[stack.length - 1] : null;
-        if (!top || top.type !== "artist" || top.key !== key) {
-            stack.push({
-                type: "artist",
-                key: key,
-                provider: String(provider),
-                artistId: String(artistId),
-                title: String(name || "Artist"),
-                meta: null,
-                artistName: "",
-                subTab: 0,
-                cursor: 0,
-                scrollOffset: 0,
-                scFeedKind: "reposts",
-                releaseKindFilter: "all",
-                subTabState: ({})
-            });
-            cur.viewStack = stack;
-            root.saveSession(cur);
-            root.flushSessionToDisk();
-        }
+        if (typeof TmusRouter !== "undefined" && typeof TmusRouter.pushArtistExternal === "function")
+            TmusRouter.pushArtistExternal(provider, artistId, name);
     }
 
-    Timer {
-        id: sessionSaveDebounce
-        interval: 400
-        repeat: false
-        onTriggered: root.flushSessionToDisk()
-    }
-
-    FileView {
-        id: sessionFile
-        path: Quickshell.statePath("tmus-session.json")
-        onLoaded: {
-            if (root.sessionLoaded)
-                return;
-            const rawStr = sessionAdapter.sessionJson || "";
-            if (!root._sessionDirty && rawStr.length > 0) {
-                try {
-                    const parsed = JSON.parse(rawStr);
-                    if (parsed && typeof parsed === "object") {
-                        const norm = root._normalizeSession(parsed);
-                        root.savedSession = norm;
-                        root._syncLegacySessionScalars(norm);
-                        if (norm.rootTab === "foryou" || norm.rootTab === "queue" || norm.rootTab === "library")
-                            root.tab = norm.rootTab;
-                        root._lastWrittenSessionJson = JSON.stringify(norm);
-                    }
-                } catch (e) {}
-            }
+    // Disk persistence for tmus-session.json is now owned solely by TmusRouter.qml (single-writer invariant).
+    Connections {
+        target: TmusRouter
+        function onHydrated() {
             root.sessionLoaded = true;
             root.sessionHydrated();
-            if (root._sessionDirty)
-                root.flushSessionToDisk();
-        }
-        onLoadFailed: err => {
-            if (root.sessionLoaded)
-                return;
-            root.sessionLoaded = true;
-            if (err === FileViewError.FileNotFound) {
-                try {
-                    const serialized = JSON.stringify(root.savedSession);
-                    root._lastWrittenSessionJson = serialized;
-                    sessionAdapter.sessionJson = serialized;
-                    writeAdapter();
-                } catch (e) {}
-            }
-            root.sessionHydrated();
-            if (root._sessionDirty)
-                root.flushSessionToDisk();
-        }
-
-        JsonAdapter {
-            id: sessionAdapter
-            property string sessionJson: ""
         }
     }
 
@@ -1793,11 +1726,13 @@ Singleton {
         root.spawnJob("search", args, function(code, outText, errText) {
             if (gen !== root.searchGen)
                 return;
-            root.searchLoading = false;
-            if (src !== root.source || trimmed !== root.query)
+            if (src !== root.source || trimmed !== root.query) {
+                root.searchLoading = false;
                 return;
+            }
             if (code !== 0) {
                 root.searchError = root.stderrMessage(errText, code, "Search failed");
+                root.searchLoading = false;
                 return;
             }
             const trimmedOut = (outText || "").trim();
@@ -1808,6 +1743,8 @@ Singleton {
                 root.searchPlaylists = [];
                 root.results = [];
                 root.searchError = "";
+                root.searchLoading = false;
+                root.searchCompleted(gen, trimmed);
                 return;
             }
             try {
@@ -1881,8 +1818,11 @@ Singleton {
                 root.searchError = "";
                 if (tracks.length > 0 || artists.length > 0 || albums.length > 0 || playlists.length > 0)
                     root.recordSearch(trimmed);
+                root.searchLoading = false;
+                root.searchCompleted(gen, trimmed);
             } catch (e) {
                 root.searchError = "search: " + e;
+                root.searchLoading = false;
             }
         }, 25000);
     }
