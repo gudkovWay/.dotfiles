@@ -8,7 +8,7 @@ Scans strictly:
 
 Explicitly excludes `.superpowers/`, `wt-flow-concepts/`, dotdirs, and raw assets.
 Outputs heading-per-entry Markdown (no oversized Markdown tables) compatible with
-the local BM25 chunker in `/home/q/storage/ai/bin/index.py`.
+the local BM25 chunker in `~/storage/ai/bin/index.py`.
 
 Read-only by default (prints to stdout). Pass `--check` to verify an existing
 INDEX.md without writing, or `--write` to atomically replace INDEX.md after

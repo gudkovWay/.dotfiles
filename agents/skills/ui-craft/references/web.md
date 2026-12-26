@@ -60,5 +60,5 @@ Both AGY and OMP share the same core web direction discipline (no OMP toolchain 
 
 **Using Installed Taste (`design-taste-frontend`):**
 - In **OMP**, `omp/rules/frontend-design-flow.md` sequences `skill://ui-craft` → `skill://design-taste-frontend` (`references/app-screens.md` for app screens).
-- In **AGY**, if `/home/q/.omp/agent/skills/design-taste-frontend/` is present on disk, you may read its reference files on demand as an **optional external library** (never required for basic AGY execution; never copy or modify files inside `omp/skills/design-taste-frontend/`).
+- In **AGY**, if `~/.omp/agent/skills/design-taste-frontend/` is present on disk, you may read its reference files on demand as an **optional external library** (never required for basic AGY execution; never copy or modify files inside `omp/skills/design-taste-frontend/`).
 - **Precedence:** Under Authority Levels 1–4 (`SKILL.md` §2), product contracts and owner direction override Taste's taste-only bans (such as glass, violet, dark-slate grounds, hairlines, or automatic counts of images/animations/widgets). Never let Taste's sample-data invitation fabricate production facts, and never write `.taste-skill/` into a repository root.

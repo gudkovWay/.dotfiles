@@ -86,8 +86,8 @@ approved + shipped + non-trivial
   → capture card in ~/storage/projects/design/wiki/cases/<slug>.md
   → update ~/storage/projects/design/wiki/INDEX.md
   → rebuild design store:
-      /home/q/.config/worktrunk/projects/guarded-run --need 1G --wait 60 -- \
-        python3 /home/q/storage/ai/bin/index.py rebuild design
+      ~/.config/worktrunk/projects/guarded-run --need 1G --wait 60 -- \
+        python3 ~/storage/ai/bin/index.py rebuild design
   → retrieval read-back via `ai ask "<key terms>" --store design --json --nocg --top 5`
 ```
 
