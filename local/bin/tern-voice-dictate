@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Loopback-only voice dictation CLI backed by tern-companion (/v1/stt + /v1/rewrite).
+
+Manages local PipeWire/ALSA raw PCM16LE capture and runs the full companion voice
+pipeline (GigaAM STT -> personal glossary + Enhancer + Voice Studio history) without
+exposing bearer tokens to callers, argv, stdout, or stderr.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_COMPANION_URL = "http://127.0.0.1:7390"
+DEFAULT_TOKEN_REL = Path(".config/tern-companion/token")
+MIN_AUDIO_BYTES = 640
+MAX_AUDIO_BYTES = 8 * 1024 * 1024
+MAX_REPO_LEN = 128
+MAX_CONTEXT_LEN = 400
+MAX_REWRITE_TEXT_BYTES = 16 * 1024
+DEFAULT_STT_TIMEOUT = 35.0
+DEFAULT_REWRITE_TIMEOUT = 25.0
+DEFAULT_STOP_TIMEOUT = 2.0
+
+VALID_DRAFT_MODES = ("fix", "rephrase", "enhance")
+VALID_ENHANCE_MODES = ("code_prompt", "ru_chat", "en_tech", "command_note")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+class DictateError(RuntimeError):
+    def __init__(self, code: str, message: str = "", *, status: int = 0, exit_code: int = 1) -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+        self.status = status
+        self.exit_code = exit_code
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise DictateError("redirect_blocked", "Refusing HTTP redirect from companion", status=int(code))
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def validate_companion_url(url: str) -> str:
+    raw = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme != "http":
+        raise DictateError("non_loopback_url", "Refusing non-http companion URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise DictateError("non_loopback_url", "Refusing companion URL with credentials")
+    if parsed.hostname not in LOOPBACK_HOSTS:
+        raise DictateError("non_loopback_url", "Refusing non-loopback companion URL")
+    if parsed.query or parsed.fragment:
+        raise DictateError("invalid_companion_url", "Companion URL must not contain query or fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise DictateError("invalid_companion_url", "Invalid port in companion URL") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise DictateError("invalid_companion_url", "Invalid port in companion URL")
+    base = raw.rstrip("/")
+    if parsed.path not in ("", "/"):
+        raise DictateError("invalid_companion_url", "Companion URL must not include a path")
+    return base
+
+
+def default_companion_url() -> str:
+    return validate_companion_url(os.environ.get("TERN_COMPANION_URL") or DEFAULT_COMPANION_URL)
+
+
+def default_token_path() -> Path:
+    override = os.environ.get("TERN_COMPANION_TOKEN_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / DEFAULT_TOKEN_REL
+
+
+def load_token(token_path: Path) -> str:
+    if not token_path.is_file():
+        raise DictateError("missing_token_file", "Companion token file not found")
+    try:
+        raw = token_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DictateError("token_read_error", "Unable to read companion token file") from exc
+    token = raw.strip()
+    if not token or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in token):
+        raise DictateError("empty_token_file", "Companion token file is empty or malformed")
+    return token
+
+
+class CompanionClient:
+    def __init__(self, base_url: str | None = None, token_path: Path | None = None) -> None:
+        self.base_url = validate_companion_url(base_url or os.environ.get("TERN_COMPANION_URL") or DEFAULT_COMPANION_URL)
+        self.token_path = token_path if token_path is not None else default_token_path()
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        content_type: str | None = None,
+        auth: bool = True,
+        timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth:
+            headers["Authorization"] = f"Bearer {load_token(self.token_path)}"
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except DictateError:
+            raise
+        except urllib.error.HTTPError as exc:
+            err_raw = exc.read().decode("utf-8", errors="replace")
+            code = "http_error"
+            try:
+                parsed = json.loads(err_raw)
+                if isinstance(parsed, dict) and parsed.get("error"):
+                    code = str(parsed["error"])
+            except Exception:
+                if exc.code == 401:
+                    code = "unauthorized"
+                elif exc.code == 429:
+                    code = "busy"
+            raise DictateError(code, f"HTTP {exc.code}: {code}", status=int(exc.code)) from None
+        except (TimeoutError, socket.timeout):
+            raise DictateError("timeout", "Companion request timed out", status=504) from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise DictateError("timeout", "Companion request timed out", status=504) from None
+            raise DictateError("unreachable", "Unable to reach tern-companion", status=0) from None
+
+        try:
+            payload = json.loads(raw_body)
+        except Exception as exc:
+            raise DictateError("invalid_response", "Invalid JSON from tern-companion") from exc
+        if not isinstance(payload, dict):
+            raise DictateError("invalid_response", "Unexpected non-object JSON from tern-companion")
+        return payload
+
+    def health(self, timeout: float = 5.0) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/health", auth=False, timeout=timeout)
+
+    def stt(
+        self,
+        pcm_bytes: bytes,
+        *,
+        repo: str | None = None,
+        epoch: int | None = None,
+        timeout: float = DEFAULT_STT_TIMEOUT,
+    ) -> dict[str, Any]:
+        params: list[tuple[str, str]] = [("format", "pcm16le")]
+        clean_repo = _sanitize_repo(repo)
+        if clean_repo:
+            params.append(("repo", clean_repo))
+        if epoch is not None:
+            params.append(("epoch", str(epoch)))
+        path = f"/v1/stt?{urllib.parse.urlencode(params)}"
+        return self._request_json(
+            "POST",
+            path,
+            data=pcm_bytes,
+            content_type="audio/pcm; rate=16000; channels=1",
+            auth=True,
+            timeout=timeout,
+        )
+
+    def rewrite(
+        self,
+        text: str,
+        *,
+        mode: str = "enhance",
+        enhance_mode: str | None = None,
+        repo: str | None = None,
+        context: str | None = None,
+        harness: str | None = None,
+        pane_title: str | None = None,
+        cwd: str | None = None,
+        style_hint: str | None = None,
+        timeout: float = DEFAULT_REWRITE_TIMEOUT,
+    ) -> dict[str, Any]:
+        clean_text = text.replace("\x00", "").strip()
+        if not clean_text:
+            raise DictateError("invalid_text", "Empty text for rewrite")
+        if len(clean_text.encode("utf-8")) > MAX_REWRITE_TEXT_BYTES:
+            raise DictateError("request_too_large", "Text exceeds rewrite size limit")
+
+        draft_mode = mode
+        ctx_mode = enhance_mode
+        if mode in VALID_ENHANCE_MODES:
+            draft_mode = "enhance"
+            ctx_mode = mode
+        elif mode not in VALID_DRAFT_MODES:
+            raise DictateError("invalid_mode", f"Unsupported rewrite mode: {mode}")
+        if ctx_mode is not None and ctx_mode not in VALID_ENHANCE_MODES:
+            raise DictateError("invalid_enhance_mode", f"Unsupported enhance mode: {ctx_mode}")
+
+        ctx: dict[str, Any] = {}
+        clean_repo = _sanitize_repo(repo)
+        if clean_repo:
+            ctx["repo"] = clean_repo
+        if cwd and cwd.strip():
+            ctx["cwd"] = _strip_controls(cwd).strip()[:512]
+        if harness and harness.strip():
+            ctx["harness"] = _strip_controls(harness).strip()[:64]
+        if pane_title and pane_title.strip():
+            ctx["paneTitle"] = _strip_controls(pane_title).strip()[:200]
+        if context and context.strip():
+            ctx["recentSummary"] = _strip_controls(context).strip()[:MAX_CONTEXT_LEN]
+        if style_hint and style_hint.strip():
+            ctx["styleHint"] = _strip_controls(style_hint).strip()[:240]
+        if ctx_mode:
+            ctx["mode"] = ctx_mode
+
+        body: dict[str, Any] = {"text": clean_text, "mode": draft_mode}
+        if ctx:
+            body["context"] = ctx
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        return self._request_json(
+            "POST",
+            "/v1/rewrite",
+            data=data,
+            content_type="application/json",
+            auth=True,
+            timeout=timeout,
+        )
+
+
+def _strip_controls(text: str) -> str:
+    return "".join(ch if (ch == " " or (ord(ch) >= 32 and ord(ch) != 127)) else " " for ch in text)
+
+
+def _sanitize_repo(repo: str | None) -> str:
+    if not repo:
+        return ""
+    cleaned = "".join(ch for ch in repo.strip() if not (ord(ch) < 32 or ord(ch) == 127))
+    return cleaned[:MAX_REPO_LEN].strip()
+
+
+def _resolve_recorder_cmd(pcm_path: Path) -> list[str]:
+    override = (os.environ.get("TERN_VOICE_RECORDER") or os.environ.get("TG_POST_RECORDER") or "").strip()
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            resolved = override
+        else:
+            found = shutil.which(override)
+            if not found:
+                raise DictateError("recorder_not_found", "Configured recorder not found", exit_code=127)
+            resolved = found
+        return [
+            resolved,
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--container",
+            "raw",
+            str(pcm_path),
+        ]
+
+    pw_record = shutil.which("pw-record")
+    if pw_record:
+        return [
+            pw_record,
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--container",
+            "raw",
+            str(pcm_path),
+        ]
+
+    arecord = shutil.which("arecord")
+    if arecord:
+        return [
+            arecord,
+            "-q",
+            "-f",
+            "S16_LE",
+            "-r",
+            "16000",
+            "-c",
+            "1",
+            "-t",
+            "raw",
+            str(pcm_path),
+        ]
+
+    raise DictateError("recorder_not_found", "Neither pw-record nor arecord was found", exit_code=127)
+
+
+def _write_pid_atomic(pid_path: Path, pid: int) -> None:
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pid_path.with_name(f".{pid_path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{pid}\n".encode("ascii"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, pid_path)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat = stat_path.read_text(encoding="ascii", errors="ignore")
+        rparen = stat.rfind(")")
+        if rparen != -1:
+            fields = stat[rparen + 2 :].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
+    pcm_path = Path(args.pcm).expanduser()
+    pid_path = Path(args.pid).expanduser()
+    cmd = _resolve_recorder_cmd(pcm_path)
+    pcm_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    for stale in (pcm_path, pid_path):
+        try:
+            stale.unlink()
+        except FileNotFoundError:
+            pass
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise DictateError("recorder_spawn_failed", f"Failed to start recorder: {exc.strerror or exc}") from None
+
+    _write_pid_atomic(pid_path, proc.pid)
+    time.sleep(0.03)
+    rc = proc.poll()
+    if rc is not None:
+        try:
+            pid_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise DictateError("recorder_exited", f"Recorder exited immediately (status {rc})", status=int(rc))
+
+    return {"ok": True, "pid": proc.pid, "recorder": Path(cmd[0]).name}
+
+
+def cmd_stop(args: argparse.Namespace) -> dict[str, Any]:
+    pid_path = Path(args.pid).expanduser()
+    timeout = max(0.1, float(args.timeout))
+    if not pid_path.exists():
+        return {"ok": True, "stopped": False}
+
+    raw_pid = ""
+    try:
+        raw_pid = pid_path.read_text(encoding="ascii", errors="ignore").strip()
+    except OSError:
+        raw_pid = ""
+    finally:
+        try:
+            pid_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    if not raw_pid.isdigit():
+        return {"ok": True, "stopped": False}
+    pid = int(raw_pid)
+    if pid <= 1:
+        raise DictateError("invalid_pid", "Refusing to signal non-process PID")
+
+    signaled = False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        signaled = True
+    except ProcessLookupError:
+        return {"ok": True, "stopped": False, "pid": pid}
+    except PermissionError:
+        raise DictateError("permission_denied", "Cannot signal recorder PID") from None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return {"ok": True, "stopped": signaled, "pid": pid}
+        time.sleep(0.025)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return {"ok": True, "stopped": signaled, "pid": pid}
+    except PermissionError:
+        raise DictateError("permission_denied", "Cannot kill recorder PID") from None
+
+    kill_deadline = time.monotonic() + 0.5
+    while time.monotonic() < kill_deadline and _pid_alive(pid):
+        time.sleep(0.025)
+    return {"ok": True, "stopped": signaled, "pid": pid, "forced": True}
+
+
+def cmd_transcribe(args: argparse.Namespace) -> dict[str, Any]:
+    pcm_path = Path(args.pcm).expanduser()
+    keep_pcm = bool(args.keep_pcm)
+    try:
+        if not pcm_path.is_file():
+            raise DictateError("pcm_not_found", "PCM audio file not found")
+        try:
+            data = pcm_path.read_bytes()
+        except OSError:
+            raise DictateError("pcm_read_error", "Failed to read PCM audio file") from None
+
+        if len(data) % 2 == 1:
+            data = data[:-1]
+        if len(data) < MIN_AUDIO_BYTES:
+            raise DictateError("audio_too_short", "Recorded audio is too short")
+        if len(data) > MAX_AUDIO_BYTES:
+            raise DictateError("audio_too_large", "Recorded audio exceeds 8 MiB limit")
+
+        client = CompanionClient()
+        stt_timeout = _env_float("TERN_VOICE_STT_TIMEOUT", DEFAULT_STT_TIMEOUT)
+        rewrite_timeout = _env_float("TERN_VOICE_REWRITE_TIMEOUT", DEFAULT_REWRITE_TIMEOUT)
+
+        stt_resp = client.stt(
+            data,
+            repo=args.repo,
+            epoch=args.epoch,
+            timeout=stt_timeout,
+        )
+        if stt_resp.get("ok") is False:
+            raise DictateError(str(stt_resp.get("error") or "stt_failed"))
+
+        stt_text = str(stt_resp.get("text") or "").strip()
+        raw_text = str(stt_resp.get("rawText") or stt_text).strip()
+        no_speech = bool(stt_resp.get("noSpeech")) or not stt_text
+        stt_history_id = stt_resp.get("historyId")
+
+        if no_speech:
+            return {
+                "ok": True,
+                "text": "",
+                "raw": "",
+                "noSpeech": True,
+                "enhanced": False,
+                "historyId": None,
+            }
+
+        if args.no_rewrite:
+            return {
+                "ok": True,
+                "text": stt_text,
+                "raw": raw_text,
+                "enhanced": False,
+                "historyId": stt_history_id,
+                "noSpeech": False,
+            }
+
+        try:
+            rewrite_resp = client.rewrite(
+                raw_text,
+                mode=args.mode,
+                enhance_mode=args.enhance_mode,
+                repo=args.repo,
+                context=args.context,
+                harness=args.harness,
+                pane_title=args.pane_title,
+                cwd=args.cwd,
+                style_hint=args.style_hint,
+                timeout=rewrite_timeout,
+            )
+            enhanced_text = str(rewrite_resp.get("text") or "").strip()
+            if not enhanced_text:
+                raise DictateError("rewrite_empty", "Empty rewrite response")
+            out: dict[str, Any] = {
+                "ok": True,
+                "text": enhanced_text,
+                "raw": raw_text,
+                "enhanced": True,
+                "historyId": rewrite_resp.get("historyId") or stt_history_id,
+                "noSpeech": False,
+            }
+            if stt_history_id:
+                out["sttHistoryId"] = stt_history_id
+            if rewrite_resp.get("route"):
+                out["route"] = rewrite_resp["route"]
+            return out
+        except DictateError as exc:
+            return {
+                "ok": True,
+                "text": stt_text,
+                "raw": raw_text,
+                "enhanced": False,
+                "historyId": stt_history_id,
+                "noSpeech": False,
+                "rewriteError": exc.code,
+            }
+    finally:
+        if not keep_pcm:
+            try:
+                pcm_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def cmd_health(args: argparse.Namespace) -> dict[str, Any]:
+    client = CompanionClient()
+    resp = client.health(timeout=max(0.5, float(args.timeout)))
+    ok = bool(resp.get("ok"))
+    result = dict(resp)
+    result["ok"] = ok
+    result["url"] = client.base_url
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tern-voice-dictate",
+        description="Local voice dictation helper using tern-companion (/v1/stt + /v1/rewrite).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Start PipeWire/ALSA PCM16LE 16kHz mono recording")
+    p_start.add_argument("--pcm", required=True, help="Output raw PCM16LE path")
+    p_start.add_argument("--pid", required=True, help="PID file path for the recorder process")
+
+    p_stop = sub.add_parser("stop", help="Stop recording safely and remove PID file")
+    p_stop.add_argument("--pid", required=True, help="PID file path created by start")
+    p_stop.add_argument("--timeout", type=float, default=DEFAULT_STOP_TIMEOUT, help="Wait timeout in seconds")
+
+    p_tx = sub.add_parser("transcribe", help="Transcribe PCM via /v1/stt and optionally enhance via /v1/rewrite")
+    p_tx.add_argument("--pcm", required=True, help="Input raw PCM16LE path (unlinked unless --keep-pcm)")
+    p_tx.add_argument("--repo", default=None, help="Repository or project identifier")
+    p_tx.add_argument(
+        "--mode",
+        default="enhance",
+        help="Rewrite mode (enhance|fix|rephrase) or enhance sub-mode (code_prompt|ru_chat|en_tech|command_note)",
+    )
+    p_tx.add_argument(
+        "--enhance-mode",
+        default=None,
+        choices=VALID_ENHANCE_MODES,
+        help="Optional RewriteContext.mode when using enhance",
+    )
+    p_tx.add_argument("--context", default=None, help="Brief active context passed as RewriteContext.recentSummary")
+    p_tx.add_argument("--harness", default=None, help="Caller harness identifier (e.g. tg-post)")
+    p_tx.add_argument("--pane-title", default=None, help="Active pane or document title")
+    p_tx.add_argument("--cwd", default=None, help="Active working directory")
+    p_tx.add_argument("--style-hint", default=None, help="Optional rewrite style hint")
+    p_tx.add_argument("--epoch", type=int, default=None, help="Optional monotonic dictation epoch")
+    p_tx.add_argument("--no-rewrite", action="store_true", help="Skip /v1/rewrite and return STT output")
+    p_tx.add_argument("--keep-pcm", action="store_true", help="Do not unlink the PCM file after transcription")
+
+    p_health = sub.add_parser("health", help="Check GET /v1/health on tern-companion")
+    p_health.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout in seconds")
+
+    return parser
+
+
+def _emit(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "start":
+            res = cmd_start(args)
+        elif args.command == "stop":
+            res = cmd_stop(args)
+        elif args.command == "transcribe":
+            res = cmd_transcribe(args)
+        elif args.command == "health":
+            res = cmd_health(args)
+        else:
+            raise DictateError("unknown_command", f"Unknown command: {args.command}")
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    except DictateError as exc:
+        err: dict[str, Any] = {"ok": False, "error": exc.code}
+        if exc.status:
+            err["status"] = exc.status
+        _emit(err)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
