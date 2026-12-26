@@ -55,19 +55,21 @@ test('isolated Tern: ignore stale shared-host pane, create exactly one right spl
   const dummy = '/opt/agent/tests/fixtures/tern-agy/omp';
   // Tern constructs a fresh login environment for each pane, not the daemon's environment.
   const fixture = ['/usr/bin/env', 'OMP_TEST_PEER=offline', `HOME=${home}`, 'PATH=/usr/bin:/bin'];
-  const start = async (label, text) => JSON.parse((await run(exe, ['new', 'session', label, '--json', '--cwd', home, '--', ...fixture, dummy, text])).stdout);
+  const start = async (label, ...args) => JSON.parse((await run(exe, ['new', 'session', label, '--json', '--cwd', home, '--', ...fixture, dummy, ...args])).stdout);
   const otherSession = 'bbaaccdd-1111-2222-3333-444444444444';
   const otherProof = marker(otherSession);
   const stale = await start('other', otherProof);
   const marks = [marker(session), marker(session), marker(session), marker(session)];
-  const current = await start('owner', [proof, ...marks].join('\r\n'));
+  const current = await start('owner', 'via-atuin', [proof, ...marks].join('\r\n'));
   Object.assign(process.env, { TERN_PANE_SOCKET: socket, TERN_PANE: String(stale.block) });
   await call('wait', current.block, '--until', 'idle=500', '--timeout', '6');
   await appears(socket + '.state');
   const owner = (await call('inspect')).panes.find(p => p.pane === current.block);
   assert.equal(owner.working, true, JSON.stringify(owner));
   const foreground = (await call('process', current.block)).foreground;
-  assert.equal(foreground.name, 'omp', JSON.stringify(foreground));
+  assert.equal(foreground.name, 'atuin', JSON.stringify(foreground));
+  assert.equal(owner.agent_kind, 'omp');
+  assert.equal((await call('process', stale.block)).foreground.name, 'omp');
   assert.ok((await call('capture', current.block, '--surfaces')).text.includes(proof));
   const [anchor] = await peer('anchor', proof);
   assert.equal(anchor.pane, String(current.block));

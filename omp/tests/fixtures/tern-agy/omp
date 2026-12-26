@@ -2,6 +2,14 @@
 if (process.env.OMP_TEST_PEER !== 'offline') process.exit(71);
 const argv = process.argv.slice(2);
 const marker = argv[0];
+// Model Tern's outer process-group leader and two real parent links.
+if (marker === 'via-atuin' || marker === 'via-fish') {
+  process.title = marker === 'via-atuin' ? 'atuin' : 'fish';
+  const args = marker === 'via-atuin' ? ['via-fish', ...argv.slice(1)] : argv.slice(1);
+  require('node:child_process').spawn(process.execPath, [__filename, ...args], { stdio: 'inherit' })
+    .on('exit', code => process.exit(code ?? 1));
+  return;
+}
 process.title = 'omp';
 const isFlagLaunch = argv.some(a => a.startsWith('--model=') || a.startsWith('--session-id='));
 if (marker === 'tsp-peer' || isFlagLaunch) {

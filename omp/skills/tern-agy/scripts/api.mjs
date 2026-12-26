@@ -5,7 +5,7 @@ import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  agySummary, ancestors, binding, connect, exchange, isLaunching, launchCommand,
+  agySummary, ancestors, binding, confirmOmpAnchor, connect, exchange, isLaunching, launchCommand,
   locate, marker, procIdentity, procStat, resolveOmpForeground, runtimeDir, sameTab, validatePeer,
 } from './peer.js';
 import { afterFlush, hash, journalWindow } from './turn.mjs';
@@ -381,21 +381,18 @@ function owner(connection, state, dir, proof) {
   const { PI_SESSION_ID: sid, PI_SESSION_FILE: journal } = process.env;
   if (sid && journal && basename(journal).endsWith(`_${sid}.jsonl`) && existsSync(journal)) {
     const cache = join(dir, hash(journal) + '.source');
-    const anchor = !proof && existsSync(cache) ? fresh(cache) : locate(views, sid, journal, proof, query);
-    const peer = views.get(anchor.windowKey)?.panes.find(p => p.pane === Number(anchor.pane));
+    const cached = !proof && existsSync(cache);
+    const anchor = cached ? fresh(cache) : locate(views, sid, journal, proof, query);
     const fg = query(anchor.windowKey, 'process', anchor.pane).foreground;
-    const resolved = resolveOmpForeground(fg, peer);
-    check(peer && !peer.followed && !peer.hibernated && (!peer.omp_session_file || peer.omp_session_file === journal) && resolved?.pid === anchor.pid, 'OMP identity changed; peer mark again');
-    const started = resolved.started;
-    check(!anchor.started || anchor.started === started, 'OMP process replaced');
-    if (!anchor.started) {
+    const peer = confirmOmpAnchor(views.get(anchor.windowKey), anchor, fg, journal);
+    if (!cached) {
       const expires = Date.now() + ttl;
-      save(cache, { ...anchor, started, expires });
+      save(cache, { ...anchor, expires });
       if (proof && !peer.omp_session_file) {
-        save(bindingPath(dir, anchor.pane, resolved.pid, started), { journal, proof, expires });
+        save(bindingPath(dir, anchor.pane, anchor.pid, anchor.started), { journal, proof, expires });
       }
     }
-    return { ...anchor, started, kind: 'omp', id: hash(journal) };
+    return { ...anchor, kind: 'omp', id: hash(journal) };
   }
   const parents = ancestors(process.ppid, procStat);
   const found = [];

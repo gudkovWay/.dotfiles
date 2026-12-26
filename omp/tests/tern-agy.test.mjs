@@ -13,7 +13,7 @@ import {
 } from '../skills/tern-agy/scripts/api.mjs';
 import { afterFlush, hash, journalWindow, verifiedTurn } from '../skills/tern-agy/scripts/turn.mjs';
 import {
-  ancestors, binding, decodeState, finalReply, isLaunching, launchInfo, locate,
+  ancestors, binding, confirmOmpAnchor, decodeState, finalReply, isLaunching, launchInfo, locate,
   marker, nextTurn, observe, planOpen, procIdentity, procStat, resolveOmpForeground, sameTab, validatePeer,
 } from '../skills/tern-agy/scripts/peer.js';
 
@@ -21,7 +21,7 @@ const session = 'cccccccc-1111-2222-3333-444444444444';
 const conversation = 'dddddddd-1111-2222-3333-444444444444';
 const proof = marker(session);
 const file = `/test/session_${session}.jsonl`;
-const anchor = { pane: '32', windowKey: '2', tab: 127, pid: 82 };
+const anchor = { pane: '32', windowKey: '2', tab: 127, pid: 82, started: '200' };
 const params = { pane: anchor.pane, windowKey: anchor.windowKey, proof };
 const ctx = { cwd: '/test/our project', sessionManager: { getSessionId: () => session, getSessionFile: () => file } };
 const idle = { status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, killed: 0 };
@@ -47,15 +47,19 @@ function mockEnv(t, update) {
   }
 }
 
+const ttyProcess = (comm, parent, group, tty = 58, foreground = group) =>
+  ({ comm, parent, group, tty, foreground, state: 'S', started: '200' });
+
 test('shared host: ignore the stale pane, wrong program, missing and ambiguous proofs', () => {
   const views = new Map([['', view(11)], ['2', view(31, 32)]]);
   const query = (_, op, id) => op === 'process' ? { foreground: { pid: id + 50, name: id === 31 ? 'fish' : 'omp' } } : { text: id === 11 ? 'unrelated' : proof };
-  assert.deepEqual(locate(views, session, file, proof, query), anchor);
-  assert.throws(() => locate(views, conversation, file, proof, query), /another OMP/);
-  assert.throws(() => locate(views, session, file, marker(session), query), /No live/);
-  assert.throws(() => locate(views, session, file, proof, (w, op, id) => op === 'capture' ? { text: proof } : query(w, op, id)), /Ambiguous/);
+  const procs = { statFor: pid => ttyProcess('omp', 4, pid) };
+  assert.deepEqual(locate(views, session, file, proof, query, procs), anchor);
+  assert.throws(() => locate(views, conversation, file, proof, query, procs), /another OMP/);
+  assert.throws(() => locate(views, session, file, marker(session), query, procs), /No live/);
+  assert.throws(() => locate(views, session, file, proof, (w, op, id) => op === 'capture' ? { text: proof } : query(w, op, id), procs), /Ambiguous/);
   views.get('2').panes[1].omp_session_file = file;
-  assert.deepEqual(locate(views, session, file, proof, (w, op, id) => { assert.equal(op, 'process'); return query(w, op, id); }), anchor);
+  assert.deepEqual(locate(views, session, file, proof, (w, op, id) => { assert.equal(op, 'process'); return query(w, op, id); }, procs), anchor);
 });
 
 test('another tab, existing AGY and a split still starting are not fresh destinations', () => {
@@ -467,39 +471,85 @@ test('peer ensure: concurrent reservation lock prevents duplicates, stale lock r
   assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'git status'] }, 'omp'), false);
 });
 
-test('resolveOmpForeground: resolves fish -c omp direct child when agent_kind is omp', () => {
-  const stats = new Map([
-    [409973, { parent: 10027, started: '100', comm: 'fish' }],
-    [409979, { parent: 409973, started: '200', comm: 'omp' }],
-    [409980, { parent: 409973, started: '201', comm: 'git' }],
-    [500001, { parent: 500000, started: '300', comm: 'omp-client' }],
-    [500002, { parent: 500000, started: '301', comm: 'omp-runtime' }],
-  ]);
-  const statFor = pid => {
-    if (!stats.has(pid)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    return stats.get(pid);
+function processTree(stats) {
+  return {
+    statFor(pid) {
+      if (!stats.has(pid)) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      return stats.get(pid);
+    },
+    childrenFor(parent) {
+      return [...stats.keys()].filter(pid => stats.get(pid).parent === parent);
+    },
   };
-  const listPids = () => [...stats.keys()];
+}
 
-  // Direct omp foreground resolves without scanning /proc
-  let scanned = false;
+test('direct OMP and shell group: require an unambiguous active client, not the daemon', () => {
+  const stats = new Map([
+    [80, ttyProcess('fish', 2, 80)],
+    [81, ttyProcess('git', 80, 80)],
+    [82, ttyProcess('omp', 80, 80)],
+    [83, ttyProcess('omp-runtime', 82, 83, 0, -1)],
+  ]);
+  const procs = processTree(stats);
+  const peer = { agent_kind: 'omp' };
+  const shell = { pid: 80, name: 'fish' };
+  const expected = { pid: 82, started: '200' };
+  assert.deepEqual(resolveOmpForeground({ pid: 82, name: 'omp' }, peer, {
+    ...procs, childrenFor: () => assert.fail('direct OMP needs no child scan'),
+  }), expected);
+  assert.deepEqual(resolveOmpForeground(shell, peer, procs), expected);
+  assert.equal(resolveOmpForeground(shell, {}, procs), null);
+  assert.equal(resolveOmpForeground({ pid: 83, name: 'omp-runtime' }, peer, procs), null);
+  stats.set(84, ttyProcess('omp-client', 80, 80));
+  assert.equal(resolveOmpForeground(shell, peer, procs), null);
+});
+
+test('Atuin outer PTY: exact proof binds only the foreground OMP in its inner shell', () => {
+  const v = view(32);
+  v.panes[0].agent_kind = 'omp';
+  const views = new Map([['2', v]]);
+  const fg = { pid: 70, name: 'atuin' };
+  const stats = new Map([
+    [70, ttyProcess('atuin', 2, 70, 57)],
+    [80, ttyProcess('fish', 70, 80, 58, 82)],
+    [82, ttyProcess('omp', 80, 82)],
+    [83, ttyProcess('omp-runtime', 82, 83, 0, -1)],
+    [84, ttyProcess('omp', 99, 84)],
+  ]);
+  const procs = processTree(stats);
+  const query = (_, op) => op === 'process' ? { foreground: fg } : { text: proof };
+  const find = token => locate(views, session, file, token, query, procs);
+  const confirm = () => confirmOmpAnchor(v, anchor, fg, file, procs);
+  assert.deepEqual(find(proof), anchor);
+  assert.equal(confirm(), v.panes[0]);
+  assert.throws(() => find(marker(session)), /No live/);
+  v.panes[0].omp_session_file = '/other';
+  assert.throws(() => find(proof), /No live/);
+  assert.throws(confirm, /detached/);
+  delete v.panes[0].omp_session_file;
+  stats.set(81, ttyProcess('bash', 70, 81));
+  assert.throws(() => find(proof), /No live/);
+  stats.delete(81);
+  stats.set(85, ttyProcess('omp', 80, 82));
+  assert.throws(() => find(proof), /No live/);
+  stats.delete(85);
+  for (const change of [{ tty: 60 }, { foreground: 86 }, { state: 'T' }, { state: 'Z' }, { comm: 'git' }, { parent: 99 }]) {
+    stats.set(82, { ...ttyProcess('omp', 80, 82), ...change });
+    assert.throws(() => find(proof), /No live/);
+  }
+  stats.set(82, ttyProcess('omp', 80, 82));
   assert.deepEqual(
-    resolveOmpForeground({ pid: 409979, name: 'omp' }, { agent_kind: 'omp' }, { statFor, listPids: () => { scanned = true; return []; } }),
-    { pid: 409979, started: '200' },
+    resolveOmpForeground(fg, v.panes[0], {
+      ...procs,
+      childrenFor: parent => [999, ...procs.childrenFor(parent)],
+    }),
+    { pid: 82, started: '200' },
   );
-  assert.equal(scanned, false);
-
-  // fish wrapper with agent_kind === 'omp' resolves unique direct omp child
-  assert.deepEqual(
-    resolveOmpForeground({ pid: 409973, name: 'fish' }, { agent_kind: 'omp' }, { statFor, listPids }),
-    { pid: 409979, started: '200' },
-  );
-
-  // Without agent_kind === 'omp', a plain fish shell is NOT treated as OMP
-  assert.equal(resolveOmpForeground({ pid: 409973, name: 'fish' }, { agent_kind: null }, { statFor, listPids }), null);
-
-  // Ambiguous (>1 direct omp children under same shell) fails closed
-  assert.equal(resolveOmpForeground({ pid: 500000, name: 'bash' }, { agent_kind: 'omp' }, { statFor, listPids }), null);
+  stats.set(82, { ...ttyProcess('omp', 80, 82), started: '201' });
+  assert.throws(confirm, /identity changed/);
+  stats.delete(82);
+  assert.throws(confirm, /identity changed/);
+  assert.equal(resolveOmpForeground(fg, v.panes[0], { ...procs, childrenFor: () => [999] }), null);
 });
 
 test('extractSessionIdArg + UDS omp-bridge lookup binds cold-start OMP when omp_session_file is null', async t => {

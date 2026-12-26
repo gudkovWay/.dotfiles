@@ -20,7 +20,7 @@ export function marker(session, nonce = randomBytes(10).toString('hex')) {
 
 // A shared omp-runtime can have many independent foreground omp-client processes.
 // Compare a fresh marker locally; never return terminal text or use @focused.
-export function locate(views, session, file, proof, query) {
+export function locate(views, session, file, proof, query, processes) {
   if (proof) requireThat(proof === marker(session, proof.split('-')[1]), 'Challenge belongs to another OMP session');
   const matches = [];
   const hasMetadata = [...views.values()].some(view => view.panes.some(p => p.omp_session_file === file));
@@ -32,10 +32,10 @@ export function locate(views, session, file, proof, query) {
       const tabs = view.sessions.flatMap(s => s.tabs).filter(t => t.blocks.some(b => b.id === p.pane && b.live));
       if (tabs.length !== 1) continue;
       const fg = query(windowKey, 'process', p.pane)?.foreground;
-      const resolved = resolveOmpForeground(fg, p, { withStarted: false });
+      const resolved = resolveOmpForeground(fg, p, processes);
       if (!resolved) continue;
       if (!claimed && !query(windowKey, 'capture', p.pane, '--surfaces').text.includes(proof)) continue;
-      matches.push({ pane: String(p.pane), windowKey, tab: tabs[0].id, pid: resolved.pid });
+      matches.push({ pane: String(p.pane), windowKey, tab: tabs[0].id, ...resolved });
     }
   }
   requireThat(matches.length === 1, matches.length ? 'Ambiguous OMP anchor; no action' : 'No live OMP proof; run mark and supply its value in the next anchor call');
@@ -129,31 +129,81 @@ export function procStat(pid) {
   const parent = Number(fields[1]);
   const started = fields[19];
   requireThat(Number.isSafeInteger(parent) && parent >= 0 && /^\d+$/.test(started ?? ''), 'Malformed /proc stat');
-  return { parent, started, comm };
+  return { parent, started, comm, state: fields[0], group: Number(fields[2]), tty: Number(fields[4]), foreground: Number(fields[5]) };
 }
 
-export function resolveOmpForeground(fg, peer, opts = {}) {
-  if (!Number.isSafeInteger(fg?.pid) || fg.pid <= 1) return null;
-  const statFor = opts.statFor ?? procStat;
-  const withStarted = opts.withStarted !== false;
-  if (/^omp(?:-client|-runtime)?$/.test(fg?.name ?? '')) {
-    return withStarted ? { pid: fg.pid, started: statFor(fg.pid).started } : { pid: fg.pid };
-  }
-  if (peer?.agent_kind !== 'omp' || !/^(?:fish|bash|zsh|sh)$/.test(fg?.name ?? '')) return null;
-  const listPids = opts.listPids ?? (() => {
-    try { return readdirSync('/proc').filter(name => /^\d+$/.test(name)).map(Number); }
-    catch { return []; }
-  });
-  const matches = [];
-  for (const pid of listPids()) {
-    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === fg.pid) continue;
-    let st;
-    try { st = statFor(pid); } catch { continue; }
-    if (st?.parent === fg.pid && /^omp(?:-client|-runtime)?$/.test(st?.comm ?? '')) {
-      matches.push(withStarted ? { pid, started: st.started } : { pid });
+// A multithreaded wrapper can fork on a non-leader thread. Read only its
+// immediate children, not every process on the host or the shared OMP daemon.
+function procChildren(pid) {
+  const tasks = `/proc/${pid}/task`;
+  const out = [];
+  for (const tid of readdirSync(tasks)) {
+    try {
+      const ids = readFileSync(`${tasks}/${tid}/children`, 'utf8');
+      for (const m of ids.match(/\d+/g) ?? []) out.push(Number(m));
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ESRCH') continue;
+      throw error;
     }
   }
-  return matches.length === 1 ? matches[0] : null;
+  return out;
+}
+
+const ompName = /^omp(?:-client|-runtime)?$/;
+const shellName = /^(?:fish|bash|zsh|sh)$/;
+
+export function resolveOmpForeground(fg, peer, { statFor = procStat, childrenFor = procChildren } = {}) {
+  if (!Number.isSafeInteger(fg?.pid) || fg.pid <= 1) return null;
+  const direct = ompName.test(fg.name);
+  if (!direct && (peer?.agent_kind !== 'omp' || !(fg.name === 'atuin' || shellName.test(fg.name)))) return null;
+
+  function uniqueChild(parent, names) {
+    let found = null;
+    for (const pid of childrenFor(parent)) {
+      let stat;
+      try { stat = statFor(pid); }
+      catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ESRCH') continue;
+        throw error;
+      }
+      if (stat.parent !== parent || !names.test(stat.comm)) continue;
+      if (found) return null;
+      found = { pid, ...stat };
+    }
+    return found;
+  }
+
+  try {
+    const root = { pid: fg.pid, ...statFor(fg.pid) };
+    if (root.comm !== fg.name || !root.tty || root.group !== root.foreground || root.group <= 1) return null;
+    let client = root;
+    if (!direct) {
+      // Atuin owns the outer PTY; its shell and the active OMP share the inner PTY.
+      const shell = fg.name === 'atuin' ? uniqueChild(root.pid, shellName) : root;
+      if (!shell || !shell.tty) return null;
+      client = uniqueChild(shell.pid, ompName);
+      if (!client || client.tty !== shell.tty || client.group !== shell.foreground ||
+          client.group !== client.foreground || client.group <= 1) return null;
+    }
+    if (!['R', 'S', 'D'].includes(client.state)) return null;
+    return { pid: client.pid, started: client.started };
+  } catch (error) {
+    if (['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) return null;
+    throw error;
+  }
+}
+
+export function confirmOmpAnchor(view, anchor, foreground, journal, processes) {
+  const pane = view?.panes.find(p => p.pane === Number(anchor.pane));
+  const tab = view?.sessions.flatMap(s => s.tabs).find(t => t.id === anchor.tab);
+  requireThat(pane && !pane.hibernated && !pane.followed && pane.exited == null &&
+    (!pane.omp_session_file || pane.omp_session_file === journal) &&
+    tab?.blocks.some(b => b.id === pane.pane && b.live && !b.hibernated && b.exited == null),
+    'OMP session detached; peer mark again');
+  const current = resolveOmpForeground(foreground, pane, processes);
+  requireThat(current && current.pid === anchor.pid && current.started === anchor.started,
+    'OMP identity changed; peer mark again');
+  return pane;
 }
 
 export function procIdentity(pid) {
@@ -271,7 +321,7 @@ export function exchange(query, anchor, block, target, payload) {
     expires: Math.floor((Date.now() + timeout) / 1000),
     anchor: Number(anchor.pane),
     anchorPid: anchor.pid,
-    anchorStart: procStat(anchor.pid).started,
+    anchorStart: anchor.started,
     tab: anchor.tab,
     ...(block != null ? { block } : {}),
     sender: process.pid,
@@ -355,8 +405,9 @@ function cli(args) {
   const block = Number(blockArg);
   requireThat(Number.isSafeInteger(block) && block > 0 && String(block) === blockArg, 'Supply the numeric block receipt from spawn_agy');
   function inspect() {
-    const peer = sameTab(call('inspect'), anchor, block);
-    requireThat(call('process', anchor.pane).foreground?.pid === anchor.pid, 'OMP session detached');
+    const view = call('inspect');
+    const peer = sameTab(view, anchor, block);
+    confirmOmpAnchor(view, anchor, call('process', anchor.pane).foreground, journal);
     const target = binding(readState(), block);
     if (!target) return null;
     const argv = validatePeer(target, call('process', block), proc, exe);
