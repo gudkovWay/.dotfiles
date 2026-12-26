@@ -235,6 +235,54 @@ if $USE_PRIVATE && [[ -d "$PRIVATE_DIR" ]]; then
   if [[ -f $PRIVATE_DIR/local/bin/omp-bridge ]]; then
     link "$PRIVATE_DIR" local/bin/omp-bridge "$HOME/.local/bin/omp-bridge"
   fi
+  if [[ -f $PRIVATE_DIR/agents/skills/presenting/scripts/doc_diagram.py ]]; then
+    link "$PRIVATE_DIR" agents/skills/presenting/scripts/doc_diagram.py "$HOME/.local/bin/doc-diagram"
+  fi
+  if [[ -f $PRIVATE_DIR/agents/skills/presenting/scripts/org_export.py ]]; then
+    link "$PRIVATE_DIR" agents/skills/presenting/scripts/org_export.py "$HOME/.local/bin/org-export"
+  fi
+  if ! $AGENTS_ONLY; then
+    if [[ -f "$PRIVATE_DIR/atuin/config.toml" ]]; then
+      if [[ -f "$HOME/.atuin/config.toml" && ! -L "$HOME/.atuin/config.toml" ]]; then
+        if cmp -s "$HOME/.atuin/config.toml" "$PRIVATE_DIR/atuin/config.toml"; then
+          if $DRY; then
+            echo "adopt $HOME/.atuin/config.toml -> $PRIVATE_DIR/atuin/config.toml"
+          else
+            ln -sfn "$PRIVATE_DIR/atuin/config.toml" "$HOME/.atuin/config.toml"
+            echo "adopt $HOME/.atuin/config.toml"
+          fi
+        else
+          bak="$HOME/.atuin/config.toml.bak.phase2"
+          if [[ -e "$bak" || -L "$bak" ]]; then
+            ts="$(date -u +%Y%m%dT%H%M%SZ)"
+            bak="$HOME/.atuin/config.toml.bak.$ts"
+            n=1
+            while [[ -e "$bak" || -L "$bak" ]]; do
+              bak="$HOME/.atuin/config.toml.bak.$ts.$n"
+              n=$((n + 1))
+            done
+          fi
+          if $DRY; then
+            echo "backup $HOME/.atuin/config.toml -> $bak"
+            echo "link  $HOME/.atuin/config.toml -> $PRIVATE_DIR/atuin/config.toml"
+          else
+            cp -a "$HOME/.atuin/config.toml" "$bak"
+            echo "backup $HOME/.atuin/config.toml -> $bak"
+            rm -f "$HOME/.atuin/config.toml"
+            link "$PRIVATE_DIR" "atuin/config.toml" "$HOME/.atuin/config.toml"
+          fi
+        fi
+      else
+        link "$PRIVATE_DIR" "atuin/config.toml" "$HOME/.atuin/config.toml"
+      fi
+    fi
+    if [[ -d "$PRIVATE_DIR/atuin/themes" ]]; then
+      for theme in "$PRIVATE_DIR"/atuin/themes/*.toml; do
+        [[ -f "$theme" ]] || continue
+        link "$PRIVATE_DIR" "atuin/themes/$(basename "$theme")" "$HOME/.atuin/themes/$(basename "$theme")"
+      done
+    fi
+  fi
   diagnostics="$PRIVATE_DIR/config/agents/config_diagnostics.py"
   if ! $DRY && [[ -f $diagnostics && -e $PRIVATE_DIR/.git ]]; then
     if ! python3 -B "$diagnostics" --home "$HOME" --config-home "$CONFIG" --check-drift "$PRIVATE_DIR" --human; then
