@@ -510,18 +510,29 @@ def detect_contract_changes(
     base_ref: str,
     manifest: dict[str, Any],
 ) -> list[str]:
-    """Detect candidate branch changes to .wt-ship.toml, install scripts, hooks, or ship contracts."""
-    res = run(
+    """Detect candidate branch changes to .wt-ship.toml, install scripts, hooks, or ship contracts.
+
+    Fails closed (GuardRefused, exit 2) if git diff cannot determine the changed files.
+    """
+    res_triple = run(
         ["git", "-C", str(worktree), "diff", "--name-only", f"{base_ref}...HEAD"],
         check=False,
     )
+    res = res_triple
     if res.returncode != 0:
-        res = run(
+        res_two = run(
             ["git", "-C", str(worktree), "diff", "--name-only", base_ref, "HEAD"],
             check=False,
         )
-    if res.returncode != 0:
-        return []
+        res = res_two
+        if res.returncode != 0:
+            err_triple = (res_triple.stderr or res_triple.stdout).strip()
+            err_two = (res_two.stderr or res_two.stdout).strip()
+            raise GuardRefused(
+                f"Fail-closed: unable to detect contract-sensitive changes against '{base_ref}' "
+                f"(git diff {base_ref}...HEAD rc={res_triple.returncode}: {err_triple or 'no output'}; "
+                f"git diff {base_ref} HEAD rc={res_two.returncode}: {err_two or 'no output'})."
+            )
 
     referenced = _manifest_referenced_relpaths(manifest)
     matched: set[str] = set()
@@ -722,6 +733,59 @@ def check_deploy_drift(deploy_cfg: dict[str, Any]) -> list[str]:
     return issues
 
 
+def run_verify_stage(
+    worktree: Path,
+    ship_cfg: dict[str, Any],
+    *,
+    dry_run: bool,
+    stage: str = "initial",
+    head_sha: str | None = None,
+) -> list[dict[str, Any]]:
+    """Run [ship].verify and optional [ship].public_audit inside worktree."""
+    steps: list[dict[str, Any]] = []
+    verify_cmds = _as_str_list(ship_cfg.get("verify"), "[ship].verify")
+    for cmd in verify_cmds:
+        if dry_run:
+            steps.append({"cmd": cmd, "status": "dry-run", "stage": stage})
+        else:
+            res = run_shell(cmd, cwd=worktree, env=os.environ.copy())
+            step: dict[str, Any] = {
+                "cmd": cmd,
+                "returncode": res.returncode,
+                "stage": stage,
+            }
+            if head_sha:
+                step["sha"] = head_sha
+            steps.append(step)
+            if res.returncode != 0:
+                prefix = "Post-sync verify" if stage == "post-sync" else "Pre-ship verify"
+                raise ShipError(
+                    f"{prefix} failed (rc={res.returncode}): {cmd}\n{res.stderr.strip()}"
+                )
+    if ship_cfg.get("public_audit") is True:
+        audit_cmd = str(
+            ship_cfg.get("public_audit_cmd", "python3 scripts/audit-public.py")
+        )
+        if dry_run:
+            steps.append({"cmd": audit_cmd, "status": "dry-run", "stage": stage})
+        else:
+            res = run_shell(audit_cmd, cwd=worktree, env=os.environ.copy())
+            step = {
+                "cmd": audit_cmd,
+                "returncode": res.returncode,
+                "stage": stage,
+            }
+            if head_sha:
+                step["sha"] = head_sha
+            steps.append(step)
+            if res.returncode != 0:
+                prefix = "Post-sync public audit" if stage == "post-sync" else "Public audit"
+                raise ShipError(
+                    f"{prefix} failed (rc={res.returncode}): {audit_cmd}\n{res.stderr.strip()}"
+                )
+    return steps
+
+
 def run_deploy_stage(
     primary: Path,
     manifest: dict[str, Any],
@@ -740,8 +804,10 @@ def run_deploy_stage(
         }
 
     activation_mode = str(deploy_cfg.get("activation", "auto")).strip() or "auto"
-    if activation_mode not in {"auto", "manual"}:
-        raise ShipError(f"[deploy].activation must be 'auto' or 'manual', got {activation_mode!r}")
+    if activation_mode not in {"auto", "manual", "immediate"}:
+        raise ShipError(
+            f"[deploy].activation must be 'auto', 'manual', or 'immediate', got {activation_mode!r}"
+        )
 
     reload_policy = str(deploy_cfg.get("reload_policy", "pending_on_failure")).strip() or "pending_on_failure"
     if reload_policy not in {"pending_on_failure", "strict"}:
@@ -754,6 +820,13 @@ def run_deploy_stage(
         if isinstance(deploy_cfg.get("activation_hint"), str) and deploy_cfg["activation_hint"].strip()
         else None
     )
+
+    phase_cmds = {
+        phase: _as_str_list(deploy_cfg.get(phase), f"[deploy].{phase}")
+        for phase in ("build", "install", "reload", "health", "activation_check")
+    }
+    has_reload = bool(phase_cmds["reload"])
+    has_activation_check = bool(phase_cmds["activation_check"])
 
     env = os.environ.copy()
     env["WT_DEPLOY_ROOT"] = str(primary)
@@ -769,8 +842,7 @@ def run_deploy_stage(
     )
 
     for phase in ("build", "install", "reload", "health", "activation_check"):
-        cmds = _as_str_list(deploy_cfg.get(phase), f"[deploy].{phase}")
-        for cmd in cmds:
+        for cmd in phase_cmds[phase]:
             if dry_run:
                 steps.append({"phase": phase, "cmd": cmd, "status": "dry-run"})
                 continue
@@ -812,7 +884,12 @@ def run_deploy_stage(
         )
 
     if dry_run:
-        planned = "activation_pending" if activation_mode == "manual" else "activated"
+        if activation_mode == "manual":
+            planned = "activation_pending"
+        elif has_activation_check or (not has_reload and activation_mode == "immediate"):
+            planned = "activated"
+        else:
+            planned = "activation_unverified"
         return {
             "status": "dry-run",
             "installed": False,
@@ -838,11 +915,31 @@ def run_deploy_stage(
         activation_status = "activation_pending"
         status = "activation_pending"
         activation_reason = "; ".join(activation_issues)
-    else:
+    elif has_activation_check:
         activated = True
         activation_status = "activated"
         status = "ok"
         activation_reason = None
+    elif not has_reload and activation_mode == "immediate":
+        activated = True
+        activation_status = "activated"
+        status = "ok"
+        activation_reason = None
+    elif has_reload:
+        activated = False
+        activation_status = "activation_unverified"
+        status = "activation_unverified"
+        activation_reason = (
+            "reload exited 0 without [deploy].activation_check; live activation is unverified"
+        )
+    else:
+        activated = False
+        activation_status = "activation_unverified"
+        status = "activation_unverified"
+        activation_reason = (
+            "no [deploy].activation_check configured (configure activation_check or set "
+            "activation = 'immediate' for pure file/script installs without reload)"
+        )
 
     return {
         "status": status,
@@ -1187,9 +1284,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"(installed={str(deploy_res.get('installed', False)).lower()}, "
                     f"activated={str(deploy_res.get('activated', False)).lower()})"
                 )
-                if deploy_res.get("status") == "activation_pending":
+                if deploy_res.get("status") in {"activation_pending", "activation_unverified"}:
                     print(
-                        f"WARN [deploy]: activation pending: {deploy_res.get('activation_reason')}",
+                        f"WARN [deploy]: {deploy_res.get('status')}: {deploy_res.get('activation_reason')}",
                         file=sys.stderr,
                     )
             return 0
@@ -1263,33 +1360,26 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         # Stage 2: Pre-ship verification gate inside worktree
+        pre_sync_head = git(worktree, "rev-parse", "HEAD")
+        pre_sync_tree = git(worktree, "rev-parse", "HEAD^{tree}")
         ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
         verify_steps: list[dict[str, Any]] = []
+        verified_sha: str | None = None
+        verified_tree: str | None = None
+        reverified = False
         if not args.no_verify:
-            verify_cmds = _as_str_list(ship_cfg.get("verify"), "[ship].verify")
-            for cmd in verify_cmds:
-                if args.dry_run:
-                    verify_steps.append({"cmd": cmd, "status": "dry-run"})
-                else:
-                    res = run_shell(cmd, cwd=worktree, env=os.environ.copy())
-                    verify_steps.append({"cmd": cmd, "returncode": res.returncode})
-                    if res.returncode != 0:
-                        raise ShipError(
-                            f"Pre-ship verify failed (rc={res.returncode}): {cmd}\n{res.stderr.strip()}"
-                        )
-            if ship_cfg.get("public_audit") is True:
-                audit_cmd = str(
-                    ship_cfg.get("public_audit_cmd", "python3 scripts/audit-public.py")
+            verify_steps.extend(
+                run_verify_stage(
+                    worktree,
+                    ship_cfg,
+                    dry_run=args.dry_run,
+                    stage="initial",
+                    head_sha=pre_sync_head,
                 )
-                if args.dry_run:
-                    verify_steps.append({"cmd": audit_cmd, "status": "dry-run"})
-                else:
-                    res = run_shell(audit_cmd, cwd=worktree, env=os.environ.copy())
-                    verify_steps.append({"cmd": audit_cmd, "returncode": res.returncode})
-                    if res.returncode != 0:
-                        raise ShipError(
-                            f"Public audit failed (rc={res.returncode}): {audit_cmd}\n{res.stderr.strip()}"
-                        )
+            )
+            if not args.dry_run:
+                verified_sha = pre_sync_head
+                verified_tree = pre_sync_tree
 
         if origin_present and not args.dry_run:
             git(primary, "fetch", "--prune", "origin")
@@ -1426,6 +1516,61 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
         tip_sha = git(worktree, "rev-parse", "HEAD")
+        tip_tree = git(worktree, "rev-parse", "HEAD^{tree}")
+
+        # Stage 2c: Fail-closed re-verification whenever fetch+rebase or history-rewrite changed HEAD/tree
+        if not args.dry_run and (tip_sha != pre_sync_head or tip_tree != pre_sync_tree):
+            resolved_manifests = resolve_manifests(
+                worktree, primary, allow_contract_change=args.allow_contract_change
+            )
+            manifest_path = resolved_manifests["manifest_path"]
+            manifest = resolved_manifests["manifest"]
+            ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
+            post_contract_changes = detect_contract_changes(worktree, base_ref, manifest)
+            manifest_trust = {
+                "host_manifest": resolved_manifests["host_manifest"],
+                "primary_manifest": resolved_manifests["primary_manifest"],
+                "candidate_manifest": resolved_manifests["candidate_manifest"],
+                "authoritative_deploy_source": resolved_manifests["authoritative_deploy_source"],
+                "candidate_extra_verify": resolved_manifests["candidate_extra_verify"],
+                "ignored_candidate_overrides": resolved_manifests["ignored_candidate_overrides"],
+                "contract_changes": post_contract_changes,
+                "contract_change_allowed": bool(args.allow_contract_change),
+            }
+            if post_contract_changes and not args.allow_contract_change:
+                raise GuardRefused(
+                    f"Contract-sensitive file(s) modified after sync/rewrite on '{branch}' relative to '{base_ref}': "
+                    f"{', '.join(post_contract_changes)}. "
+                    "Review the contract/install/hook diff and re-run with `--allow-contract-change`."
+                )
+            if not args.no_verify:
+                verify_steps.extend(
+                    run_verify_stage(
+                        worktree,
+                        ship_cfg,
+                        dry_run=False,
+                        stage="post-sync",
+                        head_sha=tip_sha,
+                    )
+                )
+                verified_sha = tip_sha
+                verified_tree = tip_tree
+                reverified = True
+
+        if not args.dry_run and not args.no_verify and (verified_sha != tip_sha or verified_tree != tip_tree):
+            raise ShipError(
+                f"Fail-closed: refusing to integrate unverified commit "
+                f"(tip={tip_sha} tree={tip_tree}, verified={verified_sha} tree={verified_tree})"
+            )
+
+        verify_receipt = {
+            "skipped": bool(args.no_verify),
+            "initial_sha": pre_sync_head,
+            "initial_tree": pre_sync_tree,
+            "verified_sha": verified_sha,
+            "verified_tree": verified_tree,
+            "reverified": reverified,
+        }
 
         # Stage 3: Integrate into default branch & push
         integrate_info: dict[str, Any] = {
@@ -1433,6 +1578,7 @@ def main(argv: list[str] | None = None) -> int:
             "target": default_branch,
             "prev_sha": prev_sha,
             "tip_sha": tip_sha,
+            "verified_sha": verified_sha,
             "origin_push": origin_present,
         }
         if not args.dry_run:
@@ -1531,6 +1677,7 @@ def main(argv: list[str] | None = None) -> int:
             "manifest": str(manifest_path) if manifest_path else None,
             "manifest_trust": manifest_trust,
             "verify": verify_steps,
+            "verify_receipt": verify_receipt,
             "hygiene": hygiene_info,
             "integrate": integrate_info,
             "deploy": deploy_info,
@@ -1550,9 +1697,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{result['status']}] {primary.name}: {branch} -> {default_branch} "
                 f"({tip_sha[:9]}) | deploy={deploy_label} | cleanup={cleanup_info['status']}"
             )
-            if deploy_info.get("status") == "activation_pending":
+            if deploy_info.get("status") in {"activation_pending", "activation_unverified"}:
                 print(
-                    f"WARN [deploy]: installed=true, activated=false (activation_pending): "
+                    f"WARN [deploy]: installed=true, activated=false ({deploy_info.get('status')}): "
                     f"{deploy_info.get('activation_reason')}",
                     file=sys.stderr,
                 )

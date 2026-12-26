@@ -2,13 +2,18 @@
 """Unit tests for personal-ship (`wt ship`): 5-layer fail-closed work-repo guard + ship flow."""
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "personal-ship"
 
@@ -130,6 +135,7 @@ class PersonalShipTests(unittest.TestCase):
             'verify = ["test -f feature.txt"]\n'
             "\n"
             "[deploy]\n"
+            'activation = "immediate"\n'
             f'install = ["printf \\"%s:%s\\" \\"$WT_DEPLOY_ROOT\\" \\"$WT_DEPLOY_SHA\\" > {marker}"]\n'
             f'health = ["test -s {marker}"]\n',
             encoding="utf-8",
@@ -158,6 +164,11 @@ class PersonalShipTests(unittest.TestCase):
         data = json.loads(res.stdout)
         self.assertEqual(data["status"], "shipped")
         self.assertEqual(data["deploy"]["status"], "ok")
+        self.assertTrue(data["deploy"]["installed"])
+        self.assertTrue(data["deploy"]["activated"])
+        self.assertEqual(data["deploy"]["activation_status"], "activated")
+        self.assertEqual(data["verify_receipt"]["verified_sha"], data["integrate"]["landed_sha"])
+        self.assertFalse(data["verify_receipt"]["reverified"])
         self.assertTrue(marker.exists())
         self.assertTrue(marker.read_text(encoding="utf-8").startswith(str(repo.resolve()) + ":"))
         # Verify origin/main matches primary HEAD
@@ -577,7 +588,7 @@ class PersonalShipTests(unittest.TestCase):
         self.assertEqual(man_data["deploy"]["activation_status"], "activation_pending")
         self.assertEqual(man_data["deploy"]["activation_reason"], "Restart app to activate")
 
-        # 4. Successful reload reports installed=True, activated=True, status=ok
+        # 4. Reload exit 0 WITHOUT activation_check MUST report activation_unverified (NOT activated=True)
         (deploy_dir / "reload-rice.toml").write_text(
             "[ship]\n"
             'default_branch = "main"\n'
@@ -585,6 +596,30 @@ class PersonalShipTests(unittest.TestCase):
             "[deploy]\n"
             f'install = ["printf ok > {marker}"]\n'
             'reload = ["true"]\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        unverified = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(unverified.returncode, 0, unverified.stderr + unverified.stdout)
+        unv_data = json.loads(unverified.stdout)
+        self.assertEqual(unv_data["deploy"]["status"], "activation_unverified")
+        self.assertTrue(unv_data["deploy"]["installed"])
+        self.assertFalse(unv_data["deploy"]["activated"])
+        self.assertEqual(unv_data["deploy"]["activation_status"], "activation_unverified")
+        self.assertIn("activation_check", unv_data["deploy"]["activation_reason"])
+
+        # 5. Reload exit 0 WITH passing activation_check reports installed=True, activated=True, status=ok
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            'reload = ["true"]\n'
+            'activation_check = ["true"]\n'
             f'health = ["test -s {marker}"]\n',
             encoding="utf-8",
         )
@@ -598,6 +633,250 @@ class PersonalShipTests(unittest.TestCase):
         self.assertTrue(ok_data["deploy"]["installed"])
         self.assertTrue(ok_data["deploy"]["activated"])
         self.assertEqual(ok_data["deploy"]["activation_status"], "activated")
+
+        # 6. Reload exit 0 WITH failing activation_check reports activation_pending
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            'reload = ["true"]\n'
+            'activation_check = ["echo probe-failed >&2; exit 1"]\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        chk_fail = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(chk_fail.returncode, 0, chk_fail.stderr + chk_fail.stdout)
+        chk_data = json.loads(chk_fail.stdout)
+        self.assertEqual(chk_data["deploy"]["status"], "activation_pending")
+        self.assertTrue(chk_data["deploy"]["installed"])
+        self.assertFalse(chk_data["deploy"]["activated"])
+        self.assertEqual(chk_data["deploy"]["activation_status"], "activation_pending")
+        self.assertIn("probe-failed", chk_data["deploy"]["activation_reason"])
+
+        # 7. Pure file install (no reload): explicit activation="immediate" -> activated; default -> activation_unverified
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        no_rel_unv = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(no_rel_unv.returncode, 0, no_rel_unv.stderr + no_rel_unv.stdout)
+        no_rel_unv_data = json.loads(no_rel_unv.stdout)
+        self.assertFalse(no_rel_unv_data["deploy"]["activated"])
+        self.assertEqual(no_rel_unv_data["deploy"]["activation_status"], "activation_unverified")
+
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            'activation = "immediate"\n'
+            f'install = ["printf ok > {marker}"]\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        no_rel_imm = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(no_rel_imm.returncode, 0, no_rel_imm.stderr + no_rel_imm.stdout)
+        no_rel_imm_data = json.loads(no_rel_imm.stdout)
+        self.assertTrue(no_rel_imm_data["deploy"]["activated"])
+        self.assertEqual(no_rel_imm_data["deploy"]["activation_status"], "activated")
+        self.assertEqual(no_rel_imm_data["deploy"]["status"], "ok")
+
+    def test_detect_contract_changes_fails_closed_when_both_git_diffs_fail(self) -> None:
+        # 1. Direct unit test mocking both git diff invocations to fail -> raises GuardRefused
+        loader = importlib.machinery.SourceFileLoader("personal_ship_mod", str(SCRIPT))
+        spec = importlib.util.spec_from_loader("personal_ship_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        failed_triple = subprocess.CompletedProcess(
+            ["git", "diff"], 128, stdout="", stderr="fatal: bad revision origin/main...HEAD"
+        )
+        failed_two = subprocess.CompletedProcess(
+            ["git", "diff"], 128, stdout="", stderr="fatal: bad revision origin/main"
+        )
+        with mock.patch.object(mod, "run", side_effect=[failed_triple, failed_two]) as mocked_run:
+            with self.assertRaises(mod.GuardRefused) as ctx:
+                mod.detect_contract_changes(self.tmp, "origin/main", {})
+        self.assertEqual(mocked_run.call_count, 2)
+        self.assertIn("Fail-closed", str(ctx.exception))
+        self.assertIn("origin/main", str(ctx.exception))
+
+        # 2. End-to-end CLI test: failing both git diffs blocks verify & ship with exit 2
+        bare = self.tmp / "remote-diff-fail.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "diff-fail-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        verify_ran = self.tmp / "verify-should-not-run.txt"
+        (repo / ".wt-ship.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            f'verify = ["touch {verify_ran}"]\n',
+            encoding="utf-8",
+        )
+        run_cmd(["git", "add", ".wt-ship.toml"], cwd=repo)
+        run_cmd(["git", "commit", "-m", "add manifest"], cwd=repo)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        wt = repo / ".worktrees" / "feat-diff-fail"
+        run_cmd(["git", "worktree", "add", "-b", "feat-diff-fail", str(wt)], cwd=repo)
+        (wt / "notes.txt").write_text("change\n", encoding="utf-8")
+        run_cmd(["git", "add", "notes.txt"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "feat: note"], cwd=wt)
+
+        real_git = shutil.which("git")
+        assert real_git is not None
+        fake_bin = self.tmp / "fake-git-bin"
+        fake_bin.mkdir()
+        git_shim = fake_bin / "git"
+        git_shim.write_text(
+            "#!/usr/bin/env bash\n"
+            'for arg in "$@"; do\n'
+            '  if [[ "$arg" == "--name-only" ]]; then\n'
+            '    echo "simulated git diff failure" >&2\n'
+            "    exit 128\n"
+            "  fi\n"
+            "done\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        git_shim.chmod(git_shim.stat().st_mode | stat.S_IXUSR)
+
+        env = dict(self.base_env)
+        env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+        refused = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"],
+            env=env,
+        )
+        self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
+        payload = json.loads(refused.stdout)
+        self.assertEqual(payload["status"], "refused")
+        self.assertIn("simulated git diff failure", payload["error"])
+        self.assertFalse(verify_ran.exists())
+
+    def test_rebase_re_verifies_post_rebase_tree_and_fails_closed_on_post_rebase_failure(self) -> None:
+        bare = self.tmp / "remote-rebase.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "rebase-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+
+        verify_log = self.tmp / "verify-runs.log"
+        audit_log = self.tmp / "audit-runs.log"
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "rebase-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "public_audit = true\n"
+            f'public_audit_cmd = "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {audit_log}"\n'
+            "verify = [\n"
+            f'  "printf \\"%s %s\\n\\" \\"$(git rev-parse HEAD)\\" \\"$(git rev-parse HEAD^{{tree}})\\" >> {verify_log} && test ! -f upstream_break.txt",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        # Create candidate branch from initial main (no upstream_break.txt yet)
+        wt_fail = repo / ".worktrees" / "feat-break-after-rebase"
+        run_cmd(["git", "worktree", "add", "-b", "feat-break-after-rebase", str(wt_fail)], cwd=repo)
+        (wt_fail / "feature.txt").write_text("v1\n", encoding="utf-8")
+        run_cmd(["git", "add", "feature.txt"], cwd=wt_fail)
+        run_cmd(["git", "commit", "-m", "feat: candidate a"], cwd=wt_fail)
+        pre_head_fail = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_fail).stdout.strip()
+
+        # Diverged upstream commit pushed to origin/main introducing upstream_break.txt
+        peer = self.tmp / "peer-clone"
+        run_cmd(["git", "clone", str(bare), str(peer)])
+        run_cmd(["git", "config", "user.name", "Peer"], cwd=peer)
+        run_cmd(["git", "config", "user.email", "peer@example.invalid"], cwd=peer)
+        (peer / "upstream_break.txt").write_text("incompatible\n", encoding="utf-8")
+        run_cmd(["git", "add", "upstream_break.txt"], cwd=peer)
+        run_cmd(["git", "commit", "-m", "upstream: add breaking file"], cwd=peer)
+        run_cmd(["git", "push", "origin", "main"], cwd=peer)
+        upstream_sha_1 = run_cmd(["git", "rev-parse", "HEAD"], cwd=peer).stdout.strip()
+
+        # 1. Fail-closed: pre-rebase verify passes on A, rebase yields A', post-rebase verify FAILS -> abort before merge!
+        failed = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt_fail), "--rebase", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(failed.returncode, 1, failed.stderr + failed.stdout)
+        self.assertIn("Post-sync verify failed", failed.stdout)
+        # Main & origin/main MUST NOT contain candidate commit; worktree remains intact
+        self.assertEqual(run_cmd(["git", "rev-parse", "refs/heads/main"], cwd=bare).stdout.strip(), upstream_sha_1)
+        self.assertEqual(run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip(), upstream_sha_1)
+        self.assertTrue(wt_fail.exists())
+        # Verify actually ran twice (initial on pre-rebase A, post-sync on rebased A')
+        fail_lines = verify_log.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(fail_lines), 2)
+        self.assertTrue(fail_lines[0].startswith(pre_head_fail + " "))
+        rebased_fail_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_fail).stdout.strip()
+        self.assertNotEqual(rebased_fail_head, pre_head_fail)
+        self.assertTrue(fail_lines[1].startswith(rebased_fail_head + " "))
+
+        # 2. Clean post-rebase re-verify: benign upstream commit, verify + public_audit re-run and receipt records final SHA
+        verify_log.unlink()
+        audit_log.unlink()
+        run_cmd(["git", "rm", "upstream_break.txt"], cwd=peer)
+        run_cmd(["git", "commit", "-m", "upstream: remove breaking file"], cwd=peer)
+        run_cmd(["git", "push", "origin", "main"], cwd=peer)
+        run_cmd(["git", "pull", "--ff-only", "origin", "main"], cwd=repo)
+
+        wt_ok = repo / ".worktrees" / "feat-reverify-ok"
+        run_cmd(["git", "worktree", "add", "-b", "feat-reverify-ok", str(wt_ok)], cwd=repo)
+        (wt_ok / "ok_feature.txt").write_text("ok\n", encoding="utf-8")
+        run_cmd(["git", "add", "ok_feature.txt"], cwd=wt_ok)
+        run_cmd(["git", "commit", "-m", "feat: benign feature"], cwd=wt_ok)
+        pre_head_ok = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_ok).stdout.strip()
+        pre_tree_ok = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=wt_ok).stdout.strip()
+
+        # Advance upstream main again after branching wt_ok
+        (peer / "upstream_ok.txt").write_text("benign\n", encoding="utf-8")
+        run_cmd(["git", "add", "upstream_ok.txt"], cwd=peer)
+        run_cmd(["git", "commit", "-m", "upstream: add benign file"], cwd=peer)
+        run_cmd(["git", "push", "origin", "main"], cwd=peer)
+
+        shipped = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt_ok), "--rebase", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(shipped.returncode, 0, shipped.stderr + shipped.stdout)
+        ship_data = json.loads(shipped.stdout)
+        landed_sha = ship_data["integrate"]["landed_sha"]
+        landed_tree = run_cmd(["git", "rev-parse", "HEAD^{tree}"], cwd=repo).stdout.strip()
+
+        self.assertEqual(ship_data["status"], "shipped")
+        self.assertTrue(ship_data["verify_receipt"]["reverified"])
+        self.assertEqual(ship_data["verify_receipt"]["initial_sha"], pre_head_ok)
+        self.assertEqual(ship_data["verify_receipt"]["initial_tree"], pre_tree_ok)
+        self.assertEqual(ship_data["verify_receipt"]["verified_sha"], landed_sha)
+        self.assertEqual(ship_data["verify_receipt"]["verified_tree"], landed_tree)
+        self.assertEqual(ship_data["integrate"]["verified_sha"], landed_sha)
+        self.assertNotEqual(landed_sha, pre_head_ok)
+        self.assertNotEqual(landed_tree, pre_tree_ok)
+
+        # Both verify and public_audit ran twice: pre-rebase A and post-rebase A' (landed_sha)
+        v_lines = verify_log.read_text(encoding="utf-8").strip().splitlines()
+        a_lines = audit_log.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(v_lines, [f"{pre_head_ok} {pre_tree_ok}", f"{landed_sha} {landed_tree}"])
+        self.assertEqual(a_lines, [f"{pre_head_ok} {pre_tree_ok}", f"{landed_sha} {landed_tree}"])
+        self.assertFalse(wt_ok.exists())
 
 
 if __name__ == "__main__":
