@@ -1,6 +1,7 @@
 --!nonstrict
 -- PreparedPost v1 -> native surface. Document data never supplies UI actions.
 local ui = tern.ui
+local feedback = require("./feedback")
 local M = {}
 local marks = { bold = "strong", italic = "em", strike = "del", strikethrough = "del", code = "code", mark = "mark" }
 
@@ -72,11 +73,11 @@ local function gallery(s, b)
 	end
 	if #slides == 0 then return textNode("tg-missing", "Нет слайдов") end
 	if b.type == "collage" then return figure(ui.el("div", { class = "tg-collage" }, slides), b, s) end
-	-- Bubble padding + border: 30px, gallery: 14px. In narrower splits
-	-- contain (not the carousel's default cover) keeps every edge visible.
-	local width = (s.viewport == "mobile" and 390 or 640) - 44
+	local width = s.viewport == "mobile" and 342 or 576
 	local height = math.clamp(math.floor(width * (ratio > 0 and ratio or 0.625) + 0.5), 120, 520)
-	local carousel = ui.node("carousel", { variant = "arrows", h = height, loop = false }, slides)
+	local group = s.by_block[b]
+	local carousel = ui.node("carousel", { key = group and "slides_" .. group.group or "slides",
+		variant = "arrows", h = height, loop = false, index = group and (s.slides[group.group] or 1) - 1 or 0 }, slides)
 	return figure(ui.el("div", {class = "tg-slideshow"}, { carousel }), b, s)
 end
 
@@ -106,7 +107,7 @@ local function buttons(s, b)
 	for _, button in ipairs(b.buttons or {}) do
 		local label = button.label or button.text or button.type
 		local copy = button.text
-		if button.type == "copy_text" and type(copy) == "string" then
+		if button.type == "copy_text" and type(copy) == "string" and not s.block_copy then
 			local id = tern.sha256(copy)
 			s.copies[id] = copy
 			table.insert(children, ui.button(label, {size = "sm", actions = { click = "copy=" .. id }}))
@@ -210,7 +211,10 @@ function M.blocks(s, blocks, parent)
 		local path = parent .. ":" .. key
 		local css = "tg-block" .. (b.type == "details" and " tg-details" or "")
 		if s.changed[b.key] then css = css .. " tg-seg-updated tg-wave-" .. s.wave end
-		table.insert(nodes, ui.el("div", {class = css, key = key}, {block(s, b, path)}))
+		local children = {block(s, b, path)}
+		local pin = feedback.pin(s, b)
+		if pin then table.insert(children, pin) end
+		table.insert(nodes, ui.el("div", {class = css, key = key}, children))
 	end
 	return nodes
 end
