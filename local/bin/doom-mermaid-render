@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Backward-compatible thin shim delegating Mermaid rendering to canonical `doc-diagram`.
+set -euo pipefail
+
+DOC_DIAGRAM="${HOME}/.local/bin/doc-diagram"
+if [[ ! -x "$DOC_DIAGRAM" ]]; then
+  DOC_DIAGRAM="$(command -v doc-diagram 2>/dev/null || true)"
+fi
+if [[ -z "$DOC_DIAGRAM" ]]; then
+  echo "doom-mermaid-render: doc-diagram not found on PATH" >&2
+  exit 127
+fi
+
+INPUT="-"
+OUTPUT="-"
+FORMAT="png"
+SCALE="1.5"
+THEME="dark"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input|-i)  INPUT="${2:?missing --input}"; shift 2 ;;
+    --output|-o) OUTPUT="${2:?missing --output}"; shift 2 ;;
+    --format|-f) FORMAT="${2:?missing --format}"; shift 2 ;;
+    --scale|-z)  SCALE="${2:?missing --scale}"; shift 2 ;;
+    --theme|-t)  THEME="${2:?missing --theme}"; shift 2 ;;
+    --help|-h)
+      echo "Usage: doom-mermaid-render [--input FILE|-] [--output FILE|-] [--format png|svg|ascii] [--scale 1.5] [--theme dark|light]" >&2
+      exit 0
+      ;;
+    *)
+      echo "doom-mermaid-render: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+exec "$DOC_DIAGRAM" \
+  --lang mermaid \
+  --input "$INPUT" \
+  --output "$OUTPUT" \
+  --format "$FORMAT" \
+  --theme "$THEME" \
+  --scale "$SCALE"

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="220" viewBox="0 0 760 220">
+  <!-- Transparent background + black strokes/text (classic external Graphviz/Matplotlib SVG) -->
+  <rect x="28" y="44" width="240" height="132" rx="10" fill="none" stroke="#111111" stroke-width="2.5"/>
+  <text x="148" y="104" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#111111">External Light SVG</text>
+  <text x="148" y="132" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="13" fill="#222222">black ink + transparent bg</text>
+  <line x1="268" y1="110" x2="342" y2="110" stroke="#111111" stroke-width="2.5"/>
+  <rect x="342" y="44" width="390" height="132" rx="10" fill="none" stroke="#111111" stroke-width="2.5"/>
+  <text x="537" y="104" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#000000">Auto #E9ECEF Matte Card</text>
+  <text x="537" y="132" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="13" fill="#222222">Readable instead of black-on-dark!</text>
+</svg>

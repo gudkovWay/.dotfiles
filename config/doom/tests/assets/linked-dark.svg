@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="220" viewBox="0 0 760 220">
+  <rect width="760" height="220" rx="12" fill="#1D2127"/>
+  <rect x="28" y="44" width="210" height="132" rx="10" fill="#252A30" stroke="#9BB1FF" stroke-width="2.5"/>
+  <text x="133" y="104" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#F1F3F5">Dark Linked SVG</text>
+  <text x="133" y="132" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="13" fill="#ADB5BD">#1D2127 canvas</text>
+  <line x1="238" y1="110" x2="312" y2="110" stroke="#748094" stroke-width="2.5"/>
+  <rect x="312" y="44" width="420" height="132" rx="10" fill="#252A30" stroke="#93CE70" stroke-width="2.5"/>
+  <text x="522" y="104" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="18" font-weight="700" fill="#F1F3F5">Native Contrast Verified</text>
+  <text x="522" y="132" text-anchor="middle" font-family="Noto Sans, sans-serif" font-size="13" fill="#93CE70">No light matte applied</text>
+</svg>

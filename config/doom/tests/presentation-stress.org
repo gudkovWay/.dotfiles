@@ -1,0 +1,81 @@
+#+TITLE: Doom Emacs Org UX — Stress Fixture (Ember × Nibelung)
+#+SUBTITLE: Диаграммы D2 / Mermaid, SVG dark+light matte, таблицы и презентация
+#+AUTHOR: Phase 2 Verification Suite
+#+STARTUP: showall inlineimages
+
+* 1. Архитектура пайплайна (D2 · кириллица + слои)
+Короткий вводный слайд с =inline code=, ~verbatim~, *жирным* и [[file:~/.config/doom/lisp/my-org-ux.el][ссылкой на конфиг]].
+
+#+CAPTION: Контур обработки документов (D2 inline block)
+#+begin_src d2
+direction: down
+
+client: "Агент OMP / AGY\nпишет .org + ./assets/*.png"
+render: "doc-diagram CLI\nD2 / Mermaid / tg-visual"
+desktop: "Doom Emacs (-nw в Tern)\nKitty Graphics + SPC o p"
+mobile: "Tern Mobile / Telegram\ngenerated/<stem>.md"
+
+client -> render: "JSON + SHA-256 кэш"
+render -> desktop: "async overlay / mtime reload"
+render -> mobile: "org-export (AST)"
+#+end_src
+
+* 2. Поток данных (Mermaid Flowchart + Sequence)
+Проверка inline-рендера Mermaid в =org-mode= (без Org-Babel и без мутации буфера):
+
+#+begin_src mermaid
+flowchart TD
+    A["Вход: .org документ"] --> B{"Тип блока?"}
+    B -->|"d2 / mermaid"| C["doc-diagram --json"]
+    B -->|"[[file:*.svg]]"| D["rsvg-convert async + luminance matte"]
+    C --> E["Kitty Graphics / GUI overlay"]
+    D --> E
+#+end_src
+
+#+begin_src mermaid
+sequenceDiagram
+    participant A as Agent
+    participant F as Disk (.org + PNG)
+    participant E as Doom Emacs
+    A->>F: Обновляет diagram.png
+    F-->>E: inotify / after-revert-hook
+    E->>E: mtime evict + redisplay
+#+end_src
+
+* 3. Обработка ошибок (неподдерживаемый Mermaid → badge)
+Неподдерживаемый тип диаграммы должен показать аккуратный inline-бейдж ошибки, а не молча исчезнуть:
+
+#+begin_src mermaid
+gantt
+    title Unsupported Gantt Test
+    section Phase 2
+    Task A :a1, 2026-12-26, 2d
+#+end_src
+
+* 4. Внешние связанные SVG и PNG (Dark + Light Matte + Live Reload)
+Проверка контрастности внешних SVG: тёмный SVG рендерится на `#1D2127`, а светлый/прозрачный SVG с чёрными линиями получает светлую карточку `#E9ECEF` (никогда чёрное-на-тёмном!).
+
+** Тёмный SVG (Nibelung/Ember)
+#+CAPTION: Тёмный связанный SVG
+[[file:assets/linked-dark.svg]]
+
+** Внешний светлый SVG с чёрными линиями (transparent bg!)
+#+CAPTION: Светлый прозрачный SVG — обязан получить matte #E9ECEF
+[[file:assets/linked-light-black-strokes.svg]]
+
+** Связанный PNG (проверка mtime live-reload)
+#+CAPTION: Связанный PNG-ассет (перезаписывается на диске)
+[[file:assets/linked-reload.png]]
+
+* 5. Широкая таблица и чек-лист (текстовый слайд для sticky preview)
+На этом слайде нет диаграмм: в =my/org-present-mode= превью-панель Tern должна сохранить геометрию, показав тихий placeholder.
+
+| Компонент | Поверхность | Статус | Заметка |
+|---+---+---+---|
+| =doc-diagram= | Desktop + Mobile | =DONE= | Единый CLI: =tg-visual= + =d2= + =beautiful-mermaid= |
+| =my-diagrams.el= | Doom TTY / GUI | =DONE= | Async overlays, mtime cache evict, zero Babel auto-exec |
+| =my-org-ux.el= | Presentations | =DONE= | =org-tree-slide= + =visual-fill-column= + sticky =SPC o p= |
+
+- [X] Контраст метаданных `#ADB5BD` ≥ 6.3:1 AA
+- [X] Без коллизий с `SPC m d` и `SPC m e m`
+- [ ] Проверка в живом Tern TTY и GUI Emacs

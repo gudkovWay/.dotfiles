@@ -1,0 +1,7 @@
+schema = 1
+id = "org-emacs"
+name = "Org & Markdown Emacs"
+version = "0.2.0"
+description = "Open .org and .md/.markdown files in Doom Emacs inside a Tern split/tab instead of Tern's built-in viewer."
+icon = "file"
+window = "window.luau"
