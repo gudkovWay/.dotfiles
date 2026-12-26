@@ -3,7 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -32,10 +32,10 @@ export function locate(views, session, file, proof, query) {
       const tabs = view.sessions.flatMap(s => s.tabs).filter(t => t.blocks.some(b => b.id === p.pane && b.live));
       if (tabs.length !== 1) continue;
       const fg = query(windowKey, 'process', p.pane)?.foreground;
-      if (!/^omp(?:-client|-runtime)?$/.test(fg?.name ?? '')) continue;
-      if (!Number.isSafeInteger(fg.pid) || fg.pid <= 1) continue;
+      const resolved = resolveOmpForeground(fg, p, { withStarted: false });
+      if (!resolved) continue;
       if (!claimed && !query(windowKey, 'capture', p.pane, '--surfaces').text.includes(proof)) continue;
-      matches.push({ pane: String(p.pane), windowKey, tab: tabs[0].id, pid: fg.pid });
+      matches.push({ pane: String(p.pane), windowKey, tab: tabs[0].id, pid: resolved.pid });
     }
   }
   requireThat(matches.length === 1, matches.length ? 'Ambiguous OMP anchor; no action' : 'No live OMP proof; run mark and supply its value in the next anchor call');
@@ -121,13 +121,39 @@ export function binding(state, block) {
 
 export function procStat(pid) {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const open = stat.indexOf('(');
   const end = stat.lastIndexOf(')');
-  requireThat(end > 0, 'Malformed /proc stat');
+  requireThat(open > 0 && end > open, 'Malformed /proc stat');
+  const comm = stat.slice(open + 1, end);
   const fields = stat.slice(end + 2).split(' ');
   const parent = Number(fields[1]);
   const started = fields[19];
   requireThat(Number.isSafeInteger(parent) && parent >= 0 && /^\d+$/.test(started ?? ''), 'Malformed /proc stat');
-  return { parent, started };
+  return { parent, started, comm };
+}
+
+export function resolveOmpForeground(fg, peer, opts = {}) {
+  if (!Number.isSafeInteger(fg?.pid) || fg.pid <= 1) return null;
+  const statFor = opts.statFor ?? procStat;
+  const withStarted = opts.withStarted !== false;
+  if (/^omp(?:-client|-runtime)?$/.test(fg?.name ?? '')) {
+    return withStarted ? { pid: fg.pid, started: statFor(fg.pid).started } : { pid: fg.pid };
+  }
+  if (peer?.agent_kind !== 'omp' || !/^(?:fish|bash|zsh|sh)$/.test(fg?.name ?? '')) return null;
+  const listPids = opts.listPids ?? (() => {
+    try { return readdirSync('/proc').filter(name => /^\d+$/.test(name)).map(Number); }
+    catch { return []; }
+  });
+  const matches = [];
+  for (const pid of listPids()) {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === fg.pid) continue;
+    let st;
+    try { st = statFor(pid); } catch { continue; }
+    if (st?.parent === fg.pid && /^omp(?:-client|-runtime)?$/.test(st?.comm ?? '')) {
+      matches.push(withStarted ? { pid, started: st.started } : { pid });
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function procIdentity(pid) {

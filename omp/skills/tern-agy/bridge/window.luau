@@ -33,6 +33,11 @@ local function safeAbsPath(p)
         and not p:find('[%c%z]') and tern.fs.exists(p)
 end
 
+local function isLowerUuid(s)
+    return type(s) == 'string' and #s == 36 and s == s:lower()
+        and s:match('^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$') ~= nil
+end
+
 -- Build launch commands ONLY from a strict internal allowlist; never execute
 -- arbitrary command strings from RPC payloads.
 local function ensureSplitCommand(r)
@@ -41,6 +46,9 @@ local function ensureSplitCommand(r)
     local offline = tern.getenv('OMP_TEST_PEER') == 'offline'
         and type(home) == 'string' and home:match('^/case/native%-[%w%._%-]+$') ~= nil
     if r.targetKind == 'omp' then
+        if not isLowerUuid(r.sessionId) then
+            return nil, 'invalid-session-id'
+        end
         if type(r.model) ~= 'string' or not r.model:match('^[%w%.%-_]+/[%w%.%-_]+$')
             or not r.model:find('gpt%-6%.3%-astra') then
             return nil, 'invalid-model'
@@ -51,7 +59,7 @@ local function ensureSplitCommand(r)
         if r.allowHome ~= nil and type(r.allowHome) ~= 'boolean' then
             return nil, 'invalid-allow-home'
         end
-        local parts = {}
+        local parts = { 'exec' }
         if offline then
             table.insert(parts, '/usr/bin/env')
             table.insert(parts, 'OMP_TEST_PEER=offline')
@@ -59,6 +67,7 @@ local function ensureSplitCommand(r)
             table.insert(parts, 'PATH=/opt/agent/tests/fixtures/tern-agy:/usr/bin:/bin')
         end
         table.insert(parts, 'omp')
+        table.insert(parts, '--session-id=' .. r.sessionId)
         table.insert(parts, '--model=' .. r.model)
         table.insert(parts, '--thinking=' .. r.thinking)
         if r.allowHome == true then table.insert(parts, '--allow-home') end

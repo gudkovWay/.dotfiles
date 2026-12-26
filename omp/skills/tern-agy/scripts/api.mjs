@@ -1,11 +1,12 @@
 #!/usr/bin/node
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   agySummary, ancestors, binding, connect, exchange, isLaunching, launchCommand,
-  locate, marker, procIdentity, procStat, runtimeDir, sameTab, validatePeer,
+  locate, marker, procIdentity, procStat, resolveOmpForeground, runtimeDir, sameTab, validatePeer,
 } from './peer.js';
 import { afterFlush, hash, journalWindow } from './turn.mjs';
 
@@ -100,10 +101,96 @@ export function ompJournal(path, home = homedir(), xdgData = process.env.XDG_DAT
   return { journal: canonical, journalReady: existsSync(canonical) };
 }
 
+const lowerUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 export function extractSessionId(journalPath) {
   if (typeof journalPath !== 'string' || !journalPath) return null;
   const match = basename(journalPath).match(/_([A-Za-z0-9-]+)\.jsonl$/);
   return match ? match[1] : null;
+}
+
+export function extractSessionIdArg(args) {
+  if (!Array.isArray(args)) return null;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (typeof arg !== 'string') continue;
+    if (arg.startsWith('--session-id=')) {
+      const val = arg.slice('--session-id='.length);
+      return lowerUuid.test(val) ? val : null;
+    }
+    if (arg === '--session-id' && typeof args[i + 1] === 'string') {
+      const val = args[i + 1];
+      return lowerUuid.test(val) ? val : null;
+    }
+  }
+  return null;
+}
+
+function readCmdlineArgs(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(1, -1);
+  } catch {
+    return null;
+  }
+}
+
+function queryBridgeStatus(sockPath, timeoutMs = 400) {
+  return new Promise(resolvePromise => {
+    let settled = false;
+    let buf = '';
+    const done = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolvePromise(value);
+    };
+    const socket = createConnection(sockPath);
+    const timer = setTimeout(() => done(null), timeoutMs);
+    socket.on('error', () => done(null));
+    socket.on('connect', () => {
+      socket.write('{"id":"1","method":"status"}\n');
+    });
+    socket.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      if (buf.length > 65536) return done(null);
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      try {
+        const resp = JSON.parse(buf.slice(0, nl));
+        done(resp?.ok === true && resp.result && typeof resp.result === 'object' ? resp.result : null);
+      } catch {
+        done(null);
+      }
+    });
+    socket.on('end', () => done(null));
+  });
+}
+
+export async function lookupOmpBridgeSessionFile(sessionId, opts = {}) {
+  if (!lowerUuid.test(sessionId ?? '')) return null;
+  const bridgeDir = opts.bridgeDir ?? (process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, 'omp-bridge') : null);
+  if (!bridgeDir) return null;
+  const dirStat = lstatSync(bridgeDir, { throwIfNoEntry: false });
+  if (!dirStat?.isDirectory() || dirStat.uid !== process.getuid() || (dirStat.mode & 0o077)) return null;
+  const home = opts.home ?? homedir();
+  const xdgData = opts.xdgData ?? process.env.XDG_DATA_HOME;
+  const timeoutMs = opts.timeoutMs ?? 400;
+  let names;
+  try { names = readdirSync(bridgeDir); } catch { return null; }
+  const socks = names.filter(name => /^omp-.*\.sock$/.test(name)).map(name => join(bridgeDir, name)).filter(sockPath => {
+    const st = lstatSync(sockPath, { throwIfNoEntry: false });
+    return Boolean(st?.isSocket() && st.uid === process.getuid());
+  });
+  if (!socks.length) return null;
+  const results = await Promise.all(socks.map(sockPath => queryBridgeStatus(sockPath, timeoutMs)));
+  const matched = new Map();
+  for (const res of results) {
+    if (res?.sessionId !== sessionId || typeof res.sessionFile !== 'string') continue;
+    const info = ompJournal(res.sessionFile, home, xdgData);
+    if (info) matched.set(info.journal, info);
+  }
+  return matched.size === 1 ? [...matched.values()][0] : null;
 }
 
 function parseOmpConfig(text) {
@@ -297,14 +384,15 @@ function owner(connection, state, dir, proof) {
     const anchor = !proof && existsSync(cache) ? fresh(cache) : locate(views, sid, journal, proof, query);
     const peer = views.get(anchor.windowKey)?.panes.find(p => p.pane === Number(anchor.pane));
     const fg = query(anchor.windowKey, 'process', anchor.pane).foreground;
-    check(peer && !peer.followed && !peer.hibernated && (!peer.omp_session_file || peer.omp_session_file === journal) && fg?.pid === anchor.pid, 'OMP identity changed; peer mark again');
-    const started = procStat(fg.pid).started;
+    const resolved = resolveOmpForeground(fg, peer);
+    check(peer && !peer.followed && !peer.hibernated && (!peer.omp_session_file || peer.omp_session_file === journal) && resolved?.pid === anchor.pid, 'OMP identity changed; peer mark again');
+    const started = resolved.started;
     check(!anchor.started || anchor.started === started, 'OMP process replaced');
     if (!anchor.started) {
       const expires = Date.now() + ttl;
       save(cache, { ...anchor, started, expires });
       if (proof && !peer.omp_session_file) {
-        save(bindingPath(dir, anchor.pane, fg.pid, started), { journal, proof, expires });
+        save(bindingPath(dir, anchor.pane, resolved.pid, started), { journal, proof, expires });
       }
     }
     return { ...anchor, started, kind: 'omp', id: hash(journal) };
@@ -324,7 +412,7 @@ function owner(connection, state, dir, proof) {
   return found[0];
 }
 
-function identify(c, state, self, block, dir = runtimeDir()) {
+async function identify(c, state, self, block, dir = runtimeDir()) {
   const peer = sameTab(c.views.get(self.windowKey), self, block);
   const info = c.query(self.windowKey, 'process', block);
   const target = binding(state, block);
@@ -336,12 +424,11 @@ function identify(c, state, self, block, dir = runtimeDir()) {
     const expectedModel = pinned ? 'gemini-4-neon-high' : readSavedModel(dir, c.manifest, block);
     return { ...target, block, kind: 'agy', pinned, expectedModel, journal, journalReady: existsSync(journal) };
   }
-  const fg = info.foreground;
-  if (!/^omp(?:-client|-runtime)?$/.test(fg?.name ?? '') || !Number.isSafeInteger(fg.pid)) return null;
-  const started = procStat(fg.pid).started;
+  const omp = resolveOmpForeground(info.foreground, peer);
+  if (!omp) return null;
   let journalInfo = ompJournal(peer.omp_session_file);
-  if (!peer.omp_session_file) {
-    const file = bindingPath(dir, block, fg.pid, started);
+  if (!journalInfo && !peer.omp_session_file) {
+    const file = bindingPath(dir, block, omp.pid, omp.started);
     if (existsSync(file)) {
       const cached = json(file);
       if (cached.expires > Date.now() && c.query(self.windowKey, 'capture', block, '--surfaces').text.includes(cached.proof)) {
@@ -349,10 +436,24 @@ function identify(c, state, self, block, dir = runtimeDir()) {
       }
     }
   }
+  const sessionIdArg = extractSessionIdArg(readCmdlineArgs(omp.pid));
+  if (!journalInfo && sessionIdArg) {
+    journalInfo = await lookupOmpBridgeSessionFile(sessionIdArg);
+  }
   const journal = journalInfo?.journal ?? null;
   const journalReady = Boolean(journalInfo?.journalReady);
   const expectedModel = readSavedModel(dir, c.manifest, block) ?? modelFromCommand(peer);
-  return { kind: 'omp', block, pid: fg.pid, started, journal, journalReady, expectedModel, id: journal ? hash(journal) : null };
+  return {
+    kind: 'omp',
+    block,
+    pid: omp.pid,
+    started: omp.started,
+    sessionIdArg,
+    journal,
+    journalReady,
+    expectedModel,
+    id: journal ? hash(journal) : null,
+  };
 }
 
 const identity = p => [Number(p.pane ?? p.block), p.kind, p.pid, p.started, p.id ?? null];
@@ -375,7 +476,7 @@ function release(dir, target, request) {
   if (existsSync(path) && readFileSync(path, 'utf8') === request) rmSync(path, { force: true });
 }
 
-function collectEnsureCandidates(c, state, self, targetKind, dir, receiptBlock) {
+async function collectEnsureCandidates(c, state, self, targetKind, dir, receiptBlock) {
   const view = c.views.get(self.windowKey);
   const tab = view?.sessions.flatMap(s => s.tabs).find(t => t.id === self.tab);
   const candidates = [];
@@ -385,19 +486,20 @@ function collectEnsureCandidates(c, state, self, targetKind, dir, receiptBlock) 
     const paneInfo = view.panes.find(p => p.pane === item.id);
     if (!paneInfo || paneInfo.hibernated || paneInfo.followed || paneInfo.exited != null) continue;
     let found = null;
-    try { found = identify(c, state, self, item.id, dir); } catch { found = null; }
+    try { found = await identify(c, state, self, item.id, dir); } catch { found = null; }
     if (found && found.kind === targetKind) {
       candidates.push(found);
       seenBlocks.add(item.id);
       continue;
     }
     const ompMeta = targetKind === 'omp' ? ompJournal(paneInfo.omp_session_file) : null;
-    if (ompMeta || isLaunching(paneInfo, targetKind, homedir()) || item.id === receiptBlock) {
+    const ompAgent = targetKind === 'omp' && paneInfo.agent_kind === 'omp';
+    if (ompMeta || ompAgent || isLaunching(paneInfo, targetKind, homedir()) || item.id === receiptBlock) {
       candidates.push({
         kind: targetKind,
         block: item.id,
-        starting: !ompMeta,
-        busy: Boolean(ompMeta),
+        starting: !ompMeta && !ompAgent,
+        busy: Boolean(ompMeta || ompAgent),
         journal: ompMeta?.journal ?? null,
         journalReady: Boolean(ompMeta?.journalReady),
         id: null,
@@ -450,7 +552,7 @@ export async function run(args) {
     const peers = [];
     for (const item of tab?.blocks ?? []) {
       if (!item.live || item.hibernated || item.exited != null || item.id === Number(self.pane)) continue;
-      const target = identify(c, state, self, item.id, dir);
+      const target = await identify(c, state, self, item.id, dir);
       if (target) peers.push(target);
     }
     if (!peers.length) return { peers: [] };
@@ -503,7 +605,7 @@ export async function run(args) {
       }
       const curConn = connect();
       const curState = curConn.readState();
-      const candidates = collectEnsureCandidates(curConn, curState, self, spec.kind, dir, receiptBlock);
+      const candidates = await collectEnsureCandidates(curConn, curState, self, spec.kind, dir, receiptBlock);
       const decision = planEnsure(candidates, ensureOpts.forceNew);
 
       if (decision === 'ambiguous') {
@@ -530,14 +632,15 @@ export async function run(args) {
         let live = existing;
         let agents = await queryAgents(query, self);
         let agent = agents[existing.block];
-        if (!live.id || (!agent && live.starting)) {
+        const canBindShortly = Boolean(live.starting || !agent || (!live.id && (spec.kind === 'agy' || live.sessionIdArg)));
+        if (!live.id && canBindShortly) {
           const deadline = Date.now() + ensureReuseWaitMs;
           while (Date.now() < deadline) {
             await sleep(250);
             const nextConn = connect();
             const nextState = nextConn.readState();
             let refreshed = null;
-            try { refreshed = identify(nextConn, nextState, self, existing.block, dir); } catch { refreshed = null; }
+            try { refreshed = await identify(nextConn, nextState, self, existing.block, dir); } catch { refreshed = null; }
             agents = await queryAgents(query, self);
             agent = agents[existing.block];
             if (refreshed && refreshed.kind === spec.kind) {
@@ -560,6 +663,7 @@ export async function run(args) {
         };
       }
 
+      const sessionId = spec.kind === 'omp' ? randomUUID() : undefined;
       const splitResult = await exchange(query, self, null, null, {
         action: 'ensure_split',
         targetKind: spec.kind,
@@ -567,11 +671,12 @@ export async function run(args) {
         model: spec.model,
         thinking: spec.thinking,
         allowHome: spec.allowHome,
+        ...(sessionId ? { sessionId } : {}),
       });
       const block = splitResult?.block;
       check(Number.isSafeInteger(block) && block > 0 && block !== Number(self.pane), 'Tern ensure_split did not return a valid block');
       const expires = Date.now() + ttl;
-      save(receiptPath, { block, kind: spec.kind, expectedModel: spec.expectedModel, created: Date.now(), expires });
+      save(receiptPath, { block, kind: spec.kind, expectedModel: spec.expectedModel, ...(sessionId ? { sessionId } : {}), created: Date.now(), expires });
       save(blockModelPath(dir, c.manifest, block), { expectedModel: spec.expectedModel, expires });
 
       let live = null;
@@ -587,7 +692,7 @@ export async function run(args) {
           throw new Error('Spawned peer exited before becoming ready');
         }
         let refreshed = null;
-        try { refreshed = identify(nextConn, nextConn.readState(), self, block, dir); } catch { refreshed = null; }
+        try { refreshed = await identify(nextConn, nextConn.readState(), self, block, dir); } catch { refreshed = null; }
         const agents = await queryAgents(query, self);
         agent = agents[block] ?? null;
         if (refreshed && refreshed.kind === spec.kind) {
@@ -626,11 +731,11 @@ export async function run(args) {
 
   check(/^\d+-[a-f0-9]{20}$/.test(arg), usage);
   const block = Number(arg.split('-')[0]);
-  const target = identify(c, state, self, block, dir);
+  const target = await identify(c, state, self, block, dir);
   check(target && ref(target) === arg, 'Stale or foreign peer reference');
-  function confirm() {
+  async function confirm() {
     const current = connect();
-    const live = identify(current, current.readState(), self, block, dir);
+    const live = await identify(current, current.readState(), self, block, dir);
     check(live && ref(live) === arg, 'Peer changed during operation');
   }
   const rpc = payload => exchange(query, self, block, target, { ...payload, kind: target.kind });
@@ -653,7 +758,7 @@ export async function run(args) {
     const limit = Number(option ?? 6);
     check(Number.isInteger(limit) && limit >= 1 && limit <= 20, usage);
     const { messages } = await rpc({ action: 'read', limit });
-    confirm();
+    await confirm();
     return { messages: safeHistory(messages, target.kind) };
   }
   check(/^[A-Za-z0-9_-]{8,64}$/.test(option ?? ''), 'Supply a unique request ID (8–64 letters, digits, _ or -)');
@@ -697,7 +802,7 @@ export async function run(args) {
       'AGY has not settled; use wait, not ask');
   }
   check(!unsafe(result.answer) && Buffer.byteLength(result.answer) <= 65536, 'Unsafe or oversized peer reply');
-  confirm();
+  await confirm();
   release(dir, target, receipt.digest);
   return { request: option, ...result };
 }

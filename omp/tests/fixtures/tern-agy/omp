@@ -1,14 +1,17 @@
 #!/usr/bin/node
 if (process.env.OMP_TEST_PEER !== 'offline') process.exit(71);
-const marker = process.argv[2];
+const argv = process.argv.slice(2);
+const marker = argv[0];
 process.title = 'omp';
-if (marker === 'tsp-peer' || marker?.startsWith('--model=')) {
+const isFlagLaunch = argv.some(a => a.startsWith('--model=') || a.startsWith('--session-id='));
+if (marker === 'tsp-peer' || isFlagLaunch) {
   // Minimal native composer and transcript, using the Tern TSP wire contract.
   process.stdin.setRawMode(true);
   const { appendFileSync, mkdirSync, writeFileSync } = require('node:fs');
   const { randomUUID } = require('node:crypto');
-  const cold = marker?.startsWith('--model=');
-  const sid = cold ? randomUUID() : '12345678-1111-2222-3333-444444444444';
+  const cold = isFlagLaunch;
+  const sidArg = argv.find(a => a.startsWith('--session-id='))?.slice('--session-id='.length);
+  const sid = cold ? (sidArg || randomUUID()) : '12345678-1111-2222-3333-444444444444';
   const sessDir = `${process.env.HOME}/.omp/agent/sessions`;
   mkdirSync(sessDir, { recursive: true });
   const journal = `${sessDir}/${cold ? 'cold' : 'test'}_${sid}.jsonl`;

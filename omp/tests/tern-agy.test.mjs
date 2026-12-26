@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openPeer, peerCommand } from '../extensions/agy/index.js';
 import {
-  acquireEnsureReservation, contextData, extractSessionId, ompJournal, pair,
+  acquireEnsureReservation, contextData, extractSessionId, extractSessionIdArg, lookupOmpBridgeSessionFile, ompJournal, pair,
   parseEnsureArgs, planEnsure, releaseEnsureReservation, reserve, resolveEnsureProfile, safeHistory,
 } from '../skills/tern-agy/scripts/api.mjs';
 import { afterFlush, hash, journalWindow, verifiedTurn } from '../skills/tern-agy/scripts/turn.mjs';
 import {
   ancestors, binding, decodeState, finalReply, isLaunching, launchInfo, locate,
-  marker, nextTurn, observe, planOpen, procIdentity, procStat, sameTab, validatePeer,
+  marker, nextTurn, observe, planOpen, procIdentity, procStat, resolveOmpForeground, sameTab, validatePeer,
 } from '../skills/tern-agy/scripts/peer.js';
 
 const session = 'cccccccc-1111-2222-3333-444444444444';
@@ -464,4 +465,95 @@ test('peer ensure: concurrent reservation lock prevents duplicates, stale lock r
   assert.equal(isLaunching({ program: '/opt/omp-runtime', args: [] }, 'omp'), true);
   assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'tern acp agy --model gemini-4-neon --effort high'] }, 'agy'), true);
   assert.equal(isLaunching({ program: '/usr/bin/fish', args: ['-l', '-c', 'git status'] }, 'omp'), false);
+});
+
+test('resolveOmpForeground: resolves fish -c omp direct child when agent_kind is omp', () => {
+  const stats = new Map([
+    [409973, { parent: 10027, started: '100', comm: 'fish' }],
+    [409979, { parent: 409973, started: '200', comm: 'omp' }],
+    [409980, { parent: 409973, started: '201', comm: 'git' }],
+    [500001, { parent: 500000, started: '300', comm: 'omp-client' }],
+    [500002, { parent: 500000, started: '301', comm: 'omp-runtime' }],
+  ]);
+  const statFor = pid => {
+    if (!stats.has(pid)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return stats.get(pid);
+  };
+  const listPids = () => [...stats.keys()];
+
+  // Direct omp foreground resolves without scanning /proc
+  let scanned = false;
+  assert.deepEqual(
+    resolveOmpForeground({ pid: 409979, name: 'omp' }, { agent_kind: 'omp' }, { statFor, listPids: () => { scanned = true; return []; } }),
+    { pid: 409979, started: '200' },
+  );
+  assert.equal(scanned, false);
+
+  // fish wrapper with agent_kind === 'omp' resolves unique direct omp child
+  assert.deepEqual(
+    resolveOmpForeground({ pid: 409973, name: 'fish' }, { agent_kind: 'omp' }, { statFor, listPids }),
+    { pid: 409979, started: '200' },
+  );
+
+  // Without agent_kind === 'omp', a plain fish shell is NOT treated as OMP
+  assert.equal(resolveOmpForeground({ pid: 409973, name: 'fish' }, { agent_kind: null }, { statFor, listPids }), null);
+
+  // Ambiguous (>1 direct omp children under same shell) fails closed
+  assert.equal(resolveOmpForeground({ pid: 500000, name: 'bash' }, { agent_kind: 'omp' }, { statFor, listPids }), null);
+});
+
+test('extractSessionIdArg + UDS omp-bridge lookup binds cold-start OMP when omp_session_file is null', async t => {
+  const sid = '01a2b1dc-da67-75bd-a41f-b0fc5968a152';
+  assert.equal(extractSessionIdArg(['--session-id=' + sid, '--model=openai-codex/gpt-6.3-astra']), sid);
+  assert.equal(extractSessionIdArg(['--session-id', sid]), sid);
+  assert.equal(extractSessionIdArg(['--session-id=UPPER-NOT-ALLOWED']), null);
+  assert.equal(extractSessionIdArg(['--model=openai-codex/gpt-6.3-astra']), null);
+
+  const dir = sandbox(t);
+  const bridgeDir = join(dir, 'omp-bridge');
+  mkdirSync(bridgeDir, { mode: 0o700 });
+  chmodSync(bridgeDir, 0o700);
+  const sessionsDir = join(dir, '.omp/agent/sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  const coldFile = join(sessionsDir, `2026-12-26T10-45-00-000Z_${sid}.jsonl`);
+
+  const startMockSock = (sockName, result) => new Promise((resolvePromise, reject) => {
+    const sockPath = join(bridgeDir, sockName);
+    const server = createServer(conn => {
+      let buf = '';
+      conn.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        if (!buf.includes('\n')) return;
+        const req = JSON.parse(buf.slice(0, buf.indexOf('\n')));
+        assert.equal(req.method, 'status');
+        conn.end(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
+      });
+    });
+    server.on('error', reject);
+    server.listen(sockPath, () => {
+      t.after(() => server.close());
+      resolvePromise(sockPath);
+    });
+  });
+
+  await startMockSock('omp-32989-aaaa1111.sock', { sessionId: session, sessionFile: join(sessionsDir, `other_${session}.jsonl`) });
+  await startMockSock('omp-32989-bbbb2222.sock', { sessionId: sid, sessionFile: coldFile });
+
+  const info = await lookupOmpBridgeSessionFile(sid, { bridgeDir, home: dir, xdgData: join(dir, '.local/share') });
+  assert.deepEqual(info, { journal: coldFile, journalReady: false });
+
+  // Unmatched UUID returns null
+  assert.equal(await lookupOmpBridgeSessionFile(conversation, { bridgeDir, home: dir, xdgData: join(dir, '.local/share') }), null);
+
+  // Unsafe (group-readable) bridgeDir fails closed
+  chmodSync(bridgeDir, 0o755);
+  assert.equal(await lookupOmpBridgeSessionFile(sid, { bridgeDir, home: dir, xdgData: join(dir, '.local/share') }), null);
+});
+
+test('window.luau ensure_split validates lowercase UUID sessionId and launches exec omp --session-id', () => {
+  const luau = readFileSync(new URL('../skills/tern-agy/bridge/window.luau', import.meta.url), 'utf8');
+  assert.match(luau, /function isLowerUuid\(s\)/);
+  assert.match(luau, /if not isLowerUuid\(r\.sessionId\) then[\s\S]*invalid-session-id/);
+  assert.match(luau, /local parts = \{ 'exec' \}/);
+  assert.match(luau, /table\.insert\(parts, '--session-id=' \.\. r\.sessionId\)/);
 });
