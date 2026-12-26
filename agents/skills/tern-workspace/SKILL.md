@@ -29,6 +29,7 @@ When `$TERN_PANE` is set (`TERM_PROGRAM=tern`), use the native `tern` CLI (`tern
 - **Never auto-open screenshots or images via `tern open`** (neither `--split` nor `--tab`) unless the owner explicitly asks to open them in a Tern split/pane. Instead, include all captured images in the chat reply as clickable markdown `[name.png](file:///abs/path/name.png)` links so clicking any of them opens Tern's built-in lightbox gallery across all images in the message.
 - Always pass absolute paths to `tern open`.
 - Never trust a stale `$TERN_PANE` blindly across shared hosts — verify via `tern inspect --json` when ambiguous.
-- For talking to live OMP sessions (status/wait/queue/steer), use `omp-bridge` (`~/.agents/skills/omp-bridge/SKILL.md`).
-- For spawning AGY from OMP with proof/model checks, use `tern-agy`.
+- For «позови / открой / разбери / поспорь с Астрой или Неоном» in Tern, use the unified `tern-peer` skill (`peer ensure/ask/wait`, `~/.agents/skills/tern-peer/SKILL.md`) — do not hand-craft `tern split` / `tern send` for Astra or Neon peer discussions.
+- For low-level / headless / Kitty OMP session control outside the visible Tern peer workflow, use `omp-bridge` (`~/.agents/skills/omp-bridge/SKILL.md`).
+- For the specialized OMP extension adapter (`spawn_agy`/`talk_agy`), see `tern-agy`.
 - For architecture/spec/change boards, route through `presenting` → `tern-canvas`.
