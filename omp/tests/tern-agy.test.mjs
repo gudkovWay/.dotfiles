@@ -345,6 +345,26 @@ test('cold-start OMP verifiedTurn: single expected session header, agent attribu
   assert.equal(ok.model, 'gpt-6.3-astra');
   assert.equal(ok.verified_model, true);
 
+  // Cold-start with leading metadata record (e.g. title at line 0) before session header at line 1
+  const titleRec = { type: 'title', v: 1, title: 'Fresh OMP session' };
+  const okWithTitle = verifiedTurn(log(titleRec, header, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session, expectedModel: 'openai-codex/gpt-6.3-astra',
+  });
+  assert.equal(okWithTitle.answer, 'Astra cold reply');
+  assert.equal(okWithTitle.model, 'gpt-6.3-astra');
+  assert.equal(okWithTitle.verified_model, true);
+
+  // Leading title still enforces single session header, expectedSessionId, and no session header after messages
+  assert.throws(() => verifiedTurn(log(titleRec, header, header, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+  assert.throws(() => verifiedTurn(log(titleRec, { type: 'session', id: conversation }, userAgent, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+  assert.throws(() => verifiedTurn(log(titleRec, userAgent, header, stopAstra), 'omp', peerDigest, {
+    coldStart: true, cursorOffset: 0, expectedSessionId: session,
+  }), /OMP session replaced/);
+
   // Model drift sets verified_model: false
   const drift = verifiedTurn(log(header, userAgent, stopOther), 'omp', peerDigest, {
     coldStart: true, cursorOffset: 0, expectedSessionId: session, expectedModel: 'openai-codex/gpt-6.3-astra',

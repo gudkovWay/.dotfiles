@@ -108,7 +108,7 @@ function modelMatches(actual, expected, provider) {
 const peerPrefix = /^\[peer:[A-Za-z0-9_-]{8,64}:[a-f0-9]{24}\]\s/;
 
 export function verifiedTurn(log, kind, digest, opts = {}) {
-  let seen = false, terminal, recordIndex = 0, sawSessionHeader = false;
+  let seen = false, terminal, sawSessionHeader = false, sawMessage = false;
   const pending = new Set();
   const allowColdHeader = Boolean(opts?.coldStart && (!opts.cursorOffset || opts.cursorOffset === 0));
   const accept = value => {
@@ -118,7 +118,6 @@ export function verifiedTurn(log, kind, digest, opts = {}) {
   for (const line of log.split('\n')) {
     if (!line) continue;
     const row = JSON.parse(line);
-    const idx = recordIndex++;
     if (kind === 'agy') {
       if (row.type === 'USER_INPUT') {
         check(row.source === 'USER_EXPLICIT', 'Unexpected AGY request source');
@@ -132,12 +131,13 @@ export function verifiedTurn(log, kind, digest, opts = {}) {
       continue;
     }
     if (row.type === 'session') {
-      check(allowColdHeader && idx === 0 && !sawSessionHeader, 'OMP session replaced');
+      check(allowColdHeader && !sawMessage && !sawSessionHeader, 'OMP session replaced');
       if (opts?.expectedSessionId) check(row.id === opts.expectedSessionId, 'OMP session replaced');
       sawSessionHeader = true;
       continue;
     }
     if (row.type !== 'message') continue;
+    sawMessage = true;
     const m = row.message;
     if (m.role === 'user') {
       const content = text(m).trim();
