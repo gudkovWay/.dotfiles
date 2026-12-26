@@ -35,8 +35,14 @@ test "$TMP/h/.agents/skills/tern-peer/SKILL.md" -ef "$TMP/h/.gemini/config/skill
 test "$TMP/h/.agents/skills/tern-android-deploy/SKILL.md" -ef "$REPO/agents/skills/tern-android-deploy/SKILL.md"
 test "$TMP/h/.agents/skills/tern-android-deploy/SKILL.md" -ef "$TMP/h/.gemini/config/skills/tern-android-deploy/SKILL.md"
 test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$REPO/agents/skills/ui-craft/SKILL.md"
+for ref in contexts.md foundations.md web.md native.md redesign-and-recovery.md concept-packs.md knowledge.md; do
+  test "$TMP/h/.agents/skills/ui-craft/references/$ref" -ef "$REPO/agents/skills/ui-craft/references/$ref"
+done
 test -x "$TMP/h/.agents/skills/ui-craft/scripts/refero-query.py"
 test "$TMP/h/.agents/skills/ui-craft/scripts/refero-query.py" -ef "$REPO/agents/skills/ui-craft/scripts/refero-query.py"
+test -x "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py"
+test "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py" -ef "$REPO/agents/skills/ui-craft/scripts/build-design-index.py"
+test "$agent/rules/frontend-design-flow.md" -ef "$REPO/omp/rules/frontend-design-flow.md"
 test "$agent/tests/tern-agy.native.test.mjs" -ef "$REPO/omp/tests/tern-agy.native.test.mjs"
 test "$(cat "$TMP/config/tern/plugins/omp-agy-peer.path")/window.luau" -ef "$REPO/omp/skills/tern-agy/bridge/window.luau"
 for cmd in peer peer.list peer.read peer.ask peer.wait peer.context; do
