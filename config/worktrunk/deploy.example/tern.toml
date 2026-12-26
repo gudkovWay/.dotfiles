@@ -16,5 +16,7 @@ install = [
 health = [
   "test -x \"$HOME/.local/opt/tern-fork/tern\"",
 ]
+activation = "manual"
+activation_hint = "Restart running Tern sessions to activate the newly installed binary at ~/.local/opt/tern-fork/tern"
 symlinks = ["~/.local/bin/tern"]
 rollback_hint = "git -C \"$WT_DEPLOY_ROOT\" checkout \"$WT_PREV_SHA\" && wt -C \"$WT_DEPLOY_ROOT\" ship --deploy-only"

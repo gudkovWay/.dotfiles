@@ -26,10 +26,20 @@
 | `--no-verify` | Skip `[ship].verify` commands |
 | `--no-squash` | Skip Stage 2b automatic single-topic `history-hygiene` squash on `bloat` |
 | `--no-deploy` | Skip Stage 4 live deploy hook |
+| `--allow-contract-change` | Explicitly allow candidate branch changes to `.wt-ship.toml`, install scripts, or hooks (fail-closed by default) |
 | `--no-cleanup` | Skip Stage 5 automatic worktree cleanup |
 | `--deploy-only` | Run Stage 4 deploy + drift check directly on clean `primary@default` |
 | `--doctor` | Read-only drift scan across personal repos, user systemd units, `~/.local/bin`, and `/proc` |
 | `--json` | Emit structured JSON output |
+
+## Manifest Trust Boundary & Honest Activation Semantics
+
+1. **Host manifest precedence:** `~/.config/worktrunk/deploy/<repo>.toml` takes strict precedence over candidate `<worktree>/.wt-ship.toml` for mandatory `[ship]` controls (`verify`, `public_audit`, `public_audit_cmd`, `default_branch`) and all `[deploy]` phases (`build`, `install`, `reload`, `health`, `activation_check`). A candidate `.wt-ship.toml` may only **append** extra `verify` commands; it can never remove mandatory host `verify` commands or override host `[deploy]`/`health`.
+2. **Contract-change gate (fail-closed, exit `2`):** If a candidate branch modifies `.wt-ship.toml`, install scripts (`install.*`, `deploy.*`, `bootstrap.*`), hooks (`hooks/`, `.githooks/`, `.husky/`), Worktrunk scripts under `config/worktrunk/`, or manifest-referenced scripts relative to `default_branch`, `personal-ship` refuses with exit `2` unless `--allow-contract-change` is explicitly passed.
+3. **Distinct `installed` vs `activated` status:** `[deploy]` reports `installed`, `activated`, and `activation_status` (`activated` | `activation_pending`).
+   - `activation = "manual"` (e.g. Tern binary replacement while running inside Tern) installs + validates `health` and reports `status = "activation_pending"` (`installed = true`, `activated = false`) with `activation_hint`.
+   - `reload_policy = "pending_on_failure"` (default) records non-zero `reload` exit codes honestly as `status = "activation_pending"` (`installed = true`, `activated = false`) instead of masking failures with `|| true`; `reload_policy = "strict"` fails with exit `1`.
+   - `health` failures always abort with exit `1`.
 
 ## `--doctor` Structured Findings (`WT-*` Codes)
 

@@ -14,8 +14,10 @@ install = [
 ]
 reload = [
   "systemctl --user daemon-reload",
-  "hyprctl reload >/dev/null 2>&1 || true",
+  "hyprctl reload",
 ]
+reload_policy = "pending_on_failure"
+activation_hint = "Run `systemctl --user daemon-reload` and `hyprctl reload` inside an active Hyprland session if activation is pending"
 health = [
   "python3 -c 'import pathlib, tomllib; tomllib.loads((pathlib.Path.home()/\".config/worktrunk/config.toml\").read_text())'",
 ]

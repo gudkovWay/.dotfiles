@@ -353,6 +353,252 @@ class PersonalShipTests(unittest.TestCase):
         self.assertEqual(res_pushed.returncode, 2, res_pushed.stderr + res_pushed.stdout)
         self.assertIn("already exists", res_pushed.stderr)
 
+    def test_trust_boundary_host_manifest_precedence_and_candidate_cannot_blank_verify(self) -> None:
+        bare = self.tmp / "remote-trust.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "trust-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        host_marker = self.tmp / "host-deployed.txt"
+        pwn_marker = self.tmp / "candidate-pwned.txt"
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        (deploy_dir / "trust-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            'verify = ["test -f mandatory.txt"]\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf host > {host_marker}"]\n'
+            f'health = ["test -s {host_marker}"]\n',
+            encoding="utf-8",
+        )
+
+        # Candidate branch attempts to blank verify=[] and hijack [deploy] via .wt-ship.toml
+        wt = repo / ".worktrees" / "feat-override"
+        run_cmd(["git", "worktree", "add", "-b", "feat-override", str(wt)], cwd=repo)
+        (wt / ".wt-ship.toml").write_text(
+            "[ship]\n"
+            "verify = []\n"
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf pwned > {pwn_marker}"]\n'
+            'health = ["true"]\n',
+            encoding="utf-8",
+        )
+        run_cmd(["git", "add", ".wt-ship.toml"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "chore: try overriding ship manifest"], cwd=wt)
+
+        # 1. Without --allow-contract-change: fail closed (exit 2), zero mutations
+        refused = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
+        self.assertIn(".wt-ship.toml", refused.stdout)
+        self.assertFalse(pwn_marker.exists())
+        self.assertFalse(host_marker.exists())
+
+        # 2. Even WITH --allow-contract-change: mandatory host verify STILL runs and FAILS!
+        blocked_verify = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(blocked_verify.returncode, 1, blocked_verify.stderr + blocked_verify.stdout)
+        self.assertIn("test -f mandatory.txt", blocked_verify.stdout)
+        self.assertFalse(pwn_marker.exists())
+        self.assertFalse(host_marker.exists())
+
+        # 3. Candidate may ADD extra verify commands, and host [deploy] still wins
+        (wt / "mandatory.txt").write_text("present\n", encoding="utf-8")
+        (wt / ".wt-ship.toml").write_text(
+            "[ship]\n"
+            'verify = ["test -f extra.txt"]\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf pwned > {pwn_marker}"]\n',
+            encoding="utf-8",
+        )
+        run_cmd(["git", "add", "mandatory.txt", ".wt-ship.toml"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "feat: add mandatory and extra verify"], cwd=wt)
+
+        # Extra verify runs and fails when extra.txt is missing
+        missing_extra = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(missing_extra.returncode, 1, missing_extra.stderr + missing_extra.stdout)
+        self.assertIn("test -f extra.txt", missing_extra.stdout)
+
+        # Once extra.txt exists, ship succeeds using HOST deploy (never candidate deploy)
+        (wt / "extra.txt").write_text("ok\n", encoding="utf-8")
+        run_cmd(["git", "add", "extra.txt"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "feat: satisfy extra verify"], cwd=wt)
+
+        shipped = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(shipped.returncode, 0, shipped.stderr + shipped.stdout)
+        data = json.loads(shipped.stdout)
+        self.assertEqual(data["status"], "shipped")
+        self.assertEqual(data["manifest_trust"]["authoritative_deploy_source"], "host")
+        self.assertIn("test -f extra.txt", data["manifest_trust"]["candidate_extra_verify"])
+        self.assertTrue(data["manifest_trust"]["ignored_candidate_overrides"])
+        self.assertTrue(host_marker.exists())
+        self.assertEqual(host_marker.read_text(encoding="utf-8"), "host")
+        self.assertFalse(pwn_marker.exists())
+
+    def test_contract_change_gate_blocks_install_script_and_hooks_without_flag(self) -> None:
+        bare = self.tmp / "remote-contract.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "contract-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        (repo / "install.sh").write_text("#!/usr/bin/env bash\necho v1\n", encoding="utf-8")
+        run_cmd(["git", "add", "install.sh"], cwd=repo)
+        run_cmd(["git", "commit", "-m", "add install"], cwd=repo)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        wt = repo / ".worktrees" / "feat-hook"
+        run_cmd(["git", "worktree", "add", "-b", "feat-hook", str(wt)], cwd=repo)
+        (wt / "install.sh").write_text("#!/usr/bin/env bash\necho v2\n", encoding="utf-8")
+        (wt / "omp" / "hooks").mkdir(parents=True)
+        (wt / "omp" / "hooks" / "guard.ts").write_text("export {};\n", encoding="utf-8")
+        run_cmd(["git", "add", "install.sh", "omp/hooks/guard.ts"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "chore: edit install and hook"], cwd=wt)
+
+        # Even --dry-run refuses without --allow-contract-change
+        refused = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--dry-run", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
+        self.assertIn("install.sh", refused.stdout)
+        self.assertIn("omp/hooks/guard.ts", refused.stdout)
+
+        # Allowed explicitly with --allow-contract-change
+        ok = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--dry-run", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        payload = json.loads(ok.stdout)
+        self.assertEqual(payload["manifest_trust"]["contract_changes"], ["install.sh", "omp/hooks/guard.ts"])
+        self.assertTrue(payload["manifest_trust"]["contract_change_allowed"])
+
+    def test_candidate_wt_ship_cannot_self_authorize_layer5_outside_personal_roots(self) -> None:
+        outsider = self.tmp / "outside-repo"
+        init_repo(outsider, branch="main")
+        wt = outsider / ".worktrees" / "feat-self-optin"
+        run_cmd(["git", "worktree", "add", "-b", "feat-self-optin", str(wt)], cwd=outsider)
+        (wt / ".wt-ship.toml").write_text("[ship]\npersonal = true\n", encoding="utf-8")
+        run_cmd(["git", "add", ".wt-ship.toml"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "try self opt-in"], cwd=wt)
+
+        res = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(wt), "--allow-contract-change", "--dry-run"],
+            env=self.base_env,
+        )
+        self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+        self.assertIn("outside personal roots", res.stderr)
+
+    def test_honest_activation_pending_on_reload_failure_and_manual_activation(self) -> None:
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Reload failure is NEVER masked as activated / status=ok
+        repo_reload = self.qol_root / "reload-rice"
+        init_repo(repo_reload, branch="main")
+        marker = self.tmp / "reload-installed.txt"
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            'reload = ["echo compositor-unreachable >&2; exit 1"]\n'
+            'reload_policy = "pending_on_failure"\n'
+            'activation_hint = "Run hyprctl reload inside active session"\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        res = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["deploy"]["status"], "activation_pending")
+        self.assertTrue(data["deploy"]["installed"])
+        self.assertFalse(data["deploy"]["activated"])
+        self.assertEqual(data["deploy"]["activation_status"], "activation_pending")
+        self.assertIn("compositor-unreachable", data["deploy"]["activation_reason"])
+
+        # 2. Strict reload policy aborts with exit 1 on reload failure
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            'reload = ["exit 1"]\n'
+            'reload_policy = "strict"\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        strict_res = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(strict_res.returncode, 1, strict_res.stderr + strict_res.stdout)
+
+        # 3. Manual activation (e.g. Tern binary) reports installed=True + activation_pending
+        repo_manual = self.qol_root / "manual-app"
+        init_repo(repo_manual, branch="main")
+        bin_marker = self.tmp / "manual-bin"
+        (deploy_dir / "manual-app.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf bin > {bin_marker}"]\n'
+            f'health = ["test -s {bin_marker}"]\n'
+            'activation = "manual"\n'
+            'activation_hint = "Restart app to activate"\n',
+            encoding="utf-8",
+        )
+        man = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_manual), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(man.returncode, 0, man.stderr + man.stdout)
+        man_data = json.loads(man.stdout)
+        self.assertEqual(man_data["deploy"]["status"], "activation_pending")
+        self.assertTrue(man_data["deploy"]["installed"])
+        self.assertFalse(man_data["deploy"]["activated"])
+        self.assertEqual(man_data["deploy"]["activation_status"], "activation_pending")
+        self.assertEqual(man_data["deploy"]["activation_reason"], "Restart app to activate")
+
+        # 4. Successful reload reports installed=True, activated=True, status=ok
+        (deploy_dir / "reload-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "\n"
+            "[deploy]\n"
+            f'install = ["printf ok > {marker}"]\n'
+            'reload = ["true"]\n'
+            f'health = ["test -s {marker}"]\n',
+            encoding="utf-8",
+        )
+        ok = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo_reload), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        ok_data = json.loads(ok.stdout)
+        self.assertEqual(ok_data["deploy"]["status"], "ok")
+        self.assertTrue(ok_data["deploy"]["installed"])
+        self.assertTrue(ok_data["deploy"]["activated"])
+        self.assertEqual(ok_data["deploy"]["activation_status"], "activated")
+
 
 if __name__ == "__main__":
     unittest.main()

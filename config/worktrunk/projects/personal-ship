@@ -299,27 +299,251 @@ def deploy_manifest_dir() -> Path:
     return base / "worktrunk" / "deploy"
 
 
-def find_manifest(worktree: Path, primary: Path) -> tuple[Path | None, dict[str, Any]]:
-    candidates: list[Path] = [
-        worktree / ".wt-ship.toml",
-        primary / ".wt-ship.toml",
-    ]
+def _load_toml_manifest(path: Path) -> dict[str, Any]:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ShipError(f"Invalid TOML in deploy manifest {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ShipError(f"Manifest {path} must be a TOML table")
+    return data
+
+
+def _as_str_list(val: Any, field: str) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [val]
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return list(val)
+    raise ShipError(f"{field} must be a string or list of strings")
+
+
+def find_host_manifest(primary: Path) -> Path | None:
     repo_name = primary.name.lstrip(".")
     d_dir = deploy_manifest_dir()
-    candidates.append(d_dir / f"{primary.name}.toml")
+    candidates = [d_dir / f"{primary.name}.toml"]
     if repo_name != primary.name:
         candidates.append(d_dir / f"{repo_name}.toml")
-
     for cand in candidates:
         if cand.is_file():
-            try:
-                data = tomllib.loads(cand.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise ShipError(f"Invalid TOML in deploy manifest {cand}: {exc}") from exc
-            if not isinstance(data, dict):
-                raise ShipError(f"Manifest {cand} must be a TOML table")
-            return cand, data
-    return None, {}
+            return cand
+    return None
+
+
+def resolve_manifests(
+    worktree: Path,
+    primary: Path,
+    *,
+    allow_contract_change: bool = False,
+) -> dict[str, Any]:
+    """Load and merge manifests with fail-closed trust precedence.
+
+    Trust order (highest -> lowest):
+      1. Trusted host manifest: ~/.config/worktrunk/deploy/<repo>.toml
+      2. Already-landed primary manifest: <primary>/.wt-ship.toml
+      3. Candidate worktree manifest: <worktree>/.wt-ship.toml
+
+    When a trusted host manifest exists, it ALWAYS takes precedence for mandatory
+    [ship] controls (verify, public_audit, public_audit_cmd, default_branch) and
+    all [deploy] phases (build, install, reload, health, activation). A candidate
+    worktree/.wt-ship.toml may ONLY add extra verify commands and can never strip
+    mandatory host verify commands or override host deploy/health contracts.
+    """
+    host_path = find_host_manifest(primary)
+    primary_path = primary / ".wt-ship.toml" if (primary / ".wt-ship.toml").is_file() else None
+    same_tree = canonical_target(worktree) == canonical_target(primary)
+    candidate_path = (
+        worktree / ".wt-ship.toml"
+        if (not same_tree and (worktree / ".wt-ship.toml").is_file())
+        else None
+    )
+
+    host_data = _load_toml_manifest(host_path) if host_path else {}
+    primary_data = _load_toml_manifest(primary_path) if primary_path else {}
+    candidate_data = _load_toml_manifest(candidate_path) if candidate_path else {}
+
+    ignored_overrides: list[str] = []
+    candidate_extra_verify: list[str] = []
+
+    if host_path is not None:
+        host_ship = host_data.get("ship") if isinstance(host_data.get("ship"), dict) else {}
+        host_deploy = host_data.get("deploy") if isinstance(host_data.get("deploy"), dict) else {}
+        merged_ship: dict[str, Any] = dict(host_ship)
+        mandatory_verify = _as_str_list(host_ship.get("verify"), "[ship].verify")
+        combined_verify = list(mandatory_verify)
+
+        if primary_data:
+            p_ship = primary_data.get("ship") if isinstance(primary_data.get("ship"), dict) else {}
+            for cmd in _as_str_list(p_ship.get("verify"), "primary [ship].verify"):
+                if cmd not in combined_verify:
+                    combined_verify.append(cmd)
+
+        if candidate_data:
+            c_ship = candidate_data.get("ship") if isinstance(candidate_data.get("ship"), dict) else {}
+            c_deploy = candidate_data.get("deploy") if isinstance(candidate_data.get("deploy"), dict) else {}
+            if "verify" in c_ship:
+                c_verify = _as_str_list(c_ship.get("verify"), "candidate [ship].verify")
+                missing_mandatory = [cmd for cmd in mandatory_verify if cmd not in c_verify]
+                if missing_mandatory:
+                    ignored_overrides.append(
+                        "ship.verify (candidate cannot remove mandatory host verify commands)"
+                    )
+                for cmd in c_verify:
+                    if cmd not in combined_verify:
+                        combined_verify.append(cmd)
+                        candidate_extra_verify.append(cmd)
+            if (
+                "public_audit" in c_ship
+                and host_ship.get("public_audit") is True
+                and c_ship.get("public_audit") is not True
+            ):
+                ignored_overrides.append(
+                    "ship.public_audit (candidate cannot disable host public_audit)"
+                )
+            if (
+                "public_audit_cmd" in c_ship
+                and host_ship.get("public_audit_cmd")
+                and c_ship.get("public_audit_cmd") != host_ship.get("public_audit_cmd")
+            ):
+                ignored_overrides.append(
+                    "ship.public_audit_cmd (candidate cannot override host public_audit_cmd)"
+                )
+            if (
+                "default_branch" in c_ship
+                and host_ship.get("default_branch")
+                and c_ship.get("default_branch") != host_ship.get("default_branch")
+            ):
+                ignored_overrides.append(
+                    "ship.default_branch (candidate cannot override host default_branch)"
+                )
+            for key in sorted(c_deploy):
+                ignored_overrides.append(
+                    f"deploy.{key} (candidate cannot override host deploy contract)"
+                )
+
+        if combined_verify:
+            merged_ship["verify"] = combined_verify
+
+        effective: dict[str, Any] = {}
+        if merged_ship:
+            effective["ship"] = merged_ship
+        if host_deploy:
+            effective["deploy"] = dict(host_deploy)
+        trusted_path: Path | None = host_path
+        trusted_manifest: dict[str, Any] = host_data
+        effective_path: Path | None = host_path
+        deploy_source: str | None = "host" if host_deploy else None
+    elif primary_path is not None:
+        trusted_path = primary_path
+        trusted_manifest = primary_data
+        if candidate_path is not None and candidate_data != primary_data and allow_contract_change:
+            effective = candidate_data
+            effective_path = candidate_path
+            deploy_source = "candidate" if isinstance(candidate_data.get("deploy"), dict) and candidate_data.get("deploy") else None
+        else:
+            effective = primary_data
+            effective_path = primary_path
+            deploy_source = "primary" if isinstance(primary_data.get("deploy"), dict) and primary_data.get("deploy") else None
+    elif candidate_path is not None:
+        trusted_path = None
+        trusted_manifest = {}
+        if allow_contract_change:
+            effective = candidate_data
+            effective_path = candidate_path
+            deploy_source = "candidate" if isinstance(candidate_data.get("deploy"), dict) and candidate_data.get("deploy") else None
+        else:
+            effective = {}
+            effective_path = None
+            deploy_source = None
+    else:
+        trusted_path = None
+        trusted_manifest = {}
+        effective = {}
+        effective_path = None
+        deploy_source = None
+
+    return {
+        "manifest_path": effective_path,
+        "manifest": effective,
+        "trusted_manifest_path": trusted_path,
+        "trusted_manifest": trusted_manifest,
+        "host_manifest": str(host_path) if host_path else None,
+        "primary_manifest": str(primary_path) if primary_path else None,
+        "candidate_manifest": str(candidate_path) if candidate_path else None,
+        "authoritative_deploy_source": deploy_source,
+        "candidate_extra_verify": candidate_extra_verify,
+        "ignored_candidate_overrides": ignored_overrides,
+    }
+
+
+def _manifest_referenced_relpaths(manifest: dict[str, Any]) -> set[str]:
+    refs: set[str] = set()
+    cmds: list[str] = []
+    ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
+    deploy_cfg = manifest.get("deploy") if isinstance(manifest.get("deploy"), dict) else {}
+    for key in ("verify",):
+        val = ship_cfg.get(key)
+        if isinstance(val, str):
+            cmds.append(val)
+        elif isinstance(val, list):
+            cmds.extend(str(x) for x in val)
+    if isinstance(ship_cfg.get("public_audit_cmd"), str):
+        cmds.append(ship_cfg["public_audit_cmd"])
+    for key in ("build", "install", "reload", "health", "activation_check"):
+        val = deploy_cfg.get(key)
+        if isinstance(val, str):
+            cmds.append(val)
+        elif isinstance(val, list):
+            cmds.extend(str(x) for x in val)
+    token_re = re.compile(r"""(?:^|[\s"'=])(\.?/?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)""")
+    for cmd in cmds:
+        for m in token_re.finditer(cmd):
+            tok = m.group(1).lstrip("./")
+            if "/" in tok or tok.endswith((".sh", ".py", ".mjs", ".js", ".toml")):
+                refs.add(tok)
+    return refs
+
+
+def detect_contract_changes(
+    worktree: Path,
+    base_ref: str,
+    manifest: dict[str, Any],
+) -> list[str]:
+    """Detect candidate branch changes to .wt-ship.toml, install scripts, hooks, or ship contracts."""
+    res = run(
+        ["git", "-C", str(worktree), "diff", "--name-only", f"{base_ref}...HEAD"],
+        check=False,
+    )
+    if res.returncode != 0:
+        res = run(
+            ["git", "-C", str(worktree), "diff", "--name-only", base_ref, "HEAD"],
+            check=False,
+        )
+    if res.returncode != 0:
+        return []
+
+    referenced = _manifest_referenced_relpaths(manifest)
+    matched: set[str] = set()
+    for raw in res.stdout.splitlines():
+        rel = raw.strip().replace("\\", "/")
+        if not rel:
+            continue
+        parts = rel.split("/")
+        base = parts[-1]
+        if (
+            base == ".wt-ship.toml"
+            or re.match(r"^(install|deploy|bootstrap)\.[^/]+$", base)
+            or any(seg in {"hooks", ".githooks", ".husky"} for seg in parts[:-1])
+            or (
+                rel.startswith("config/worktrunk/")
+                and not rel.startswith("config/worktrunk/projects/tests/")
+                and not rel.endswith(".md")
+            )
+            or rel in referenced
+        ):
+            matched.add(rel)
+    return sorted(matched)
 
 
 def assert_not_work_repo(
@@ -507,7 +731,29 @@ def run_deploy_stage(
 ) -> dict[str, Any]:
     deploy_cfg = manifest.get("deploy") if isinstance(manifest.get("deploy"), dict) else {}
     if not deploy_cfg:
-        return {"status": "skipped", "reason": "no [deploy] section in manifest"}
+        return {
+            "status": "skipped",
+            "installed": False,
+            "activated": False,
+            "activation_status": "skipped",
+            "reason": "no [deploy] section in manifest",
+        }
+
+    activation_mode = str(deploy_cfg.get("activation", "auto")).strip() or "auto"
+    if activation_mode not in {"auto", "manual"}:
+        raise ShipError(f"[deploy].activation must be 'auto' or 'manual', got {activation_mode!r}")
+
+    reload_policy = str(deploy_cfg.get("reload_policy", "pending_on_failure")).strip() or "pending_on_failure"
+    if reload_policy not in {"pending_on_failure", "strict"}:
+        raise ShipError(
+            f"[deploy].reload_policy must be 'pending_on_failure' or 'strict', got {reload_policy!r}"
+        )
+
+    activation_hint = (
+        str(deploy_cfg["activation_hint"]).strip()
+        if isinstance(deploy_cfg.get("activation_hint"), str) and deploy_cfg["activation_hint"].strip()
+        else None
+    )
 
     env = os.environ.copy()
     env["WT_DEPLOY_ROOT"] = str(primary)
@@ -516,31 +762,43 @@ def run_deploy_stage(
     env["WT_PREV_SHA"] = prev_sha
 
     steps: list[dict[str, Any]] = []
-    for phase in ("build", "install", "reload", "health"):
-        cmds = deploy_cfg.get(phase, [])
-        if isinstance(cmds, str):
-            cmds = [cmds]
-        if not isinstance(cmds, list):
-            raise ShipError(f"[deploy].{phase} must be a string or list of strings")
+    activation_issues: list[str] = []
+    rollback = deploy_cfg.get(
+        "rollback_hint",
+        f"git -C {primary} checkout {prev_sha[:9]}",
+    )
+
+    for phase in ("build", "install", "reload", "health", "activation_check"):
+        cmds = _as_str_list(deploy_cfg.get(phase), f"[deploy].{phase}")
         for cmd in cmds:
             if dry_run:
                 steps.append({"phase": phase, "cmd": cmd, "status": "dry-run"})
                 continue
             res = run_shell(cmd, cwd=primary, env=env)
-            steps.append(
-                {
-                    "phase": phase,
-                    "cmd": cmd,
-                    "returncode": res.returncode,
-                    "stdout": res.stdout.strip()[-400:],
-                    "stderr": res.stderr.strip()[-400:],
-                }
-            )
+            step = {
+                "phase": phase,
+                "cmd": cmd,
+                "returncode": res.returncode,
+                "status": "ok" if res.returncode == 0 else "failed",
+                "stdout": res.stdout.strip()[-400:],
+                "stderr": res.stderr.strip()[-400:],
+            }
+            steps.append(step)
             if res.returncode != 0:
-                rollback = deploy_cfg.get(
-                    "rollback_hint",
-                    f"git -C {primary} checkout {prev_sha[:9]}",
-                )
+                if phase == "reload" and reload_policy == "pending_on_failure":
+                    detail = res.stderr.strip() or res.stdout.strip()
+                    msg = f"reload failed (rc={res.returncode}): {cmd}"
+                    if detail:
+                        msg += f" ({detail[-200:]})"
+                    activation_issues.append(msg)
+                    continue
+                if phase == "activation_check":
+                    detail = res.stderr.strip() or res.stdout.strip()
+                    msg = f"activation_check failed (rc={res.returncode}): {cmd}"
+                    if detail:
+                        msg += f" ({detail[-200:]})"
+                    activation_issues.append(msg)
+                    continue
                 raise ShipError(
                     f"Deploy phase '{phase}' failed (rc={res.returncode}): {cmd}\n"
                     f"stderr: {res.stderr.strip()}\n"
@@ -552,7 +810,53 @@ def run_deploy_stage(
         raise ShipError(
             "Post-deploy drift check failed:\n  - " + "\n  - ".join(drift_issues)
         )
-    return {"status": "dry-run" if dry_run else "ok", "steps": steps, "drift_issues": drift_issues}
+
+    if dry_run:
+        planned = "activation_pending" if activation_mode == "manual" else "activated"
+        return {
+            "status": "dry-run",
+            "installed": False,
+            "activated": False,
+            "activation_status": "dry-run",
+            "planned_activation_status": planned,
+            "activation_mode": activation_mode,
+            "reload_policy": reload_policy,
+            "activation_hint": activation_hint,
+            "activation_reason": None,
+            "activation_issues": [],
+            "steps": steps,
+            "drift_issues": drift_issues,
+        }
+
+    if activation_mode == "manual":
+        activated = False
+        activation_status = "activation_pending"
+        status = "activation_pending"
+        activation_reason = activation_hint or "manual restart/activation required"
+    elif activation_issues:
+        activated = False
+        activation_status = "activation_pending"
+        status = "activation_pending"
+        activation_reason = "; ".join(activation_issues)
+    else:
+        activated = True
+        activation_status = "activated"
+        status = "ok"
+        activation_reason = None
+
+    return {
+        "status": status,
+        "installed": True,
+        "activated": activated,
+        "activation_status": activation_status,
+        "activation_mode": activation_mode,
+        "reload_policy": reload_policy,
+        "activation_hint": activation_hint,
+        "activation_reason": activation_reason,
+        "activation_issues": activation_issues,
+        "steps": steps,
+        "drift_issues": drift_issues,
+    }
 
 
 def run_doctor(work_repos: list[dict[str, Any]], as_json: bool) -> int:
@@ -798,6 +1102,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-verify", action="store_true", help="Skip [ship].verify commands (explicit override)")
     p.add_argument("--no-squash", action="store_true", help="Skip Stage 2 automatic history-hygiene squash on bloat")
     p.add_argument("--no-deploy", action="store_true", help="Skip Stage 4 live deploy hook")
+    p.add_argument(
+        "--allow-contract-change",
+        action="store_true",
+        help="Allow candidate branch changes to .wt-ship.toml, install scripts, or hooks (fail-closed by default)",
+    )
     p.add_argument("--no-cleanup", action="store_true", help="Skip Stage 5 automatic worktree cleanup")
     p.add_argument(
         "--deploy-only",
@@ -829,10 +1138,18 @@ def main(argv: list[str] | None = None) -> int:
         if worktree is None or primary is None:
             raise ShipError(f"{cwd} is not inside a git repository")
 
-        manifest_path, manifest = find_manifest(worktree, primary)
+        resolved_manifests = resolve_manifests(
+            worktree, primary, allow_contract_change=args.allow_contract_change
+        )
+        manifest_path = resolved_manifests["manifest_path"]
+        manifest = resolved_manifests["manifest"]
 
-        # Layer 5: Require personal root or explicit personal opt-in
-        assert_personal_allowlist(primary, manifest_path, manifest)
+        # Layer 5: Require personal root or explicit personal opt-in (trusted host/primary only)
+        assert_personal_allowlist(
+            primary,
+            resolved_manifests["trusted_manifest_path"],
+            resolved_manifests["trusted_manifest"],
+        )
 
         default_branch = resolve_default_branch(primary, manifest, args.target)
         branch = current_branch(worktree)
@@ -855,9 +1172,26 @@ def main(argv: list[str] | None = None) -> int:
                 "branch": branch,
                 "sha": sha,
                 "manifest": str(manifest_path) if manifest_path else None,
+                "manifest_trust": {
+                    "host_manifest": resolved_manifests["host_manifest"],
+                    "primary_manifest": resolved_manifests["primary_manifest"],
+                    "authoritative_deploy_source": resolved_manifests["authoritative_deploy_source"],
+                },
                 "deploy": deploy_res,
             }
-            print(json.dumps(out, indent=2) if args.json else f"deploy-only {primary.name}@{sha[:9]}: {deploy_res['status']}")
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                print(
+                    f"deploy-only {primary.name}@{sha[:9]}: {deploy_res['status']} "
+                    f"(installed={str(deploy_res.get('installed', False)).lower()}, "
+                    f"activated={str(deploy_res.get('activated', False)).lower()})"
+                )
+                if deploy_res.get("status") == "activation_pending":
+                    print(
+                        f"WARN [deploy]: activation pending: {deploy_res.get('activation_reason')}",
+                        file=sys.stderr,
+                    )
             return 0
 
         # Stage 1: Worktree & cleanliness invariants
@@ -886,13 +1220,53 @@ def main(argv: list[str] | None = None) -> int:
         if args.pr and not origin_present:
             raise ShipError("--pr requires an 'origin' remote and cannot be combined with --local-only")
 
+        base_ref = (
+            f"origin/{default_branch}"
+            if origin_present
+            and run(
+                ["git", "-C", str(primary), "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{default_branch}"],
+                check=False,
+            ).returncode
+            == 0
+            else default_branch
+        )
+
+        # Trust boundary gate: fail-closed when candidate branch modifies ship/install/hook contracts
+        contract_changes = detect_contract_changes(worktree, base_ref, manifest)
+        manifest_trust = {
+            "host_manifest": resolved_manifests["host_manifest"],
+            "primary_manifest": resolved_manifests["primary_manifest"],
+            "candidate_manifest": resolved_manifests["candidate_manifest"],
+            "authoritative_deploy_source": resolved_manifests["authoritative_deploy_source"],
+            "candidate_extra_verify": resolved_manifests["candidate_extra_verify"],
+            "ignored_candidate_overrides": resolved_manifests["ignored_candidate_overrides"],
+            "contract_changes": contract_changes,
+            "contract_change_allowed": bool(args.allow_contract_change),
+        }
+        if contract_changes and not args.allow_contract_change:
+            raise GuardRefused(
+                f"Contract-sensitive file(s) modified on '{branch}' relative to '{base_ref}': "
+                f"{', '.join(contract_changes)}. "
+                "Review the contract/install/hook diff and re-run with `--allow-contract-change`."
+            )
+        if contract_changes and not args.json:
+            print(
+                f"WARN [contract]: proceeding with --allow-contract-change for: {', '.join(contract_changes)}",
+                file=sys.stderr,
+            )
+        if resolved_manifests["ignored_candidate_overrides"] and not args.json:
+            print(
+                "WARN [trust]: ignored candidate .wt-ship.toml override(s) "
+                "(trusted host manifest takes precedence): "
+                + "; ".join(resolved_manifests["ignored_candidate_overrides"]),
+                file=sys.stderr,
+            )
+
         # Stage 2: Pre-ship verification gate inside worktree
         ship_cfg = manifest.get("ship") if isinstance(manifest.get("ship"), dict) else {}
         verify_steps: list[dict[str, Any]] = []
         if not args.no_verify:
-            verify_cmds = ship_cfg.get("verify", [])
-            if isinstance(verify_cmds, str):
-                verify_cmds = [verify_cmds]
+            verify_cmds = _as_str_list(ship_cfg.get("verify"), "[ship].verify")
             for cmd in verify_cmds:
                 if args.dry_run:
                     verify_steps.append({"cmd": cmd, "status": "dry-run"})
@@ -1155,6 +1529,7 @@ def main(argv: list[str] | None = None) -> int:
             "branch": branch,
             "target": default_branch,
             "manifest": str(manifest_path) if manifest_path else None,
+            "manifest_trust": manifest_trust,
             "verify": verify_steps,
             "hygiene": hygiene_info,
             "integrate": integrate_info,
@@ -1164,10 +1539,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(result, indent=2))
         else:
+            deploy_label = deploy_info["status"]
+            if "installed" in deploy_info and "activated" in deploy_info and deploy_info["status"] not in ("dry-run", "skipped"):
+                deploy_label = (
+                    f"{deploy_info['status']}"
+                    f"(installed={str(deploy_info['installed']).lower()},"
+                    f"activated={str(deploy_info['activated']).lower()})"
+                )
             print(
                 f"[{result['status']}] {primary.name}: {branch} -> {default_branch} "
-                f"({tip_sha[:9]}) | deploy={deploy_info['status']} | cleanup={cleanup_info['status']}"
+                f"({tip_sha[:9]}) | deploy={deploy_label} | cleanup={cleanup_info['status']}"
             )
+            if deploy_info.get("status") == "activation_pending":
+                print(
+                    f"WARN [deploy]: installed=true, activated=false (activation_pending): "
+                    f"{deploy_info.get('activation_reason')}",
+                    file=sys.stderr,
+                )
+                if deploy_info.get("activation_hint") and deploy_info.get("activation_hint") != deploy_info.get("activation_reason"):
+                    print(f"HINT [deploy]: {deploy_info['activation_hint']}", file=sys.stderr)
         return 0
 
     except GuardRefused as exc:
