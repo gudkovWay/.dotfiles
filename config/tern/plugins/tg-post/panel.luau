@@ -185,7 +185,7 @@ local function composer(s, stale)
 			"",
 			"voice_toggle",
 			recording and "stop" or "mic",
-			recording and "Остановить запись и распознать" or (transcribing and "Распознаём речь…" or "Голосовая диктовка (GigaAM)"),
+			recording and "Остановить запись и распознать" or (transcribing and "Распознаём и улучшаем…" or "Голосовая диктовка (GigaAM + Enhancer)"),
 			transcribing == true,
 			{ on = recording == true, busy = transcribing == true }
 		),

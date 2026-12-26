@@ -60,9 +60,19 @@ class TelegramPostSurface(unittest.IsolatedAsyncioTestCase):
         (conf / "hook-secret").write_text("isolated-test-only")
         self.checks = []
         self.history_ids = []
+        self.companion_token = "tg_post_test_companion_token_0123456789abcdef"
+        token_file = self.root / "XDG_CONFIG_HOME/tern-companion/token"
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(self.companion_token + "\n", encoding="ascii")
+        token_file.chmod(0o600)
         self.stt_calls = []
-        self.stt_reply = {"ok": True, "text": "удали этот абзац, вода", "noSpeech": False}
+        self.rewrite_calls = []
+        self.stt_reply = {"ok": True, "text": "удали этот абзац вода", "rawText": "короче удали этот абзац вода",
+                          "noSpeech": False, "historyId": "stt-test-1"}
         self.stt_status = 200
+        self.rewrite_reply = {"text": "Удали этот абзац — слишком много воды.", "changed": True,
+                              "latencyMs": 15, "route": "omp", "historyId": "rew-test-1"}
+        self.rewrite_status = 200
         self.race = self.update = None
 
         @web.middleware
@@ -86,23 +96,39 @@ class TelegramPostSurface(unittest.IsolatedAsyncioTestCase):
                             self.store.finish_publish_operation(operation_id="other-publisher", status="unknown")
             return response
 
+        def _auth_ok(request):
+            return request.headers.get("Authorization") == f"Bearer {self.companion_token}"
+
         async def handle_stt(request):
+            if not _auth_ok(request):
+                return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
             body = await request.read()
             self.stt_calls.append({
+                "query": dict(request.query),
                 "content_type": request.headers.get("Content-Type", ""),
                 "size": len(body),
             })
             return web.json_response(self.stt_reply, status=self.stt_status)
 
+        async def handle_rewrite(request):
+            if not _auth_ok(request):
+                return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+            payload = await request.json()
+            self.rewrite_calls.append(payload)
+            return web.json_response(self.rewrite_reply, status=self.rewrite_status)
+
         app = web.Application(middlewares=[observe])
         app.router.add_post("/v1/stt", handle_stt)
+        app.router.add_post("/v1/rewrite", handle_rewrite)
         with patch.object(publish, "CONF_DIR", conf):
             publish.register(app, notify.Mail(bot, self.store, lambda _: None), self.store)
         server = TestServer(app, host="127.0.0.1")
         await server.start_server()
         self.server = server
         self.addAsyncCleanup(server.close)
-        self.env["TG_POST_STT_URL"] = f"http://127.0.0.1:{server.port}/v1/stt"
+        self.env["TG_POST_VOICE_CLI"] = str(ROOT / "local/bin/tern-voice-dictate")
+        self.env["TERN_COMPANION_URL"] = f"http://127.0.0.1:{server.port}"
+        self.env["TERN_COMPANION_TOKEN_FILE"] = str(token_file)
         (conf / "config.json").write_text(json.dumps({"hooks_host": "127.0.0.1", "hooks_port": server.port,
                                                     "publish_media_roots": [str(self.root)]}))
         self.source = self.root / "post1.json"
@@ -515,6 +541,10 @@ shot agent-reloaded''', before_open="wait 1000", review=False, size="1180x900")
         self.assertGreaterEqual(len(self.checks), 2)
 
     async def test_voice_dictation_toggle_and_graceful_errors(self):
+        voice_src = (PLUGIN / "voice.luau").read_text(encoding="utf-8")
+        self.assertNotIn("7391", voice_src)
+        self.assertNotIn("tern.fetch", voice_src)
+
         marker = self._install_mock_recorder()
         await self.drive('''plugins expect "Готово"
 click ".tg-mark .sf-button"
@@ -526,18 +556,47 @@ wait 250
 shot voice-recording
 click ".tg-mic .sf-button"
 plugins expect "Выбрано: 1"
-wait 200
+wait 350
 shot voice-transcribed''', review=False, size="900x900")
         self.assertTrue(marker.exists(), "Stopping voice recording must cleanly signal and exit recorder")
         self.assertEqual(len(self.stt_calls), 1)
         self.assertEqual(self.stt_calls[0]["content_type"], "audio/pcm; rate=16000; channels=1")
         self.assertEqual(self.stt_calls[0]["size"], 3200)
+        self.assertEqual(self.stt_calls[0]["query"], {"format": "pcm16le", "repo": "posts"})
+        self.assertEqual(len(self.rewrite_calls), 1)
+        rew = self.rewrite_calls[0]
+        self.assertEqual(rew["mode"], "enhance")
+        self.assertEqual(rew["text"], "короче удали этот абзац вода")
+        self.assertEqual(rew["context"]["repo"], "posts")
+        self.assertEqual(rew["context"]["harness"], "tg-post")
+        self.assertEqual(rew["context"]["mode"], "code_prompt")
+        self.assertIn("Preview content", rew["context"]["recentSummary"])
         # Verify the editor is no longer empty after voice transcription appended text.
         transcribed_elems = self.elements("voice-transcribed")
         self.assertFalse(any("sf-editor" in e["path"] and ".empty" in e["path"] for e in transcribed_elems))
         voice_dir = self._plugin_data_dir() / "voice"
         leftovers = list(voice_dir.iterdir()) if voice_dir.exists() else []
         self.assertEqual(leftovers, [], f"Temp voice files leaked: {leftovers}")
+
+        # Graceful fallback when /v1/rewrite fails: dictated STT text must still be inserted.
+        self.rewrite_status = 503
+        self.rewrite_reply = {"ok": False, "error": "rewrite_unavailable"}
+        await self.drive('''plugins expect "Готово"
+click ".tg-mark .sf-button"
+plugins expect "Выбрано: 0"
+click ".tg-body > .tg-block:nth-child(2) .tg-pin .sf-button"
+plugins expect "Выбрано: 1"
+click ".tg-mic .sf-button"
+plugins expect "Запись"
+wait 200
+click ".tg-mic .sf-button"
+plugins expect "Выбрано: 1"
+wait 350
+shot voice-fallback''', review=False, size="900x900")
+        fallback_elems = self.elements("voice-fallback")
+        self.assertFalse(any("sf-editor" in e["path"] and ".empty" in e["path"] for e in fallback_elems))
+        leftovers = list(voice_dir.iterdir()) if voice_dir.exists() else []
+        self.assertEqual(leftovers, [], f"Temp voice files leaked on rewrite fallback: {leftovers}")
 
         # Graceful failure when STT returns error: UI stays responsive and cleans temp files.
         self.stt_status = 503
