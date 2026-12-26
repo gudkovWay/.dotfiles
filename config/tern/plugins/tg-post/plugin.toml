@@ -1,8 +1,8 @@
 schema = 1
 id = "tg-post"
 name = "Telegram Post Preview"
-version = "0.3.0"
-description = "Native Rich Post preview, source navigation, verified delivery and Telegram receipts."
+version = "0.4.0"
+description = "Read Rich Posts, collect feedback for an agent and publish with verified Telegram receipts."
 icon = "newspaper"
 host = "host.luau"
 window = "window.luau"

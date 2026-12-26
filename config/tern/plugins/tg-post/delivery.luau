@@ -8,7 +8,7 @@ end
 
 function M.ready(s)
 	local p = s.post
-	if not p or not p.ok or not present(p.revision) or s.pending or s.busy or s.media_error then return false end
+	if not p or not p.ok or not present(p.revision) or s.pending or s.loading or s.media_error then return false end
 	for _, d in ipairs(p.diagnostics or {}) do
 		if d.severity == "error" then return false end
 	end
@@ -27,7 +27,8 @@ function M.verified(s)
 end
 
 function M.invalidate(s)
-	s.verified, s.gate, s.duplicate = nil, nil, nil
+	s.verified, s.gate, s.ask, s.duplicate = nil, nil, nil, nil
+	s.verify_error, s.check_visible = nil, false
 end
 
 -- The action value identifies the exact modal the user saw, even across
@@ -37,7 +38,7 @@ function M.open(s)
 	local v = s.verified
 	s.gate = { stage = "locked", revision = v.revision, delivery_revision = v.delivery_revision,
 		operation_id = v.operation_id, destination = v.destination, silent = v.silent,
-		force_duplicate = s.duplicate == v.revision }
+		force_duplicate = v.already_sent == true }
 end
 
 function M.confirm(s, action, id)
@@ -66,7 +67,7 @@ end
 function M.settle(s, receipt)
 	if not M.matches(s.pending, receipt) or receipt.status ~= "sent" or type(receipt.message_id) ~= "number"
 		or type(receipt.chat_id) ~= "number" then return false end
-	s.pending, s.duplicate = nil, nil
+	s.pending, s.duplicate = nil, true
 	s.receipt = receipt
 	s.notice = nil
 	s.gate = { stage = "success" }
@@ -76,15 +77,30 @@ end
 function M.result(s, response)
 	if response.ok and M.settle(s, response) then return end
 	local code = response.code
-	if response.status == "rejected" and (code == "ALREADY_SENT" or code == "ROUTE_STALE" or code == "CLI_UNAVAILABLE"
-		or code == "REVISION_MISMATCH" or code == "VALIDATION_FAILED" or code == "TELEGRAM_REJECTED") then
+	local reasons = {
+		ALREADY_SENT = "Эта версия уже опубликована",
+		ROUTE_STALE = "Адрес изменился. Проверьте получателя заново",
+		CLI_UNAVAILABLE = "Не удалось запустить отправку",
+		REVISION_MISMATCH = "Пост изменился. Проверьте новую версию",
+		VALIDATION_FAILED = "Пост не прошёл проверку",
+		TELEGRAM_REJECTED = "Telegram отклонил публикацию",
+	}
+	if response.status == "rejected" and reasons[code] then
 		s.pending = nil
 		M.invalidate(s)
-		if code == "ALREADY_SENT" then s.duplicate = s.post.revision end
-		s.notice = code .. " · " .. (response.error or "Проверьте документ заново")
+		s.notice = reasons[code]
+		if code == "ALREADY_SENT" then
+			s.duplicate, s.receipt = true, response.existing_receipt
+		end
 	else
-		-- A lost response, invalid JSON or a process timeout is NOT a failed send.
-		s.notice = "DELIVERY_UNKNOWN · Проверьте историю. Повторная отправка заблокирована."
+		-- A parallel reservation can own this delivery. Follow that operation,
+		-- but still require BOTH original revisions before accepting its receipt.
+		local parallel = code == "OPERATION_CONFLICT" and response.status == "sending"
+		if (parallel or (code == "DELIVERY_UNKNOWN" and response.status == "unknown"))
+			and present(response.operation_id) then
+			s.pending.operation_id = response.operation_id
+		end
+		s.notice = parallel and "Публикация уже идёт" or "Доставка не подтверждена"
 	end
 	s.gate = { stage = "error" }
 end

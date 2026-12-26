@@ -65,30 +65,6 @@ tern.route.open(function(req, cx)
 	return { block = BLOCK_KIND, args = { req.path } }
 end)
 
--- The URL never specifies a filesystem path. Only an explicit host action can
--- mint a short-lived, single-use location for its own pane.
-tern.route.link(function(link, cx)
-	if not link.url:match("^tg%-post%-source:") then return nil end
-	local handled = { handled = true }
-	local pane = link.pane and cx.session:pane(link.pane)
-	if not pane or pane.block ~= BLOCK_KIND then return handled end
-	local slot = "source:" .. tostring(link.pane)
-	local intent = tern.kv.get(slot)
-	if not intent or link.url ~= "tg-post-source://" .. intent.token then return handled end
-	tern.kv.set(slot, nil)
-	if math.abs(os.time() - intent.at) > 10 then return handled end
-	for _, host in cx.hosts:list() do
-		if host.kind == "local" and table.find(host.panes, link.pane) then
-			local path = intent.path
-			if path:sub(1, 1) == "/" and is_post_candidate(path) and tern.fs.exists(path) then
-				cx.docs:open(path, { how = "beside", line = intent.line })
-			end
-			break
-		end
-	end
-	return handled
-end)
-
 local function collect_candidates(dir: string): { any }
 	local items = {}
 	if not dir or dir == "" or not tern.fs.exists(dir) then
@@ -171,56 +147,6 @@ tern.command({
 			elseif type(choice.path) == "string" then
 				open_preview(next_cx, choice.path, "beside")
 			end
-		end)
-	end,
-})
-
-tern.command({
-	id = "new",
-	title = "Telegram Post: New draft (.tg.md)",
-	icon = "file-plus",
-	run = function(cx)
-		local focused = cx.session:focused()
-		local pane = focused and cx.session:pane(focused)
-		local cwd = (pane and pane.cwd and pane.cwd ~= "") and pane.cwd or home_dir()
-		cx:prompt({
-			value = cwd .. "/post.tg.md",
-			placeholder = "Path for new .tg.md draft",
-			icon = "file-plus",
-			action = "create",
-		}):next(function(input, _, next_cx)
-			if not input or input == "" then
-				return
-			end
-			local abs = resolve_rel(cwd, input)
-			if not tern.fs.exists(abs) then
-				local template = [[---
-project: posts
-format: markdown
-silent: true
-media:
-  # cover: ./cover.png
----
-
-Заголовок или живое вступление — это первое, что увидят на экране телефона.
-
-- **Тезис 1** — коротко и по делу
-- **Тезис 2** — без технического мусора на первом экране
-
-<details>
-<summary>Подробности под катом</summary>
-
-Детали, код, таблицы.
-
-</details>
-]]
-				local ok, err = pcall(tern.fs.write, abs, template)
-				if not ok then
-					next_cx:toast("error", "Cannot create draft", tostring(err))
-					return
-				end
-			end
-			open_preview(next_cx, abs, "beside")
 		end)
 	end,
 })
