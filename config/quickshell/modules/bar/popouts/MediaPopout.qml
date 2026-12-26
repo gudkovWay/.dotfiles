@@ -7,7 +7,6 @@ import Quickshell.Widgets
 import qs.config
 import qs.components
 import qs.services
-import qs.modules.media
 import qs.modules.musicfx
 
 // Now playing: the cover over a blurred copy of itself, a seek bar and transport controls.
@@ -85,10 +84,62 @@ Item {
     // The lyrics editor takes the panel, like the effects
     property bool lyrics: false
     property bool pinnedBefore: false
-    // Spotify's or tmus's queue takes the panel too
+    // Spotify's queue takes the panel; tmus uses the compact inline Listening Island + Resume to MediaShade
     property bool queue: false
-    readonly property bool canQueue: isTmus || (!!player && player === SpotifyQueue.player)
+    readonly property bool canQueue: !!player && player === SpotifyQueue.player
+    // Shuffle-aware Up Next projection (reuses Tmus.queueOrder while keeping physical indices for queue-goto)
+    readonly property var _upNextProjection: {
+        if (!isTmus || !Tmus.queue || Tmus.queue.length === 0)
+            return { items: [], remaining: 0 };
+        const list = Tmus.queue;
+        const useOrder = !!Tmus.shuffle && Array.isArray(Tmus.queueOrder) && Tmus.queueOrder.length === list.length;
+        const order = [];
+        for (let i = 0; i < list.length; ++i) {
+            const phys = useOrder ? Number(Tmus.queueOrder[i]) : i;
+            if (phys >= 0 && phys < list.length)
+                order.push(phys);
+        }
+        const curPos = Tmus.queueIndex >= 0 ? order.indexOf(Tmus.queueIndex) : -1;
+        const startPos = curPos >= 0 ? (curPos + 1) : 0;
+        const remaining = Math.max(0, order.length - startPos);
+        const items = [];
+        for (let i = startPos; i < order.length && items.length < 3; ++i) {
+            const physIdx = order[i];
+            const raw = list[physIdx];
+            const tr = raw && raw.track ? raw.track : raw;
+            if (tr)
+                items.push({ track: tr, origIndex: physIdx });
+        }
+        return { items: items, remaining: remaining };
+    }
+    readonly property int upNextRemaining: _upNextProjection.remaining
+    readonly property var upNextItems: _upNextProjection.items
     readonly property real headHeight: hasTrack ? content.implicitHeight + 4 : empty.implicitHeight + 8
+
+    function openMusicLens(tabName) {
+        if (typeof root.popouts?.close === "function")
+            root.popouts.close();
+        const target = typeof tabName === "string" ? tabName : "";
+        Qt.callLater(() => TmusRouter.requestOpenShade(target));
+    }
+
+    function artistTextOf(tr) {
+        if (!tr) return "";
+        const a = tr.artists;
+        if (Array.isArray(a)) return a.join(", ");
+        if (typeof a === "string") return a;
+        return "";
+    }
+
+    function durationTextOf(tr) {
+        const d = tr ? tr.duration : null;
+        if (d === null || d === undefined) return "";
+        let total = 0;
+        if (typeof d === "number") total = d;
+        else if (typeof d === "object" && d.secs !== undefined) total = Math.floor(d.secs + (d.nanos || 0) / 1e9);
+        if (!(total > 0)) return "";
+        return root.fmt(total);
+    }
 
     implicitWidth: hasTrack ? 440 : fx ? 360 : 280
     implicitHeight: Theme.padTop + (fx ? fxView.implicitHeight : lyrics ? (lyricsLoader.item?.implicitHeight ?? 0) : queue ? (queueLoader.item?.implicitHeight ?? 0) : headHeight) + Theme.pad
@@ -622,7 +673,7 @@ Item {
                     }
                 }
 
-                // Mirrors the speaker on the right; hidden under the volume slider
+                // Spotify queue toggle (tmus uses the dedicated Resume CTA directly below transport)
                 CtrlButton {
                     x: parent.width - width + 6
                     anchors.verticalCenter: parent.verticalCenter
@@ -746,6 +797,208 @@ Item {
                     }
                 }
             }
+
+            // Compact Listening Island section (tmus): Up Next preview (up to 3 tracks) + Resume in Music Lens CTA
+            Column {
+                id: islandSection
+
+                visible: root.isTmus
+                width: parent.width
+                spacing: 8
+
+                Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Qt.alpha(Theme.text, 0.09)
+                }
+
+                // Up Next header
+                Item {
+                    width: parent.width
+                    height: 16
+
+                    Label {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "UP NEXT"
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.9
+                        color: Qt.alpha(Theme.subtext, 0.85)
+                    }
+
+                    Label {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.upNextRemaining > 0
+                            ? (root.upNextRemaining + (root.upNextRemaining === 1 ? " track left" : " tracks left"))
+                            : "End of queue"
+                        font.pixelSize: 10
+                        color: Qt.alpha(Theme.subtext, 0.72)
+                    }
+                }
+
+                // Next 3 tracks in queue (click jumps directly via queue-goto)
+                Column {
+                    visible: root.upNextItems.length > 0
+                    width: parent.width
+                    spacing: 2
+
+                    Repeater {
+                        model: root.upNextItems
+
+                        Rectangle {
+                            id: upRow
+
+                            required property var modelData
+                            readonly property var tr: modelData.track
+                            readonly property string artUrl: tr?.art_url ?? tr?.art ?? ""
+                            readonly property string durTxt: root.durationTextOf(tr)
+
+                            width: parent.width
+                            height: 36
+                            radius: 9
+                            color: Qt.alpha(Theme.text, upMouse.pressed ? 0.14 : (upMouse.containsMouse ? 0.08 : 0.0))
+                            Behavior on color { ColorAnimation { duration: 120 } }
+
+                            Component.onCompleted: if (artUrl) Art.fetch(artUrl)
+                            onArtUrlChanged: if (artUrl) Art.fetch(artUrl)
+
+                            ClippingRectangle {
+                                id: upArt
+                                x: 6
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 26
+                                height: 26
+                                radius: 6
+                                color: Qt.alpha(Theme.surface, 0.75)
+
+                                Icon {
+                                    anchors.centerIn: parent
+                                    visible: upImg.status !== Image.Ready
+                                    text: "music_note"
+                                    font.pixelSize: 13
+                                    color: Theme.subtext
+                                }
+
+                                Image {
+                                    id: upImg
+                                    anchors.fill: parent
+                                    source: Art.local(upRow.artUrl)
+                                    sourceSize.width: 64
+                                    sourceSize.height: 64
+                                    fillMode: Image.PreserveAspectCrop
+                                    opacity: status === Image.Ready ? 1 : 0
+                                }
+                            }
+
+                            Column {
+                                anchors.left: upArt.right
+                                anchors.leftMargin: 9
+                                anchors.right: upDur.visible ? upDur.left : parent.right
+                                anchors.rightMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 1
+
+                                Label {
+                                    width: parent.width
+                                    text: upRow.tr?.title ?? ""
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                    color: upMouse.containsMouse ? "#ffffff" : Theme.text
+                                    elide: Text.ElideRight
+                                }
+
+                                Label {
+                                    width: parent.width
+                                    text: root.artistTextOf(upRow.tr)
+                                    font.pixelSize: 11
+                                    color: Theme.subtext
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Label {
+                                id: upDur
+                                visible: upRow.durTxt.length > 0
+                                anchors.right: parent.right
+                                anchors.rightMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: upRow.durTxt
+                                font.pixelSize: 11
+                                color: Qt.alpha(Theme.subtext, 0.78)
+                            }
+
+                            MouseArea {
+                                id: upMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    Sfx.tap("click");
+                                    Tmus.send(["queue-goto", String(upRow.modelData.origIndex)]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Resume in Music Lens CTA (opens MediaShade to exact remembered TmusRouter location)
+                Rectangle {
+                    id: resumeBtn
+
+                    width: parent.width
+                    height: 36
+                    radius: 10
+                    color: Qt.alpha(Theme.accent, resumeMouse.pressed ? 0.28 : (resumeMouse.containsMouse ? 0.20 : 0.12))
+                    border.width: 1
+                    border.color: Qt.alpha(Theme.accent, resumeMouse.containsMouse ? 0.52 : 0.30)
+                    Behavior on color { ColorAnimation { duration: 140 } }
+
+                    Icon {
+                        id: resumeIcon
+                        x: 11
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "library_music"
+                        font.pixelSize: 16
+                        color: Theme.accent
+                    }
+
+                    Label {
+                        anchors.left: resumeIcon.right
+                        anchors.leftMargin: 8
+                        anchors.right: resumeArrow.left
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Resume · " + TmusRouter.resumeLabel
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        color: Theme.text
+                        elide: Text.ElideRight
+                    }
+
+                    Icon {
+                        id: resumeArrow
+                        anchors.right: parent.right
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "arrow_forward"
+                        font.pixelSize: 15
+                        color: Theme.accent
+                    }
+
+                    MouseArea {
+                        id: resumeMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            Sfx.tap("click");
+                            root.openMusicLens("");
+                        }
+                    }
+                }
+            }
         }
 
         Column {
@@ -770,6 +1023,55 @@ Item {
                 text: "Nothing playing"
                 font.pixelSize: 14
                 color: Theme.subtext
+            }
+
+            Rectangle {
+                id: emptyLensBtn
+                readonly property real maxBtnW: Math.max(120, root.width - Theme.pad * 2)
+
+                visible: Tmus.streaming
+                anchors.horizontalCenter: parent.horizontalCenter
+                height: 30
+                width: Math.min(maxBtnW, emptyLensRow.implicitWidth + 24)
+                radius: 15
+                color: Qt.alpha(Theme.accent, emptyLensMouse.containsMouse ? 0.22 : 0.13)
+                border.width: 1
+                border.color: Qt.alpha(Theme.accent, emptyLensMouse.containsMouse ? 0.50 : 0.30)
+                Behavior on color { ColorAnimation { duration: 140 } }
+
+                Row {
+                    id: emptyLensRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "library_music"
+                        font.pixelSize: 14
+                        color: Theme.accent
+                    }
+
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, emptyLensBtn.maxBtnW - 44)
+                        text: "Open · " + TmusRouter.resumeLabel
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        color: Theme.text
+                        elide: Text.ElideRight
+                    }
+                }
+
+                MouseArea {
+                    id: emptyLensMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        Sfx.tap("click");
+                        root.openMusicLens("");
+                    }
+                }
             }
         }
 
@@ -924,25 +1226,7 @@ Item {
             }
         }
 
-        sourceComponent: root.isTmus ? tmusQueueComp : spotifyQueueComp
-    }
-
-    Component {
-        id: tmusQueueComp
-
-        TmusView {
-            width: queueLoader.width
-            compact: true
-            persistSession: false
-            active: root.queue && root.here
-            onCloseRequested: popouts.close()
-            onBack: {
-                root.queue = false;
-                if (root.keyboard)
-                    root.forceActiveFocus();
-            }
-            onTyping: popouts.pinned = true
-        }
+        sourceComponent: spotifyQueueComp
     }
 
     Component {

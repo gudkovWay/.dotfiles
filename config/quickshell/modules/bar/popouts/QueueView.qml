@@ -15,6 +15,7 @@ Item {
     signal typing
 
     readonly property string query: search.text.trim().toLowerCase()
+    readonly property bool inSearchMode: search.activeFocus
     // The library list replaces the tracks while picking what to play
     property bool picking: false
     readonly property bool liked: SpotifyQueue.context === "Liked Songs"
