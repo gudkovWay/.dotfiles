@@ -432,7 +432,12 @@ class Systemd:
                      f'TasksMax={PARENT_PIDS}', f'MemoryHigh={budget}', f'MemoryMax={budget}')
 
     def stop(self, unit):
-        self.command('stop', unit)
+        try:
+            self.command('stop', unit)
+        except GuardError:
+            # A --collect transient scope can vanish between populated() and stop().
+            if self.populated(unit):
+                raise
 
     def infrastructure(self):
         if not {'cpu', 'memory', 'pids'}.issubset(

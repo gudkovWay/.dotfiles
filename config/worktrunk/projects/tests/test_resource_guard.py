@@ -704,6 +704,19 @@ class CollectedCgroupTests(unittest.TestCase):
             executor.cleanup_launcher(backend, guard, SCOPE, 123, 1)
         self.assertEqual(events, ['stop', 'reap'])
 
+    def test_stop_ignores_transient_scope_collected_before_stop(self):
+        backend = guard.Systemd()
+        with patch.object(backend, 'command', side_effect=guard.GuardError('exit status 5')), \
+                patch.object(backend, 'populated', return_value=False):
+            backend.stop(SCOPE)
+
+    def test_stop_raises_when_scope_remains_populated(self):
+        backend = guard.Systemd()
+        with patch.object(backend, 'command', side_effect=guard.GuardError('exit status 1')), \
+                patch.object(backend, 'populated', return_value=True):
+            with self.assertRaises(guard.GuardError):
+                backend.stop(SCOPE)
+
 
 class ProfileStoreTests(unittest.TestCase):
     def test_profiles_path_uses_xdg_state_home_without_hardcoded_home(self):
