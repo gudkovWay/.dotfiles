@@ -130,10 +130,9 @@ hl.bind(mainMod .. " + ALT + N", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/b
 -- Панель q/ai-triage — плагин noctalia; в quickshell аналога нет.
 -- Лимиты моделей: панель quickshell (modules/limits), тот же слот, что у q/ai-triage.
 hl.bind(mainMod .. " + ALT + A", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/qs ipc call limits toggle"))
--- Музыка: панель плагина q/tmus — библиотека, очередь, поиск.
--- Библиотека tmus — теперь панель quickshell (modules/media/TmusPane.qml):
--- очередь, поиск, библиотека прямо из демона, в оформлении rice.
-hl.bind(mainMod .. " + ALT + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/qs ipc call mediashade queue"))
+-- Музыка: Win+M открывает единый Cover + List Stage (config/quickshell.lua);
+-- Win+Alt+M — мгновенный прыжок сразу в поиск tmus.
+hl.bind(mainMod .. " + ALT + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/qs ipc call mediashade search"))
 
 ---------------------------
 ---- HARDWARE CONTROLS ----
