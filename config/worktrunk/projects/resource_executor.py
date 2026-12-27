@@ -19,6 +19,17 @@ from resource_policy import (GIB, STEP, MAX_JOBS, DEFAULT_TASKS, admit_tasks, Gu
     jitter_margin, round_up, explicit_memory_high, profile_need, record_profile_sample)
 
 
+QUEUED_HEARTBEAT_SECONDS = 15.0
+_QUEUED_OMITTED_KEYS = frozenset(('active_jobs', 'host_floor_bytes', 'jitter_bytes', 'accounting_monotonic_seconds'))
+
+
+def _compact_queued_details(details):
+    compact = {key: value for key, value in details.items() if key not in _QUEUED_OMITTED_KEYS}
+    if 'active_jobs' in details:
+        compact['active_job_count'] = len(details['active_jobs'])
+    return compact
+
+
 def admission_receipt(event, unit, reason, details, **fields):
     print(json.dumps(dict(event=event, job_id=unit, reason=reason,
                           timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -210,7 +221,7 @@ def execute(args, command, options, base):
     goal = str(os.getppid())
     signal.signal(signal.SIGTERM, base.interrupt)
     launcher, launcher_start, reserved, exit_status = None, 0, False, None
-    samples, last_print = [], None
+    samples, last_print, last_print_at = [], None, -float('inf')
     tasks = args.tasks or DEFAULT_TASKS
     # Verify static systemd/cgroup prerequisites once outside the admission flock.
     backend.infrastructure()
@@ -315,15 +326,16 @@ def execute(args, command, options, base):
                 break
             except Busy as exc:
                 exc.details = {**accounting, **exc.details}
-                if time.monotonic() >= deadline:
+                now_mono = time.monotonic()
+                if now_mono >= deadline:
                     raise
                 reason = str(exc)
                 signature = (exc.details['reason_code'], exc.details.get('blocking_job_id'),
-                             tuple(exc.details.get('blocked_keys', [])),
-                             exc.details.get('free_capacity_bytes', 0) // STEP)
-                if signature != last_print:
-                    admission_receipt('queued', unit, reason, exc.details)
+                             tuple(exc.details.get('blocked_keys', [])))
+                if signature != last_print or (now_mono - last_print_at) >= QUEUED_HEARTBEAT_SECONDS:
+                    admission_receipt('queued', unit, reason, _compact_queued_details(exc.details))
                     last_print = signature
+                    last_print_at = now_mono
                 eta = exc.details.get('eta_seconds')
                 if exc.details.get('reason_code') == 'admission_lock':
                     delay = random.uniform(0.03, 0.08)

@@ -151,6 +151,129 @@ class AdmissionDiagnosticsTests(unittest.TestCase):
             self.assertIs(records[-1]['workload_started'], False)
             self.assertEqual(registry.load()['jobs'], {})
 
+    def test_jitter_does_not_flood_queued_receipts_and_deferred_keeps_full_fields(self):
+        active_unit = 'omp-heavy-job-' + 'b' * 32 + '.scope'
+        with tempfile.TemporaryDirectory() as directory:
+            registry = guard.Registry(Path(directory))
+            with registry.lock():
+                registry.save(dict(
+                    budget=2 * G,
+                    policy_version=2,
+                    jobs={active_unit: dict(
+                        limit=2 * G, pid=1, start=1, launcher_pid=0, launcher_start=0,
+                        keys=[], runtime=600, policy_version=2, tasks=256,
+                        started_at=0.0, workload='a' * 64,
+                    )},
+                ))
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(elastic=False, memory=6 * G,
+                need=None, ceiling=None, runtime=600, exclusive_key=None, job_id=None,
+                gpu_key=None, tasks=256, wait=20, admission_windows=1)
+            now = [0.]
+            jitter_step = policy.STEP
+            # Oscillate available RAM by 256-512 MiB every 1s poll to trigger STEP changes.
+            mem_cycle = [3 * G, 3 * G + jitter_step, 3 * G + 2 * jitter_step, 3 * G + jitter_step]
+            poll_idx = [0]
+
+            def jitter_mem():
+                val = mem_cycle[poll_idx[0] % len(mem_cycle)]
+                poll_idx[0] += 1
+                return val
+
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'units', return_value=[active_unit]), \
+                    patch.object(backend, 'populated', return_value=True), \
+                    patch.object(backend, 'memory_usage', return_value=G), \
+                    patch.object(guard, 'mem_available', side_effect=jitter_mem), \
+                    patch.object(executor.signal, 'signal'), \
+                    patch.object(executor.time, 'monotonic', side_effect=lambda: now[0]), \
+                    patch.object(executor.time, 'sleep', side_effect=lambda _: now.__setitem__(0, now[0] + 1.0)), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(guard.Busy):
+                    guard.execute(args, ['/usr/bin/true'], '')
+            records = [json.loads(line) for line in output.getvalue().splitlines()]
+            queued = [r for r in records if r['event'] == 'queued']
+            # Over 20s with 1s polls and constant STEP jitter: only t=0 and t=15 heartbeat.
+            self.assertEqual(len(queued), 2, queued)
+            self.assertEqual([r['monotonic_seconds'] for r in queued], [0.0, 15.0])
+            for record in queued:
+                self.assertNotIn('active_jobs', record)
+                self.assertNotIn('host_floor_bytes', record)
+                self.assertNotIn('jitter_bytes', record)
+                self.assertNotIn('accounting_monotonic_seconds', record)
+                self.assertEqual(record['active_job_count'], 1)
+                self.assertEqual(record['reason_code'], 'ram')
+                self.assertEqual(record['required_bytes'], 6 * G)
+                self.assertTrue(record['boot_id'])
+            deferred = records[-1]
+            self.assertEqual(deferred['event'], 'deferred')
+            self.assertEqual(deferred['phase'], 'admission')
+            self.assertIs(deferred['admitted'], False)
+            self.assertIs(deferred['workload_started'], False)
+            self.assertEqual(deferred['admission_windows'], 1)
+            self.assertEqual(deferred['reason_code'], 'ram')
+            self.assertEqual(deferred['host_floor_bytes'], G)
+            self.assertIn('jitter_bytes', deferred)
+            self.assertIn('accounting_monotonic_seconds', deferred)
+            self.assertEqual(len(deferred['active_jobs']), 1)
+            self.assertEqual(deferred['active_jobs'][0]['job_id'], active_unit)
+            self.assertTrue(deferred['boot_id'])
+
+    def test_queued_receipt_emits_immediately_when_blocker_changes(self):
+        blocker_a = 'omp-heavy-job-' + 'c' * 32 + '.scope'
+        with tempfile.TemporaryDirectory() as directory:
+            lock_dir = Path(directory) / 'env'
+            lock_dir.mkdir()
+            env_key = str(lock_dir.resolve())
+            registry = guard.Registry(Path(directory))
+            with registry.lock():
+                registry.save(dict(
+                    budget=2 * G,
+                    policy_version=2,
+                    jobs={blocker_a: dict(
+                        limit=2 * G, pid=1, start=1, launcher_pid=0, launcher_start=0,
+                        keys=[env_key], runtime=600, policy_version=2, tasks=256,
+                        started_at=0.0, workload='a' * 64,
+                    )},
+                ))
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(elastic=False, memory=6 * G,
+                need=None, ceiling=None, runtime=600, exclusive_key=env_key, job_id=None,
+                gpu_key=None, tasks=256, wait=5, admission_windows=1)
+            now = [0.]
+
+            def advance_and_flip(_):
+                now[0] += 1.0
+                if now[0] == 2.0:
+                    # Release environment lock so blocker transitions environment_busy -> ram.
+                    with registry.lock():
+                        st = registry.load()
+                        st['jobs'][blocker_a]['keys'] = []
+                        registry.save(st)
+
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'units', return_value=[blocker_a]), \
+                    patch.object(backend, 'populated', return_value=True), \
+                    patch.object(backend, 'memory_usage', return_value=G), \
+                    patch.object(guard, 'mem_available', return_value=3 * G), \
+                    patch.object(executor.signal, 'signal'), \
+                    patch.object(executor.time, 'monotonic', side_effect=lambda: now[0]), \
+                    patch.object(executor.time, 'sleep', side_effect=advance_and_flip), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(guard.Busy):
+                    guard.execute(args, ['/usr/bin/true'], '')
+            records = [json.loads(line) for line in output.getvalue().splitlines()]
+            queued = [r for r in records if r['event'] == 'queued']
+            self.assertEqual([r['reason_code'] for r in queued], ['environment_busy', 'ram'])
+            self.assertEqual([r['monotonic_seconds'] for r in queued], [0.0, 2.0])
+            self.assertEqual(queued[0]['blocking_job_id'], blocker_a)
+            self.assertEqual(queued[0]['blocked_keys'], [env_key])
+            self.assertEqual(records[-1]['event'], 'deferred')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
