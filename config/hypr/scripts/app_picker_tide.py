@@ -174,7 +174,7 @@ def _texture(unit: int, image: QImage) -> int:
 
 
 class Renderer:
-    """One compositing pass. The local artwork is never part of public dotfiles."""
+    """One compositing pass, with a transparent fallback when artwork is absent."""
 
     def __init__(self) -> None:
         self.vao = int(gl.glGenVertexArrays(1))

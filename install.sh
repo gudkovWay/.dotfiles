@@ -6,6 +6,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 PRIVATE_DIR="${DOTFILES_PRIVATE:-$CONFIG/dotfiles-private}"
 if [[ -z "${DOTFILES_PRIVATE:-}" && ! -d "$PRIVATE_DIR/config" && ! -d "$PRIVATE_DIR/.git" && -d "$(dirname "$REPO")/dotfiles-private" ]]; then
   PRIVATE_DIR="$(dirname "$REPO")/dotfiles-private"
@@ -31,7 +32,8 @@ done
 # HOME fixtures may still exercise the installer on the candidate files.
 if [[ -f $REPO/.git ]] || { $USE_PRIVATE && [[ -f $PRIVATE_DIR/.git ]]; }; then
   IFS=: read -r _ _ _ _ _ login_home _ < <(getent passwd "$(id -u)")
-  if [[ $HOME -ef $login_home || $CONFIG -ef $login_home/.config ]]; then
+  if [[ $HOME -ef $login_home || $CONFIG -ef $login_home/.config ]] ||
+     { ! $AGENTS_ONLY && ! $PEER_ONLY && [[ $DATA -ef $login_home/.local/share ]]; }; then
     echo "refusing install from linked worktree into login profile" >&2
     exit 2
   fi
@@ -120,6 +122,27 @@ install_peer() {
   done
 }
 
+# The picker can read its artwork in place. Skwd needs a regular file inside
+# the library: it canonicalizes paths and indexes them relative to that root.
+install_tide() {
+  local data="$DATA/noctalia-app-picker" name="zero-two-water-tide.mp4"
+  local library="$HOME/Pictures/Wallpapers/Anime"
+  if [[ ! -e $data && ! -L $data ]]; then
+    link "$REPO" local/share/noctalia-app-picker "$data"
+  fi
+  if [[ ! -e $library/$name && ! -L $library/$name ]]; then
+    echo "seed  $library/$name"
+    $DRY && return
+    mkdir -p "$library"
+    (
+      tmp="$(mktemp "$library/.tide.XXXXXXXX")"
+      trap 'rm -f -- "$tmp"' EXIT
+      cp "$REPO/assets/wallpapers/$name" "$tmp"
+      mv -nT "$tmp" "$library/$name"
+    )
+  fi
+}
+
 install_desktop() {
 
 # ── Public core ────────────────────────────────────────────────────────────
@@ -169,6 +192,8 @@ done < <(list_repo_files "$REPO" nv)
 for b in "$REPO"/local/bin/*; do
   [[ -e $b ]] && link "$REPO" "local/bin/$(basename "$b")" "$HOME/.local/bin/$(basename "$b")"
 done
+
+install_tide
 
 if [[ -d "$REPO/local/share/icons/Dot-Dark" ]]; then
   link "$REPO" "local/share/icons/Dot-Dark" "$HOME/.local/share/icons/Dot-Dark"
