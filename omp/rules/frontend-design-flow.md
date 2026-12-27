@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: "Web UI in OMP: sequence ui-craft + design-taste-frontend, enforce artifact isolation, browser API and verification boundaries."
+description: "Web UI visual/layout work in OMP: ui-craft + Taste, .superpowers/, browser API (not logic)."
 ---
 
 # Web UI in OMP · Harness Adapter

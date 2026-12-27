@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: Автономный выбор технических решений по умолчанию внутри запрошенной задачи; переход к альтернативам при сбое способа; раздельный учёт реализации и проверок; строгие основания остановки перед idle.
+description: "Only for blockers, stop_result, product choices, dep auth, /goal, /night-edits (not routine)."
 ---
 
 # Автономность — решения без ожидания владельца

@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: Планы, specs, исследования, макеты и служебные артефакты агентов хранятся только локально в .superpowers целевого worktree и никогда не попадают в репозиторные docs/коммиты без явной просьбы владельца.
+description: "Plans/specs/scratch in .superpowers/, milestone hashes, no unrequested docs/**, commit gate."
 ---
 
 # Гигиена локальных артефактов агента — всегда

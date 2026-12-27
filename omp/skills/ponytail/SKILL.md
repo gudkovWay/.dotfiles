@@ -29,7 +29,7 @@ license: MIT
 
 ## Проверка и результат
 
-Использовать `skill://repository-testing` для native regressions и полного затронутого typecheck. Debugging, TDD и receiving-code-review — адресные методы; они не запускают второй процесс разработки.
+Использовать штатные native regressions и полный затронутый typecheck без второго процесса разработки (для work-репо/UI/`p2p-ecom`/сложного CI — `rule://testing-policy` / `skill://repository-testing`).
 
 Изменённый UI/runtime упражнять на разрешённой owned поверхности. Source review/self-check не заменяет tests, кадр или driving. Resource failure не разрешает автоматический повтор.
 
@@ -48,6 +48,7 @@ license: MIT
 - Маленький diff, но пропущен caller/критерий → восстановить scope и закончить его, не объявлять «MVP».
 - Новый wrapper/watch/state без наблюдаемой причины → использовать существующего владельца или удалить избыточность.
 - Короткое решение ломает ошибки/границы → выбрать чуть более длинное корректное, добавить native regression.
+- Упрощение срезает инварианты времени, конкурентности или lifecycle ресурсов (часы, гонки, cleanup/закрытие) → сохранить защитный механизм, не убирать ради короткого diff.
 - Static check выдан за runtime → вернуть честный статус и выполнить разрешённый сценарий либо назвать точный prerequisite.
 
 ## Scripts

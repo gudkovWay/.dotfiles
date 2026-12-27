@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: "Когда нужны локальные эффекты EffectCraft, плагины OFX, Sapphire (сапфир), S_Glow, Twixtor, RSMB или FFX: выбрать нужную сборку и найти эффект по имени или ID. Не для поиска звуков."
+description: "EffectCraft OFX plugins (Sapphire/сапфир, S_Glow, Twixtor, RSMB, FFX) scan/apply; not audio."
 ---
 
 # Локальные визуальные эффекты EffectCraft

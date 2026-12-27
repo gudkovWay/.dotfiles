@@ -1,6 +1,6 @@
 ---
 alwaysApply: false
-description: "Caller contract for guarded-run: flags, RAM/PID/runtime profiles, admission deferral (75), error classification, and retry ladder."
+description: "guarded-run: exit 75 deferral, --elastic/--runtime 0, UI PIDs, guard errors (not routine)."
 ---
 
 # Heavy Jobs Resource Guard (`guarded-run`)
