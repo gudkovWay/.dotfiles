@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavioral and offscreen rendering tests for the Win+D Aurora Stage Deck picker."""
+"""Behavioral and native rendering tests for the Win+D Tide picker."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("APP_PICKER_NO_HYPRCTL", "1")
@@ -29,6 +30,7 @@ def _load_module(name: str, path: Path):
 
 
 apps_open = _load_module("apps_open_mod", SCRIPTS_DIR / "apps-open.py")
+tide = _load_module("app_picker_tide", SCRIPTS_DIR / "app_picker_tide.py")
 overlay = _load_module("app_picker_overlay_mod", SCRIPTS_DIR / "app_picker_overlay.py")
 
 
@@ -197,7 +199,35 @@ class AppPickerTests(unittest.TestCase):
         self.assertTrue(spring.settled())
         self.assertEqual(spring.position, 0.0)
 
-    def test_offscreen_render_has_transparent_margins_and_opaque_stage(self) -> None:
+    def test_lenses_follow_the_selected_id_through_wrap_and_repeats(self) -> None:
+        rest = tide.Motion(0., 1., -1., 0., 0.)
+        for count in (1, 2, 3, 5, 6, 7, 8, 1024):
+            lenses = rest.lenses(count, count - 1)
+            self.assertEqual(len(lenses), min(count, 7))
+            self.assertEqual(len(set(l.index for l in lenses)), len(lenses))
+            self.assertEqual(lenses[-1].index, count - 1)
+            self.assertTrue(all(l.radius < lenses[-1].radius for l in lenses[:-1]))
+        self.assertEqual(rest.lenses(0, 0), [])
+        before = rest.lenses(88, 87)[-1]
+        after = tide.Motion(0., 1., -1., -1., 0.).lenses(88, 0)[-1]
+        self.assertEqual((before.index, before.x, before.y), (after.index, after.x, after.y))
+        self.assertEqual(rest.lenses(88, 0)[-1].index, 0)
+        moving = tide.Motion(.2, 1., -1., -3.25, 1.).lenses(88, 0)
+        self.assertEqual(moving[-1].index, 85)
+        self.assertLessEqual(len(moving), tide.ROWS)
+        self.assertTrue(all(l.alpha == 0 for l in tide.Motion(0., 0., -1., 0., 0.).lenses(8, 0)))
+        self.assertTrue(all(l.alpha == 0 for l in tide.Motion(0., 1., .8, 0., 0.).lenses(8, 0)))
+
+    def test_arc_is_not_cropped_by_cover_fit_or_an_ultrawide_output(self) -> None:
+        for w, h in ((2560, 1440), (3440, 1440), (1280, 720), (768, 1366)):
+            scale, dx, dy = tide.layout(w, h)
+            for lens in tide.Motion(4., 1., -1., 0., 0.).lenses(88, 0):
+                self.assertGreater(dx + (lens.x - lens.radius) * scale, 0)
+                self.assertLess(dx + (lens.x + lens.radius) * scale, w)
+                self.assertGreater(dy + (lens.y - lens.radius) * scale, 0)
+                self.assertLess(dy + (lens.y + lens.radius) * scale, h)
+
+    def test_offscreen_render_has_transparent_margins_and_opaque_lens(self) -> None:
         from PySide6.QtGui import QImage
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,16 +244,312 @@ class AppPickerTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            overlay.render_offscreen_png(out_png, cache_file=cache_file, select=1)
+            with patch.dict(os.environ, XDG_DATA_HOME=tmp, APP_PICKER_STATE_DIR=tmp):
+                overlay.render_offscreen_png(out_png, cache_file=cache_file, select=1)
             self.assertTrue(out_png.is_file())
 
             img = QImage(str(out_png))
             self.assertEqual((img.width(), img.height()), (overlay.WINDOW_WIDTH, overlay.WINDOW_HEIGHT))
             # Outer corner outside shadow margin stays completely transparent
             self.assertEqual(img.pixelColor(2, 2).alpha(), 0)
-            # Stage interior is opaque dark-ember glass (prevents background text bleed)
-            center_px = img.pixelColor(img.width() // 2, img.height() - 55)
+            # With no local art, the far side is transparent and the active lens
+            # still occludes underlying text. No central deck remains.
+            self.assertEqual(img.pixelColor(img.width() // 2, img.height() - 55).alpha(), 0)
+            center_px = img.pixelColor(round(img.width() * 134 / 1568), round(img.height() * 452 / 882))
             self.assertGreaterEqual(center_px.alpha(), 238)
+            self.assertGreater(center_px.red(), 20)
+
+    def test_local_artwork_and_empty_search_are_drawn_without_any_desktop(self) -> None:
+        from PySide6.QtGui import QImage, QColor
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_DATA_HOME=tmp, APP_PICKER_STATE_DIR=tmp):
+            art = QImage(64, 36, QImage.Format.Format_RGB32)
+            art.fill(QColor('#19395f'))
+            tide.data_dir().mkdir()
+            self.assertTrue(art.save(str(tide.data_dir() / 'tide.png')))
+            frame = Path(tmp) / 'frame.png'
+            overlay.render_offscreen_png(frame, cache_file=Path(tmp) / 'missing', query='xyz')
+            img = QImage(str(frame))
+            self.assertEqual(img.pixelColor(1, 1).alpha(), 255)
+            self.assertEqual(img.pixelColor(1160, 750).name(), '#19395f')
+            self.assertTrue(any(img.pixelColor(x, y).red() > 200
+                                for x in range(430, 920, 2) for y in range(703, 784, 2)))
+
+
+class TideInteractionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = overlay.QApplication.instance() or overlay.QApplication([])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, APP_PICKER_RUNTIME_DIR=tmp.name, APP_PICKER_STATE_DIR=tmp.name,
+                         APP_PICKER_DISABLE_QS_SEED='1', APP_PICKER_NO_HYPRCTL='1')
+        env.start()
+        self.addCleanup(env.stop)
+        self.window = overlay.PickerWindow(self.app, reduced_motion=True)
+        self.addCleanup(self.window.hide_picker)
+        self.window.apps = [
+            dict(id='so.stencil.tern', name='Tern', path='/apps/Terminal X.desktop', is_game=False),
+            dict(id='zen', name='Zen Browser', path='/apps/zen.desktop', is_game=False),
+            dict(id='game', name='Racer', path='/apps/racer.desktop', is_game=True),
+        ]
+        self.window.rebuild_filter()
+        self.window.running = True
+
+    def key(self, key, text='', modifiers=overlay.Qt.KeyboardModifier.NoModifier):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+        self.app.sendEvent(self.window, QKeyEvent(QEvent.Type.KeyPress, key, modifiers, text))
+
+    def test_physical_search_empty_result_escape_scope_and_uwsm_launch(self):
+        w = self.window
+        key = overlay.Qt.Key
+        self.key(key.Key_Left)
+        self.assertEqual(w.caption().title, 'Zen Browser')
+        self.key(key.Key_Tab)
+        self.assertEqual(w.scope, 'all')
+        self.assertEqual(w.caption().title, 'Zen Browser')
+        self.key(key.Key_Home)
+        self.key(key.Key_End)
+        self.assertEqual(w.selected, 2)
+        for c in 'еукт':
+            self.key(key.Key_unknown, c)
+        self.assertEqual(w.caption().title, 'Tern')
+        self.assertEqual(w.caption().query, 'еукт')
+        self.key(key.Key_unknown, 'ж')
+        self.assertFalse(w.filtered)
+        with patch.object(overlay.QProcess, 'startDetached', return_value=(True, 1)) as launch:
+            self.key(key.Key_Return)
+            launch.assert_not_called()
+            self.assertTrue(w.running)
+            self.key(key.Key_Escape)
+            self.assertTrue(w.running)
+            self.assertEqual(w.query, '')
+            self.key(key.Key_Return)
+            self.key(key.Key_Return)
+            launch.assert_called_once()
+            self.assertEqual([launch.call_args.args[0], *launch.call_args.args[1]], overlay.build_launch_argv(w.apps[0]))
+            self.assertFalse(w.running)
+            self.assertFalse(w.timer.isActive())
+
+    def test_unavailable_launcher_keeps_the_selection_and_usage_unchanged(self):
+        w = self.window
+        with patch.object(overlay.QProcess, 'startDetached', return_value=(False, 0)):
+            self.key(overlay.Qt.Key.Key_Return)
+        self.assertTrue(w.running)
+        self.assertEqual(w.caption().title, 'Tern')
+        self.assertFalse((w.picker_state / 'usage.json').exists())
+
+    def test_mouse_hit_uses_the_rendered_arc_not_the_old_horizontal_stage(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        w = self.window
+        w.resize(3440, 1440)
+        scale, x, y = tide.layout(3440, 1440)
+
+        def click(point):
+            p = QPointF(x + point.x() * scale, y + point.y() * scale)
+            button = overlay.Qt.MouseButton.LeftButton
+            event = QMouseEvent(QEvent.Type.MouseButtonPress, p, p, button, button,
+                                overlay.Qt.KeyboardModifier.NoModifier)
+            self.app.sendEvent(w, event)
+
+        w.painted = tide.Motion(0., 1., -1., 0., 0.).lenses(len(w.filtered), w.selected)
+        neighbour = w.painted[0]
+        click(QPointF(neighbour.x, neighbour.y))
+        self.assertEqual(w.selected, neighbour.index)
+        self.assertEqual(w.spring.position, 0.)
+        click(tide.SCOPE.center())
+        self.assertEqual(w.scope, 'all')
+        self.assertEqual(w.caption().title, 'Zen Browser')
+        click(QPointF(1100, 450))
+        self.assertFalse(w.running)
+
+    def test_escape_while_closing_cannot_launch_and_cleanup_cancels_the_timer(self):
+        w = self.window
+        w.reduced_motion = False
+        w.enter_started = 1.
+        w.timer.start()
+        w.open_flag.touch()
+        self.key(overlay.Qt.Key.Key_Escape)
+        self.assertIsNotNone(w.close_started)
+        with patch.object(overlay.QProcess, 'startDetached', return_value=(True, 1)) as launch:
+            self.key(overlay.Qt.Key.Key_Return)
+            launch.assert_not_called()
+        w.close_started -= overlay.CLOSE_SECONDS
+        w.animate()
+        self.assertFalse(w.running)
+        self.assertFalse(w.timer.isActive())
+        self.assertFalse(w.open_flag.exists())
+
+    def test_picker_does_not_send_new_toggles_to_legacy_socket(self):
+        w = self.window
+        self.assertEqual(w.open_flag, apps_open.open_flag_path())
+        self.assertNotEqual(apps_open.socket_path().name, 'overlay.sock')
+        (overlay.runtime_dir() / 'overlay.sock').touch()
+        (overlay.runtime_dir() / 'open').touch()
+        self.assertFalse(apps_open.picker_is_open())
+        w.open_flag.touch()
+        apps_open.socket_path().touch()
+        self.assertTrue(apps_open.picker_is_open())
+
+
+@unittest.skipUnless(os.environ.get("APP_PICKER_TEST_OUTPUT") and os.environ.get("QT_QPA_PLATFORM") == "wayland",
+                     "requires an isolated Wayland output")
+class TideWaylandTests(unittest.TestCase):
+    def setUp(self):
+        # Never route a launch or a socket command to an existing desktop.
+        self.runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        self.assertNotEqual(self.runtime.resolve(), Path(f"/run/user/{os.getuid()}"))
+        self.assertEqual(os.environ["WAYLAND_DISPLAY"], "tide-qt")
+        self.assertIsNone(overlay.shutil.which("uwsm"))
+        self.app = overlay.QApplication.instance() or overlay.QApplication([])
+        self.app.setQuitOnLastWindowClosed(False)
+
+    def test_launcher_starts_one_resident_and_reuses_it_until_quit(self):
+        from PySide6.QtCore import QFileSystemWatcher
+        from PySide6.QtTest import QSignalSpy
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir=self.runtime))
+        self.enterContext(patch.dict(os.environ, APP_PICKER_RUNTIME_DIR=tmp, APP_PICKER_STATE_DIR=tmp,
+                                     XDG_DATA_HOME=tmp, XDG_DATA_DIRS=tmp))
+        watcher = QFileSystemWatcher([tmp])
+        changes = QSignalSpy(watcher.directoryChanged)
+        popen = apps_open.subprocess.Popen
+        processes = []
+
+        def start(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            processes.append(proc)
+            self.addCleanup(proc.wait, timeout=5)
+            self.addCleanup(proc.terminate)
+            return proc
+
+        with patch.object(apps_open.subprocess, "Popen", side_effect=start):
+            for expected in (True, False, True):
+                self.assertEqual(apps_open.main(), 0)
+                self.assertEqual(len(processes), 1)
+                # Cache publish, socket bind and the open flag are separate events.
+                for _ in range(5):
+                    if apps_open.picker_is_open() == expected or not changes.wait(3000):
+                        break
+                self.assertEqual(apps_open.picker_is_open(), expected)
+            self.assertTrue(apps_open._send_overlay_command("quit"))
+            self.assertEqual(processes[0].wait(timeout=5), 0)
+            self.assertFalse(apps_open.socket_path().exists())
+            self.assertFalse(apps_open.open_flag_path().exists())
+
+    def test_live_window_search_launch_and_reopen(self):
+        from PySide6.QtTest import QTest, QSignalSpy
+        from PySide6.QtWidgets import QWidget
+
+        class CaptureWindow(overlay.PickerWindow):
+            # NoPartialUpdate does not preserve the back buffer after swap.
+            # Read the real paint pass before handing its buffer to Wayland.
+            capture_next = False
+
+            def paintGL(self):
+                super().paintGL()
+                if self.capture_next:
+                    self.capture_next = False
+                    ratio = self.devicePixelRatio()
+                    self.capture = tide.read_frame(round(self.width() * ratio), round(self.height() * ratio))
+
+            def snapshot(self):
+                self.capture_next = True
+                self.update()
+                if not QSignalSpy(self.frameSwapped).wait(3000) or self.capture_next:
+                    raise AssertionError("no fresh frame submitted to Wayland")
+                return self.capture
+
+        output = Path(os.environ["APP_PICKER_TEST_OUTPUT"])
+        app = self.app
+        with tempfile.TemporaryDirectory(dir=self.runtime) as tmp:
+            root = Path(tmp)
+            apps = root / "applications"
+            apps.mkdir()
+            marker = root / "launched"
+            catalogue = [
+                ("so.stencil.tern", "Tern"), ("com.ayugram.desktop", "AyuGram Desktop"),
+                ("zen", "Zen Browser"), ("blender", "Blender"), ("mpv", "mpv"),
+                ("dev.zed.Zed", "Zed"), ("emacs", "Emacs"), ("com.obsproject.Studio", "OBS Studio"),
+                ("discord", "Discord"), ("probe", "Tide Probe"),
+            ]
+            for name, title in catalogue:
+                (apps / f"{name}.desktop").write_text(
+                    f"[Desktop Entry]\nType=Application\nName={title}\nIcon={name}\n"
+                    f"Exec=/usr/bin/touch {marker if name == 'probe' else root / 'wrong'}\n"
+                    f"Categories={'Game' if name == 'probe' else 'Office'};\n")
+            state = root / "state"
+            (state / "quickshell").mkdir(parents=True)
+            (state / "quickshell/pins.json").write_text(json.dumps({"ids": [key for key, _ in catalogue]}))
+            with patch.dict(os.environ, APP_PICKER_RUNTIME_DIR=tmp, APP_PICKER_STATE_DIR=str(state),
+                            APP_PICKER_DISABLE_QS_SEED="0", XDG_STATE_HOME=str(state)):
+                apps_open.write_cache(apps_open.discover_apps([root]))
+                w = CaptureWindow(app)
+                self.addCleanup(w.close)
+                w.show_picker()
+                self.assertTrue(QTest.qWaitForWindowExposed(w, 5000))
+                self.assertTrue(QTest.qWaitForWindowFocused(w, 3000))
+                swapped = QSignalSpy(w.frameSwapped)
+                self.assertTrue(swapped.wait(3000))
+                self.assertTrue(w.isValid())
+                self.assertEqual(w.size(), app.primaryScreen().size())
+                QTest.qWait(550)
+                self.assertTrue(w.running and w.timer.isActive())
+                self.assertIsNotNone(w.renderer)
+                self.assertTrue(w.painted)
+                self.assertEqual(w.caption().title, "Tern")
+                frame = w.snapshot()
+                self.assertFalse(frame.isNull())
+                self.assertTrue(frame.save(str(output / "opened.png")))
+                QTest.qWait(420)
+                self.assertNotEqual(frame, w.snapshot())
+                self.assertGreater(swapped.count(), 3)
+                for key, title in ((overlay.Qt.Key.Key_Right, "AyuGram Desktop"), (overlay.Qt.Key.Key_Down, "Zen Browser")):
+                    QTest.keyClick(w, key)
+                    QTest.qWait(380)
+                    self.assertEqual(w.caption().title, title)
+                self.assertTrue(w.snapshot().save(str(output / "zen.png")))
+                QTest.keyClick(w, overlay.Qt.Key.Key_Tab)
+                self.assertEqual(w.scope, "all")
+                QTest.keyClick(w, overlay.Qt.Key.Key_Tab)
+                for c in "PROBE":
+                    QTest.keyClick(w, getattr(overlay.Qt.Key, "Key_" + c))
+                QTest.qWait(220)
+                self.assertTrue(w.used_game_fallback)
+                self.assertEqual(w.caption().title, "Tide Probe")
+                self.assertTrue(w.snapshot().save(str(output / "filtered.png")))
+                QTest.keyClick(w, overlay.Qt.Key.Key_Return)
+                self.assertFalse(w.isVisible())
+                self.assertFalse(w.timer.isActive())
+                self.assertFalse(w.open_flag.exists())
+                w.toggle_picker()
+                self.assertTrue(QTest.qWaitForWindowExposed(w, 5000))
+                self.assertTrue(QTest.qWaitForWindowFocused(w, 3000))
+                QTest.qWait(560)
+                self.assertEqual(w.snapshot().pixelColor(w.width() // 2, w.height() // 2).alpha(), 255)
+                self.assertTrue(marker.exists())
+                self.assertFalse((root / "wrong").exists())
+                self.assertEqual(w.query, "")
+                self.assertEqual(w.caption().title, "Tern")
+                QTest.keyClick(w, overlay.Qt.Key.Key_Escape)
+                self.assertIsNotNone(w.close_started)
+                QTest.qWait(450)
+                self.assertFalse(w.isVisible())
+                self.assertFalse(w.timer.isActive())
+
+                w.show_picker()
+                self.assertTrue(QTest.qWaitForWindowFocused(w, 3000))
+                other = QWidget()
+                self.addCleanup(other.close)
+                other.show()
+                other.activateWindow()
+                self.assertTrue(QTest.qWaitForWindowFocused(other, 3000))
+                self.assertFalse(w.isVisible())
+                self.assertFalse(w.open_flag.exists())
+                self.assertFalse(w.timer.isActive())
 
 
 if __name__ == "__main__":

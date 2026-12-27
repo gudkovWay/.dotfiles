@@ -3,13 +3,13 @@
 -- Generic floating position
 hl.window_rule({ match = { float = true }, center = true, persistent_size = true })
 
--- Aurora Stage Deck app picker (SUPER+D). Owns its own shadow, rim and spring motion.
+-- Tide (SUPER+D) draws the wallpaper and the picker on the focused output.
 hl.window_rule({
     name            = "app-picker-overlay",
     match           = { class = "^(q-app-picker|python3)$", title = "^(q-app-picker)$" },
     float           = true,
     center          = true,
-    size            = { 920, 360 },
+    size            = { "monitor_w", "monitor_h" },
     persistent_size = false,
     border_size     = 0,
     rounding        = 0,

@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Aurora Stage Deck — resident Wayland app picker overlay for Hyprland (Super+D).
-
-Visual DNA:
-- Tern `dark-ember` graphite glass stage (#14171e @ 96% alpha — zero background text bleed)
-- Top-lit 1.2px optical rim (Ember #ff8f71 -> subtle white specular -> Carly Violet #7b5cff)
-- Clipped bottom `ChromaticRimAurora` (Ember -> Violet -> Cyan, strictly masked to lower 32%)
-- Normalized 7-card symmetric cascade with concentric squircle icon wells (taming mixed icons)
-- Always-visible hero title with `TextDecodeWave` glyph reveal + running Hyprland WS telemetry
-- Bi-directional RU<->EN keyboard layout search, frecency + Quickshell pins seed, UWSM launch
-"""
+"""Tide — resident Wayland app picker for Hyprland (Super+D)."""
 
 from __future__ import annotations
 
@@ -32,60 +23,21 @@ else:
     os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
 os.environ.setdefault("QT_WAYLAND_APP_ID", "q-app-picker")
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (
-    QColor,
-    QFont,
-    QFontDatabase,
-    QIcon,
-    QImage,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
-    QRadialGradient,
-)
-from PySide6.QtWidgets import QApplication, QStyle, QWidget
+from PySide6.QtCore import QPointF, QProcess, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon, QPixmap, QSurfaceFormat
+from PySide6.QtOpenGL import QOpenGLWindow
+from PySide6.QtWidgets import QApplication, QStyle
+
+import app_picker_tide as tide
 
 
-# ── Geometry & Motion Constants ───────────────────────────────────────────────
-WINDOW_WIDTH = 920
-WINDOW_HEIGHT = 360
-STAGE_WIDTH = 820.0
-STAGE_HEIGHT = 290.0
-STAGE_RADIUS = 28.0
-
-CARD_BASE_W = 114.0
-CARD_BASE_H = 128.0
-CARD_BASE_R = 20.0
-CARD_STEP_X = 96.0
-ICON_WELL_SIZE = 64.0
-ICON_WELL_RADIUS = 14.0
-ICON_RENDER_PX = 128
-VISIBLE_RADIUS = 3
-
+WINDOW_WIDTH = 2560
+WINDOW_HEIGHT = 1440
+ICON_RENDER_PX = tide.ICON_SIZE
 SPRING_OMEGA = 26.0
 MAX_VISUAL_OFFSET = 3.25
-OPEN_MS = 220.0
-DECODE_MS = 145.0
-IDLE_SLEEP_SEC = 2.4
+CLOSE_SECONDS = .30
 HALF_LIFE_MS = 7.0 * 24.0 * 3600.0 * 1000.0
-
-# ── Tern `dark-ember` & Carly Horizon Palette ─────────────────────────────────
-C_STAGE_FILL = QColor(20, 23, 30, 244)
-C_CARD_ACTIVE = QColor("#2c313a")
-C_CARD_IDLE = QColor("#21252d")
-C_ICON_WELL = QColor(20, 23, 29, 210)
-C_INK_BRIGHT = QColor("#f5f6fa")
-C_INK = QColor("#dcdfe4")
-C_MUTED = QColor("#abb2bf")
-C_DIM = QColor("#7f8796")
-C_EMBER = QColor("#ff8f71")
-C_VIOLET = QColor("#7b5cff")
-C_CYAN = QColor("#4bc8d7")
-C_GREEN = QColor("#93ce70")
-C_YELLOW = QColor("#f2c36a")
 
 DEFAULT_FAVORITE_HINTS = (
     "so.stencil.tern",
@@ -112,7 +64,6 @@ FALLBACK_ICON_THEMES = (
 )
 PIXMAP_EXTENSIONS = (".svg", ".png", ".xpm", ".ico")
 ALLOWED_QUERY_PUNCT = frozenset(" -._+/")
-DECODE_GLYPHS = "▪▫·×+÷=≡#"
 
 # Physical US QWERTY <-> RU ЙЦУКЕН bi-directional mirror
 _EN_KEYS = "qwertyuiop[]asdfghjkl;'zxcvbnm,./`"
@@ -457,85 +408,16 @@ class Spring1D:
         return abs(self.position) < 0.0025 and abs(self.velocity) < 0.015
 
 
-def decode_wave_text(target: str, progress: float) -> str:
-    """Deterministic left-to-right TextDecodeWave glyph reveal."""
-    if not target or progress >= 0.999:
-        return target
-    p = max(0.0, min(1.0, progress))
-    n = len(target)
-    locked = int(p * n)
-    out: list[str] = []
-    for idx, ch in enumerate(target):
-        if ch == " " or idx < locked:
-            out.append(ch)
-        elif idx <= locked + 2:
-            glyph_i = (ord(ch) + idx + int(p * 17.0)) % len(DECODE_GLYPHS)
-            out.append(DECODE_GLYPHS[glyph_i])
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-# ── Icon Resolution & Dominant Tint Extraction ────────────────────────────────
+# Local monochrome emblems are optional; fall back to the real XDG icons.
 class IconResolver:
     def __init__(self) -> None:
         self._pixmap_cache: dict[str, QPixmap] = {}
-        self._tint_cache: dict[str, QColor] = {}
-        self._file_index: dict[str, Path] = {}
-        self._indexed = False
-
-    def _build_index(self) -> None:
-        if self._indexed:
-            return
-        self._indexed = True
-        icon_roots = (
-            Path.home() / ".local/share/icons",
-            Path("/usr/local/share/icons"),
-            Path("/usr/share/icons"),
-        )
-        preferred_Numeric = ("scalable", "256x256", "128x128", "96x96", "64x64", "48x48", "apps")
-        for root in icon_roots:
-            for theme in FALLBACK_ICON_THEMES:
-                tdir = root / theme
-                if not tdir.is_dir():
-                    continue
-                for ext in ("*.svg", "*.png"):
-                    try:
-                        files = list(tdir.rglob(ext))
-                    except OSError:
-                        continue
-                    for fpath in files:
-                        stem = fpath.stem
-                        prev = self._file_index.get(stem)
-                        p_str = fpath.as_posix()
-                        if "symbolic" in p_str:
-                            continue
-                        if prev is None:
-                            self._file_index[stem] = fpath
-                        elif any(sz in p_str for sz in preferred_Numeric) and (
-                            "16x16" in prev.as_posix() or "22x22" in prev.as_posix()
-                        ):
-                            self._file_index[stem] = fpath
-
-        for pdir in (
-            Path.home() / ".local/share/pixmaps",
-            Path("/usr/local/share/pixmaps"),
-            Path("/usr/share/pixmaps"),
-        ):
-            if not pdir.is_dir():
-                continue
-            try:
-                for item in pdir.iterdir():
-                    if item.is_file() and item.suffix.lower() in PIXMAP_EXTENSIONS:
-                        self._file_index.setdefault(item.stem, item)
-            except OSError:
-                continue
 
     @staticmethod
     def ensure_qt_theme() -> None:
         current = QIcon.themeName()
         search_dirs = [Path(d).expanduser() for d in QIcon.themeSearchPaths() if not d.startswith(":")]
-        extra = Path.home() / ".local/share/icons"
+        extra = tide.data_dir().parent / "icons"
         if extra.is_dir() and str(extra) not in QIcon.themeSearchPaths():
             QIcon.setThemeSearchPaths([str(extra), *QIcon.themeSearchPaths()])
             search_dirs.insert(0, extra)
@@ -553,7 +435,6 @@ class IconResolver:
 
     def clear(self) -> None:
         self._pixmap_cache.clear()
-        self._tint_cache.clear()
 
     def pixmap(self, app: Mapping[str, Any], style: QStyle | None = None) -> QPixmap:
         app_id = str(app.get("id", ""))
@@ -564,8 +445,13 @@ class IconResolver:
         icon_value = str(app.get("icon", "application-x-executable"))
         pm = QPixmap()
 
+        if app_id and Path(app_id).name == app_id:
+            mark = tide.data_dir() / "marks" / f"{app_id}.png"
+            if mark.is_file():
+                pm = QPixmap(str(mark))
+
         direct = Path(icon_value).expanduser()
-        if direct.is_file():
+        if pm.isNull() and direct.is_absolute() and direct.is_file():
             ic = QIcon(str(direct))
             pm = ic.pixmap(QSize(ICON_RENDER_PX, ICON_RENDER_PX))
             if pm.isNull():
@@ -576,14 +462,23 @@ class IconResolver:
             if not theme_ic.isNull():
                 pm = theme_ic.pixmap(QSize(ICON_RENDER_PX, ICON_RENDER_PX))
 
-        if pm.isNull():
-            self._build_index()
-            hit = self._file_index.get(icon_value) or self._file_index.get(icon_value.casefold())
-            if hit is not None:
-                ic = QIcon(str(hit))
-                pm = ic.pixmap(QSize(ICON_RENDER_PX, ICON_RENDER_PX))
-                if pm.isNull():
-                    pm = QPixmap(str(hit))
+        # A tray-size icon is visibly blurred in the large lens. Probe the
+        # requested basename only, never walk every installed theme on input.
+        if pm.width() < 96 and icon_value and Path(icon_value).name == icon_value:
+            for base in (tide.data_dir().parent, Path("/usr/local/share"), Path("/usr/share")):
+                roots = (base / "icons/hicolor", base / "pixmaps")
+                candidates = [roots[0] / "scalable/apps" / f"{icon_value}.svg"]
+                candidates.extend(roots[0] / f"{size}x{size}/apps" / f"{icon_value}.png"
+                                  for size in (256, 512, 192, 128, 96, 64, 48, 32))
+                candidates.extend(roots[1] / (icon_value + ext) for ext in PIXMAP_EXTENSIONS)
+                for path in candidates:
+                    if path.is_file():
+                        other = QIcon(str(path)).pixmap(ICON_RENDER_PX, ICON_RENDER_PX)
+                        if other.width() > pm.width():
+                            pm = other
+                            break
+                if pm.width() >= 96:
+                    break
 
         if pm.isNull() and style is not None:
             pm = style.standardIcon(QStyle.StandardPixmap.SP_ComputerIcon).pixmap(
@@ -592,35 +487,6 @@ class IconResolver:
 
         self._pixmap_cache[app_id] = pm
         return pm
-
-    def dominant_tint(self, app: Mapping[str, Any], pm: QPixmap) -> QColor:
-        app_id = str(app.get("id", ""))
-        cached = self._tint_cache.get(app_id)
-        if cached is not None:
-            return cached
-        if pm.isNull():
-            self._tint_cache[app_id] = C_EMBER
-            return C_EMBER
-
-        small = pm.toImage().scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
-        r_sum = g_sum = b_sum = w_sum = 0.0
-        for y in range(small.height()):
-            for x in range(small.width()):
-                c = small.pixelColor(x, y)
-                if c.alpha() < 64:
-                    continue
-                sat_weight = 0.35 + c.hsvSaturationF()
-                w = (c.alpha() / 255.0) * sat_weight
-                r_sum += c.red() * w
-                g_sum += c.green() * w
-                b_sum += c.blue() * w
-                w_sum += w
-        if w_sum <= 0.01:
-            tint = C_EMBER
-        else:
-            tint = QColor(int(r_sum / w_sum), int(g_sum / w_sum), int(b_sum / w_sum))
-        self._tint_cache[app_id] = tint
-        return tint
 
 
 # ── Unix Socket Command Server ────────────────────────────────────────────────
@@ -657,8 +523,7 @@ class CommandServer(threading.Thread):
                     self.signal.emit(command)
 
 
-# ── Main Aurora Stage Deck Window & Painter ───────────────────────────────────
-class PickerWindow(QWidget):
+class PickerWindow(QOpenGLWindow):
     command_signal = Signal(str)
 
     def __init__(
@@ -668,24 +533,25 @@ class PickerWindow(QWidget):
         cache_file: Path | None = None,
         reduced_motion: bool = False,
     ) -> None:
-        flags = (
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-        )
-        super().__init__(None, flags)
+        super().__init__()
+        self.setFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.application = application
         self.setObjectName("q-app-picker")
-        self.setWindowTitle("q-app-picker")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setAutoFillBackground(False)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMouseTracking(True)
+        self.setTitle("q-app-picker")
+        fmt = QSurfaceFormat()
+        fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+        fmt.setAlphaBufferSize(8)
+        fmt.setDepthBufferSize(0)
+        fmt.setStencilBufferSize(0)
+        self.setFormat(fmt)
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.renderer: tide.Renderer | None = None
+        self.painted: list[tide.Lens] = []
 
         self.cache_file = cache_file or (runtime_dir() / "apps.json")
-        self.open_flag = runtime_dir() / "open"
+        self.open_flag = runtime_dir() / "tide.open"
         self.picker_state = state_dir()
         self.reduced_motion = reduced_motion or (
             os.environ.get("APP_PICKER_REDUCED_MOTION") == "1"
@@ -705,60 +571,21 @@ class PickerWindow(QWidget):
         self.selected = 0
 
         self.spring = Spring1D(SPRING_OMEGA)
-        self.aurora_energy = 0.55
-        self.aurora_target = 0.55
-        self.enter_started = 0.0
-        self.decode_started = 0.0
-        self.last_input_at = 0.0
+        self.enter_started: float | None = None
+        self.close_started: float | None = None
         self.last_tick_at = 0.0
-        self.ambient_origin = time.monotonic()
         self.running = False
-
-        self._font_families = set(QFontDatabase.families())
+        self.focused_since_show = False
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self.animate)
         self.command_signal.connect(self.handle_command)
+        application.screenRemoved.connect(self._screen_removed)
 
-    def _font(self, candidates: tuple[str, ...], px: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-        chosen = next((c for c in candidates if c in self._font_families), "monospace")
-        font = QFont(chosen)
-        font.setPixelSize(px)
-        font.setWeight(weight)
-        return font
-
-    def stage_rect(self) -> QRectF:
-        x = (self.width() - STAGE_WIDTH) / 2.0
-        y = (self.height() - STAGE_HEIGHT) / 2.0
-        return QRectF(x, y, STAGE_WIDTH, STAGE_HEIGHT)
-
-    def focused_geometry(self) -> QRectF:
-        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            try:
-                result = subprocess.run(
-                    ["hyprctl", "monitors", "-j"],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=0.8,
-                )
-                monitors = json.loads(result.stdout) if result.returncode == 0 else []
-                for monitor in monitors:
-                    if monitor.get("focused"):
-                        return QRectF(
-                            float(monitor.get("x", 0)),
-                            float(monitor.get("y", 0)),
-                            float(monitor.get("width", WINDOW_WIDTH)),
-                            float(monitor.get("height", WINDOW_HEIGHT)),
-                        )
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError, ValueError):
-                pass
-
-        screen = self.application.primaryScreen()
-        if screen is not None:
-            g = screen.geometry()
-            return QRectF(float(g.x()), float(g.y()), float(g.width()), float(g.height()))
-        return QRectF(0.0, 0.0, float(WINDOW_WIDTH), float(WINDOW_HEIGHT))
+    def _screen_removed(self, screen: Any) -> None:
+        if self.running and self.screen() == screen:
+            self.hide_picker()
 
     def refresh_running_clients(self) -> None:
         self.running_workspaces.clear()
@@ -801,10 +628,19 @@ class PickerWindow(QWidget):
         return None
 
     def place_on_focused_output(self) -> None:
-        geometry = self.focused_geometry()
-        x = int(geometry.x() + (geometry.width() - self.width()) / 2.0)
-        y = int(geometry.y() + (geometry.height() - self.height()) / 2.0)
-        self.setGeometry(x, y, self.width(), self.height())
+        screen = self.application.primaryScreen()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and os.environ.get("APP_PICKER_NO_HYPRCTL") != "1":
+            try:
+                result = subprocess.run(["hyprctl", "monitors", "-j"], check=True, capture_output=True,
+                                        text=True, timeout=.6)
+                name = next((m["name"] for m in json.loads(result.stdout) if m.get("focused")), None)
+                screen = next((s for s in self.application.screens() if s.name() == name), screen)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError):
+                pass
+        if screen is not None:
+            self.setScreen(screen)
+            # QScreen reports logical pixels (including rotation and fractional scaling).
+            self.setGeometry(screen.geometry())
 
     def load_apps(self) -> None:
         try:
@@ -835,6 +671,8 @@ class PickerWindow(QWidget):
 
         self.ranks, self.pins = load_usage_and_pins(self.picker_state, quickshell_state_roots())
         self.icons.clear()
+        if self.renderer is not None:
+            self.renderer.rows.clear()
         self.rebuild_filter(preserve_selection=False)
 
     def rebuild_filter(self, *, preserve_selection: bool = True) -> None:
@@ -858,60 +696,32 @@ class PickerWindow(QWidget):
         else:
             self.selected = 0
 
-    def _wake_animation(self, energy_boost: float = 0.88, trigger_decode: bool = False) -> None:
-        now = time.monotonic()
-        self.last_input_at = now
-        self.aurora_target = max(self.aurora_target, min(1.0, energy_boost))
-        if trigger_decode:
-            self.decode_started = now
-        if self.running and not self.reduced_motion and not self.timer.isActive():
-            self.last_tick_at = now
-            self.timer.start()
+        # A new result set has no positional relationship with the previous arc.
+        self.spring = Spring1D()
+        self.painted.clear()
         self.update()
 
     def update_query(self, query: str) -> None:
-        if query == self.query:
-            return
-        prev_id = self.filtered[self.selected]["id"] if self.filtered and self.selected < len(self.filtered) else ""
-        self.query = query
-        self.rebuild_filter(preserve_selection=True)
-        new_id = self.filtered[self.selected]["id"] if self.filtered and self.selected < len(self.filtered) else ""
-        if not self.reduced_motion and prev_id != new_id:
-            self.spring.impulse(0.45 if len(query) > 0 else -0.35)
-        self._wake_animation(energy_boost=0.98, trigger_decode=(prev_id != new_id))
+        if query != self.query:
+            self.query = query
+            self.rebuild_filter()
 
     def toggle_scope(self) -> None:
         self.scope = "all" if self.scope == "apps" else "apps"
-        self.rebuild_filter(preserve_selection=True)
-        if not self.reduced_motion:
-            self.spring.impulse(0.35)
-        self._wake_animation(energy_boost=0.92, trigger_decode=True)
+        self.rebuild_filter()
 
     def show_picker(self) -> None:
-        IconResolver.ensure_qt_theme()
-        self.refresh_running_clients()
-        self.load_apps()
         self.scope = "apps"
         self.query = ""
-        self.rebuild_filter(preserve_selection=False)
-        self.spring.position = 0.0
-        self.spring.velocity = 0.0
-        self.aurora_energy = 0.65
-        self.aurora_target = 0.55
-
-        now = time.monotonic()
-        self.enter_started = now
-        self.decode_started = now
-        self.last_input_at = now
-        self.last_tick_at = now
-        self.ambient_origin = now
-        self.running = True
-
+        self.refresh_running_clients()
+        self.load_apps()
         self.place_on_focused_output()
+        self.enter_started = None  # Start at the first drawable frame, after shader compilation.
+        self.close_started = None
+        self.last_tick_at = time.monotonic()
+        self.running = True
         self.show()
-        self.raise_()
-        self.activateWindow()
-        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self.requestActivate()
         self.open_flag.parent.mkdir(parents=True, exist_ok=True)
         self.open_flag.write_text("1\n", encoding="utf-8")
         if not self.reduced_motion:
@@ -920,18 +730,25 @@ class PickerWindow(QWidget):
 
     def hide_picker(self) -> None:
         self.running = False
+        self.focused_since_show = False
+        self.close_started = None
         self.timer.stop()
         self.hide()
-        try:
-            self.open_flag.unlink()
-        except FileNotFoundError:
-            pass
+        self.open_flag.unlink(missing_ok=True)
 
-    def toggle_picker(self) -> None:
-        if self.running:
+    def close_picker(self) -> None:
+        if not self.running or self.close_started is not None:
+            return
+        if self.reduced_motion or self.enter_started is None:
             self.hide_picker()
         else:
+            self.close_started = time.monotonic()
+
+    def toggle_picker(self) -> None:
+        if not self.running or self.close_started is not None:
             self.show_picker()
+        else:
+            self.close_picker()
 
     def step(self, direction: int) -> None:
         count = len(self.filtered)
@@ -940,19 +757,12 @@ class PickerWindow(QWidget):
         self.selected = (self.selected + direction) % count
         if not self.reduced_motion:
             self.spring.impulse(-float(direction))
-        self._wake_animation(energy_boost=0.90, trigger_decode=True)
+        self.update()
 
     def jump(self, target_index: int) -> None:
-        if not self.filtered:
-            return
-        clamped = max(0, min(len(self.filtered) - 1, target_index))
-        delta = clamped - self.selected
-        if delta == 0:
-            return
-        self.selected = clamped
-        if not self.reduced_motion:
-            self.spring.impulse(-max(-2.5, min(2.5, float(delta))))
-        self._wake_animation(energy_boost=0.90, trigger_decode=True)
+        if self.filtered:
+            clamped = max(0, min(len(self.filtered) - 1, target_index))
+            self.step(clamped - self.selected)
 
     def launch_selected(self) -> None:
         if not self.filtered:
@@ -960,17 +770,14 @@ class PickerWindow(QWidget):
         chosen = self.filtered[self.selected]
         app_id = str(chosen["id"])
         argv = build_launch_argv(chosen)
+        started, _ = QProcess.startDetached(argv[0], argv[1:])
+        if not started:
+            return
         self.hide_picker()
         try:
             record_app_launch(app_id, self.picker_state)
         except OSError:
             pass
-        subprocess.Popen(
-            argv,
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
 
     def handle_command(self, command: str) -> None:
         if command == "toggle":
@@ -978,419 +785,78 @@ class PickerWindow(QWidget):
         elif command == "open":
             self.show_picker()
         elif command == "close":
-            self.hide_picker()
+            self.close_picker()
         elif command == "quit":
             self.hide_picker()
             self.application.quit()
 
     def animate(self) -> None:
-        if not self.running:
-            self.timer.stop()
-            return
         now = time.monotonic()
-        dt = max(0.001, min(0.064, now - self.last_tick_at))
-        self.last_tick_at = now
-
-        spring_done = self.spring.step(dt)
-        # Asymmetric attack/decay envelope (ChromaticRimAurora physics)
-        alpha = 0.32 if self.aurora_target > self.aurora_energy else 0.08
-        self.aurora_energy += (self.aurora_target - self.aurora_energy) * alpha
-        if abs(self.aurora_target - 0.55) > 0.01 and (now - self.last_input_at) > 0.14:
-            self.aurora_target = 0.55
-
-        enter_done = (now - self.enter_started) * 1000.0 >= OPEN_MS
-        decode_done = (now - self.decode_started) * 1000.0 >= DECODE_MS
-        idle_expired = (now - self.last_input_at) >= IDLE_SLEEP_SEC
-
-        self.update()
-        if spring_done and enter_done and decode_done and idle_expired:
-            self.timer.stop()
-
-    @staticmethod
-    def _ease_out(value: float) -> float:
-        rem = 1.0 - max(0.0, min(1.0, value))
-        return 1.0 - rem * rem * rem
-
-    @staticmethod
-    def _visible_bounds(count: int) -> tuple[int, int]:
-        if count <= 0:
-            return 0, -1
-        max_slots = VISIBLE_RADIUS * 2 + 1
-        if count >= max_slots:
-            return -VISIBLE_RADIUS, VISIBLE_RADIUS
-        right = count // 2
-        left = count - 1 - right
-        return -left, right
-
-    # ── Drawing Primitives ────────────────────────────────────────────────────
-    def _draw_surface_box(
-        self,
-        p: QPainter,
-        rect: QRectF,
-        radius: float,
-        fill: QColor,
-        *,
-        top_rim_alpha: int = 44,
-        shadow_alpha: int = 125,
-        ember_rim: bool = False,
-    ) -> None:
-        p.save()
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        if shadow_alpha > 0:
-            layers = 9
-            max_expand = 22.0 if shadow_alpha >= 110 else 10.0
-            max_dy = 13.0 if shadow_alpha >= 110 else 5.0
-            for step_i in range(layers, 0, -1):
-                frac = step_i / float(layers)
-                expand = max_expand * frac
-                dy = max_dy * frac
-                falloff = math.exp(-frac * frac * 2.35)
-                layer_alpha = max(1, int(round((shadow_alpha / 3.4) * falloff)))
-                sh = QPainterPath()
-                sh.addRoundedRect(
-                    rect.adjusted(-expand, -expand * 0.72 + dy, expand, expand * 0.85 + dy),
-                    radius + expand * 0.55,
-                    radius + expand * 0.55,
-                )
-                p.fillPath(sh, QColor(0, 0, 0, layer_alpha))
-
-        body = QPainterPath()
-        body.addRoundedRect(rect, radius, radius)
-        p.fillPath(body, fill)
-
-        rim = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        if ember_rim:
-            rim.setColorAt(0.0, QColor(255, 143, 113, 150))
-            rim.setColorAt(0.46, QColor(255, 255, 255, 36))
-            rim.setColorAt(1.0, QColor(123, 92, 255, 86))
-        else:
-            rim.setColorAt(0.0, QColor(255, 255, 255, top_rim_alpha))
-            rim.setColorAt(0.5, QColor(255, 255, 255, max(8, top_rim_alpha // 3)))
-            rim.setColorAt(1.0, QColor(255, 255, 255, max(10, top_rim_alpha // 2)))
-        p.setPen(QPen(rim, 1.2))
-        p.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius - 0.5, radius - 0.5)
-        p.restore()
-
-    def _draw_squircle_icon(
-        self,
-        p: QPainter,
-        rect: QRectF,
-        pm: QPixmap,
-        radius: float,
-        fallback_name: str,
-    ) -> None:
-        p.save()
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        well = QPainterPath()
-        well.addRoundedRect(rect, radius, radius)
-        p.fillPath(well, C_ICON_WELL)
-
-        if not pm.isNull():
-            p.save()
-            p.setClipPath(well)
-            inset = rect.width() * 0.14
-            target = rect.adjusted(inset, inset, -inset, -inset)
-            scaled = pm.scaled(
-                max(1, int(round(target.width()))),
-                max(1, int(round(target.height()))),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            dx = target.x() + (target.width() - scaled.width()) / 2.0
-            dy = target.y() + (target.height() - scaled.height()) / 2.0
-            p.drawPixmap(QPointF(dx, dy), scaled)
-            p.restore()
-        else:
-            p.setPen(C_EMBER)
-            p.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), max(12, int(rect.height() * 0.42)), QFont.Weight.DemiBold))
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, (fallback_name[:1] or "?").upper())
-
-        rim = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 38))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 12))
-        p.setPen(QPen(rim, 1.0))
-        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
-        p.restore()
-
-    def _draw_key_chip(self, p: QPainter, x: float, y: float, label: str, *, active: bool = False) -> float:
-        p.save()
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        font = self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 11, QFont.Weight.Medium)
-        p.setFont(font)
-        w = float(p.fontMetrics().horizontalAdvance(label) + 14)
-        rect = QRectF(x, y, w, 22.0)
-        chip = QPainterPath()
-        chip.addRoundedRect(rect, 6.0, 6.0)
-        p.fillPath(chip, QColor(255, 143, 113, 34) if active else QColor(255, 255, 255, 15))
-        p.setPen(QPen(QColor(255, 143, 113, 105) if active else QColor(255, 255, 255, 32), 1.0))
-        p.drawRoundedRect(rect, 6.0, 6.0)
-        p.setPen(C_EMBER if active else C_MUTED)
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
-        p.restore()
-        return w
-
-    def render_scene(self, painter: QPainter, *, now: float | None = None) -> None:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        t_now = time.monotonic() if now is None else now
-        if self.reduced_motion:
-            enter = 1.0
-            decode_p = 1.0
-            drift_t = 0.0
-        else:
-            enter_raw = (t_now - self.enter_started) * 1000.0 / OPEN_MS if self.enter_started else 1.0
-            enter = self._ease_out(enter_raw)
-            decode_raw = (t_now - self.decode_started) * 1000.0 / DECODE_MS if self.decode_started else 1.0
-            decode_p = max(0.0, min(1.0, decode_raw))
-            drift_t = t_now - self.ambient_origin
-
-        stage = self.stage_rect()
-        cx = stage.center().x()
-        cy = stage.center().y()
-
-        painter.save()
-        painter.setOpacity(0.35 + 0.65 * enter)
-        if enter < 0.999:
-            s = 0.955 + 0.045 * enter
-            painter.translate(cx, cy)
-            painter.scale(s, s)
-            painter.translate(-cx, -cy)
-
-        # 1. Opaque-glass dark-ember stage card (zero background text bleed)
-        self._draw_surface_box(
-            painter,
-            stage,
-            STAGE_RADIUS,
-            C_STAGE_FILL,
-            top_rim_alpha=48,
-            shadow_alpha=145,
-            ember_rim=True,
-        )
-
-        # 2. Strictly clipped ChromaticRimAurora along lower 32% rim
-        painter.save()
-        stage_clip = QPainterPath()
-        stage_clip.addRoundedRect(stage, STAGE_RADIUS, STAGE_RADIUS)
-        painter.setClipPath(stage_clip)
-
-        energy = self.aurora_energy
-        anchors = (
-            (cx - 175.0 + math.sin(drift_t * 2.0 * math.pi / 6.7) * 28.0, C_EMBER, int(76 * energy), 195.0),
-            (cx + 8.0 + math.cos(drift_t * 2.0 * math.pi / 8.9) * 34.0, C_VIOLET, int(86 * energy), 210.0),
-            (cx + 190.0 + math.sin(drift_t * 2.0 * math.pi / 11.3) * 26.0, C_CYAN, int(70 * energy), 190.0),
-        )
-        for ax, base_col, alpha, radius in anchors:
-            a0 = max(0, min(255, alpha))
-            grad = QRadialGradient(QPointF(ax, stage.bottom() + 30.0), radius * (0.90 + 0.12 * energy))
-            grad.setColorAt(0.0, QColor(base_col.red(), base_col.green(), base_col.blue(), a0))
-            grad.setColorAt(0.55, QColor(base_col.red(), base_col.green(), base_col.blue(), int(a0 * 0.35)))
-            grad.setColorAt(1.0, QColor(base_col.red(), base_col.green(), base_col.blue(), 0))
-            painter.fillRect(stage, grad)
-        painter.restore()
-
-        # 3. Header bar: search query (or placeholder) left, scope + key hints right
-        hdr_y = stage.y() + 18.0
-        painter.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 13, QFont.Weight.DemiBold))
-        painter.setPen(C_EMBER)
-        painter.drawText(QRectF(stage.x() + 24.0, hdr_y, 22.0, 22.0), Qt.AlignmentFlag.AlignVCenter, "⌕")
-
-        if self.query:
-            painter.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 14, QFont.Weight.DemiBold))
-            painter.setPen(C_INK_BRIGHT)
-            q_rect = QRectF(stage.x() + 48.0, hdr_y, 350.0, 22.0)
-            elided_q = painter.fontMetrics().elidedText(self.query, Qt.TextElideMode.ElideLeft, 330)
-            painter.drawText(q_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_q)
-            caret_x = stage.x() + 50.0 + painter.fontMetrics().horizontalAdvance(elided_q)
-            painter.fillRect(QRectF(caret_x, hdr_y + 3.0, 2.0, 16.0), C_EMBER)
-        else:
-            painter.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 13))
-            painter.setPen(C_MUTED)
-            painter.drawText(
-                QRectF(stage.x() + 48.0, hdr_y, 320.0, 22.0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                "Type to filter (ru/en)…",
-            )
-
-        # Right chips: Scope + Counter + Controls
-        count = len(self.filtered)
-        pos_str = f"{self.selected + 1:02d}/{count:02d}" if count else "00/00"
-        scope_lbl = f"{'All' if self.scope == 'all' else 'Apps'} {pos_str}"
-        kx = stage.right() - 24.0
-        for text, active in reversed([
-            (scope_lbl, self.scope == "all" or self.used_game_fallback),
-            ("Tab", False),
-            ("← →", False),
-            ("↵", False),
-            ("Esc", False),
-        ]):
-            font_probe = self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 11, QFont.Weight.Medium)
-            painter.setFont(font_probe)
-            chip_w = float(painter.fontMetrics().horizontalAdvance(text) + 14)
-            kx -= chip_w
-            self._draw_key_chip(painter, kx, hdr_y, text, active=active)
-            kx -= 6.0
-
-        # 4. Empty state OR Normalized 7-Card Symmetric Cascade
-        if not self.filtered:
-            painter.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 16, QFont.Weight.DemiBold))
-            painter.setPen(C_INK)
-            painter.drawText(
-                QRectF(stage.x(), cy - 22.0, stage.width(), 26.0),
-                Qt.AlignmentFlag.AlignCenter,
-                f"No match for “{self.query}”",
-            )
-            painter.setFont(self._font(("JetBrainsMono Nerd Font Mono", "Maple Mono"), 12))
-            painter.setPen(C_DIM)
-            painter.drawText(
-                QRectF(stage.x(), cy + 6.0, stage.width(), 22.0),
-                Qt.AlignmentFlag.AlignCenter,
-                "Press Esc to clear query or Tab to include all categories",
-            )
-            painter.restore()
+        if self.close_started is not None and now - self.close_started >= CLOSE_SECONDS:
+            self.hide_picker()
             return
+        if not self.isExposed():
+            return
+        if not self.spring.settled():
+            self.spring.step(now - self.last_tick_at)
+        self.last_tick_at = now
+        self.update()
 
-        painter.save()
-        deck_clip = QPainterPath()
-        deck_clip.addRoundedRect(stage.adjusted(10.0, 44.0, -10.0, -60.0), 18.0, 18.0)
-        painter.setClipPath(deck_clip)
+    def initializeGL(self) -> None:
+        # Qt can create its EGL context surfaceless first. NVIDIA then keeps
+        # GL_NONE as the default read/draw buffer even after mapping the window.
+        tide.gl.glDrawBuffer(tide.gl.GL_BACK)
+        tide.gl.glReadBuffer(tide.gl.GL_BACK)
+        self.renderer = tide.Renderer()
 
-        min_dist, max_dist = self._visible_bounds(count)
-        # Include 1 extra neighbor on each side when spring is mid-flight so incoming card fades smoothly
-        if count > (VISIBLE_RADIUS * 2 + 1) and abs(self.spring.position) > 0.02:
-            distances = list(range(min_dist - 1, max_dist + 2))
-        else:
-            distances = list(range(min_dist, max_dist + 1))
+    def paintGL(self) -> None:
+        if self.running and self.renderer is not None:
+            now = time.monotonic()
+            if self.enter_started is None:
+                self.enter_started = now
+            opening = (now - self.enter_started) * 1.55
+            closing = (now - self.close_started) * .82 / CLOSE_SECONDS if self.close_started is not None else -1.
+            motion = tide.Motion(now % 8., opening, closing, self.spring.position,
+                                 min(1., abs(self.spring.velocity) / 8.))
+            if self.reduced_motion:
+                motion = tide.Motion(0., 1., -1., 0., 0.)
+            self.render_scene(self.renderer, motion)
 
-        spread = 0.82 + 0.18 * enter
-        distances.sort(key=lambda d: abs(d + self.spring.position), reverse=True)
+    def render_scene(self, renderer: tide.Renderer, motion: tide.Motion, *, dark_backdrop: bool = False) -> None:
+        self.painted = motion.lenses(len(self.filtered), self.selected)
+        keys = {lens.index: self.filtered[lens.index]["id"] for lens in self.painted}
+        running = {i for i in keys if self.workspace_for_app(self.filtered[i]) is not None}
+        ratio = self.devicePixelRatio()
+        renderer.draw(round(self.width() * ratio), round(self.height() * ratio), motion, self.painted,
+                      self.caption(), keys, lambda i: self.icons.pixmap(self.filtered[i], self.application.style()),
+                      running, dark_backdrop=dark_backdrop)
 
-        for distance in distances:
-            index = (self.selected + distance) % count
-            app = self.filtered[index]
-            painted_d = float(distance) + self.spring.position
-            ad = abs(painted_d)
-            if ad > 3.65:
-                continue
-
-            scale = max(0.56, 1.0 - ad * 0.12)
-            edge_fade = 1.0 if ad <= 2.75 else max(0.0, (3.65 - ad) / 0.90)
-            card_opacity = max(0.18, 1.0 - ad * 0.18) * edge_fade
-
-            cw = CARD_BASE_W * scale
-            ch = CARD_BASE_H * scale
-            card_x = cx + painted_d * CARD_STEP_X * spread - cw / 2.0
-            card_y = (cy - 14.0) - ch / 2.0 + ad * 6.0
-            crect = QRectF(card_x, card_y, cw, ch)
-            is_hero = ad < 0.48
-
-            painter.save()
-            painter.setOpacity(card_opacity)
-            pm = self.icons.pixmap(app, self.style())
-
-            self._draw_surface_box(
-                painter,
-                crect,
-                CARD_BASE_R * scale,
-                C_CARD_ACTIVE if is_hero else C_CARD_IDLE,
-                top_rim_alpha=62 if is_hero else 26,
-                shadow_alpha=95 if is_hero else 42,
-                ember_rim=is_hero,
-            )
-
-            # Subtle ambient reflection of the icon's own color inside the active hero card
-            if is_hero and not pm.isNull():
-                tint = self.icons.dominant_tint(app, pm)
-                painter.save()
-                cclip = QPainterPath()
-                cclip.addRoundedRect(crect, CARD_BASE_R * scale, CARD_BASE_R * scale)
-                painter.setClipPath(cclip)
-                ig = QRadialGradient(QPointF(crect.center().x(), crect.y() + ch * 0.35), cw * 0.65)
-                ig.setColorAt(0.0, QColor(tint.red(), tint.green(), tint.blue(), 42))
-                ig.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
-                painter.fillRect(crect, ig)
-                painter.restore()
-
-            well_s = ICON_WELL_SIZE * scale
-            wrect = QRectF(crect.center().x() - well_s / 2.0, crect.y() + 15.0 * scale, well_s, well_s)
-            self._draw_squircle_icon(painter, wrect, pm, ICON_WELL_RADIUS * scale, str(app["name"]))
-
-            # Running indicator dot on card top-right
-            ws = self.workspace_for_app(app)
-            if ws is not None:
-                painter.save()
-                painter.setBrush(C_GREEN)
-                painter.setPen(Qt.PenStyle.NoPen)
-                dot_r = max(2.2, 3.4 * scale)
-                painter.drawEllipse(QPointF(crect.right() - 11.0 * scale, crect.y() + 11.0 * scale), dot_r, dot_r)
-                painter.restore()
-
-            lbl_font = self._font(
-                ("JetBrainsMono Nerd Font Mono", "Maple Mono"),
-                max(9, int(round(11.0 * scale))),
-                QFont.Weight.DemiBold if is_hero else QFont.Weight.Normal,
-            )
-            painter.setFont(lbl_font)
-            painter.setPen(C_INK_BRIGHT if is_hero else C_MUTED)
-            elided_card = painter.fontMetrics().elidedText(
-                str(app["name"]),
-                Qt.TextElideMode.ElideRight,
-                max(24, int(crect.width() - 14.0)),
-            )
-            painter.drawText(
-                QRectF(crect.x() + 7.0, crect.bottom() - 31.0 * scale, crect.width() - 14.0, 21.0 * scale),
-                Qt.AlignmentFlag.AlignCenter,
-                elided_card,
-            )
-            painter.restore()
-
-        painter.restore()
-
-        # 5. Always-visible Editorial Hero Title + Subtitle Telemetry
-        hero = self.filtered[self.selected]
-        hero_title = decode_wave_text(str(hero["name"]), decode_p)
-        painter.setFont(self._font(("Maple Mono", "JetBrainsMono Nerd Font Mono"), 18, QFont.Weight.Bold))
-        painter.setPen(C_INK_BRIGHT)
-        painter.drawText(
-            QRectF(stage.x() + 36.0, stage.bottom() - 56.0, stage.width() - 72.0, 24.0),
-            Qt.AlignmentFlag.AlignCenter,
-            hero_title,
-        )
-
-        meta_parts: list[str] = [str(hero["id"])]
-        hero_ws = self.workspace_for_app(hero)
-        if hero_ws is not None:
-            meta_parts.append(f"● WS {hero_ws}")
-        if hero.get("is_game"):
-            meta_parts.append("Game")
-        elif str(hero["id"]) in self.pins:
-            meta_parts.append("★ Pinned")
-        elif hero.get("generic_name"):
-            short_gen = str(hero["generic_name"])
-            if len(short_gen) <= 34:
-                meta_parts.append(short_gen)
-        if len(meta_parts) == 1:
-            meta_parts.append("uwsm app" if shutil.which("uwsm") else "xdg launch")
-
-        painter.setFont(self._font(("JetBrainsMono Nerd Font Mono", "Maple Mono"), 11))
-        painter.setPen(C_GREEN if hero_ws is not None else (C_YELLOW if hero.get("is_game") else QColor(220, 223, 228, 170)))
-        subtitle = "   ·   ".join(meta_parts)
-        elided_sub = painter.fontMetrics().elidedText(subtitle, Qt.TextElideMode.ElideRight, int(stage.width() - 80.0))
-        painter.drawText(
-            QRectF(stage.x() + 40.0, stage.bottom() - 31.0, stage.width() - 80.0, 18.0),
-            Qt.AlignmentFlag.AlignCenter,
-            elided_sub,
-        )
-
-        painter.restore()
-
-    def paintEvent(self, _event: Any) -> None:
-        painter = QPainter(self)
-        self.render_scene(painter)
-        painter.end()
+    def caption(self) -> tide.Caption:
+        scope = "ВСЕ" if self.scope == "all" else "ПРИЛОЖЕНИЯ"
+        if self.used_game_fallback:
+            scope = "ИГРЫ"
+        if not self.filtered:
+            return tide.Caption(scope, "Ничего не найдено", self.query, "Esc — очистить" if self.query else "")
+        index = self.painted[-1].index if self.painted else self.selected
+        app = self.filtered[index]
+        detail = []
+        if self.query or self.scope == "all":
+            detail.append(f"{index + 1} / {len(self.filtered)}")
+        workspace = self.workspace_for_app(app)
+        if workspace:
+            detail.append(f"WS {workspace}")
+        if app["id"] in self.pins:
+            detail.append("Закреплено")
+        if app["is_game"] and not self.used_game_fallback:
+            detail.append("Игра")
+        if self.query:
+            detail.append(app["id"])
+        return tide.Caption(scope, app["name"], self.query, "  ·  ".join(detail))
 
     # ── Keyboard & Pointer Interaction ────────────────────────────────────────
     def keyPressEvent(self, event: Any) -> None:
+        if not self.running or self.close_started is not None:
+            return
         key = event.key()
         mods = event.modifiers()
 
@@ -1413,7 +879,7 @@ class PickerWindow(QWidget):
             if self.query:
                 self.update_query("")
             else:
-                self.hide_picker()
+                self.close_picker()
         elif key == Qt.Key.Key_Backspace:
             if mods & Qt.KeyboardModifier.ControlModifier:
                 self.update_query("")
@@ -1429,6 +895,8 @@ class PickerWindow(QWidget):
         event.accept()
 
     def wheelEvent(self, event: Any) -> None:
+        if not self.running or self.close_started is not None:
+            return
         delta = event.angleDelta().y() or event.angleDelta().x()
         if delta > 0:
             self.step(-1)
@@ -1436,44 +904,38 @@ class PickerWindow(QWidget):
             self.step(1)
         event.accept()
 
-    def mouseMoveEvent(self, event: Any) -> None:
-        if self.running and not self.reduced_motion:
-            self.last_input_at = time.monotonic()
-            if not self.timer.isActive():
-                self.last_tick_at = self.last_input_at
-                self.timer.start()
-        super().mouseMoveEvent(event)
-
     def mousePressEvent(self, event: Any) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
+        if not self.running or self.close_started is not None or event.button() != Qt.MouseButton.LeftButton:
             return
-        pos = event.position()
-        stage = self.stage_rect()
-        if not stage.contains(pos):
-            self.hide_picker()
-            event.accept()
-            return
-        if not self.filtered:
-            event.accept()
-            return
-
-        # Clicking the top-right scope chip toggles Apps <-> All
-        if pos.y() <= stage.y() + 44.0 and pos.x() >= stage.right() - 280.0:
+        scale, x, y = tide.layout(self.width(), self.height())
+        point = (event.position() - QPointF(x, y)) / scale
+        if tide.SCOPE.contains(point):
             self.toggle_scope()
-            event.accept()
-            return
-
-        min_dist, max_dist = self._visible_bounds(len(self.filtered))
-        distance = round((pos.x() - stage.center().x()) / CARD_STEP_X)
-        distance = max(min_dist, min(max_dist, distance))
-        if distance == 0:
-            self.launch_selected()
+        elif tide.TITLE.contains(point) and self.filtered:
+            if self.painted and self.painted[-1].index == self.selected:
+                self.launch_selected()
         else:
-            self.step(distance)
+            for lens in reversed(self.painted):
+                if lens.contains(point):
+                    if lens.index == self.selected:
+                        self.launch_selected()
+                    else:
+                        # Input may have advanced the target since the last paint.
+                        self.step(lens.distance if (self.selected + lens.distance) % len(self.filtered) == lens.index
+                                  else lens.index - self.selected)
+                    break
+            else:
+                self.close_picker()
         event.accept()
 
+    def focusInEvent(self, event: Any) -> None:
+        self.focused_since_show = self.running
+        super().focusInEvent(event)
+
     def focusOutEvent(self, event: Any) -> None:
-        if self.running:
+        # A hide followed immediately by another toggle can deliver the previous
+        # Wayland surface's focus-out after the new show, before its focus-in.
+        if self.focused_since_show:
             self.hide_picker()
         super().focusOutEvent(event)
 
@@ -1497,16 +959,9 @@ def render_offscreen_png(
     window.rebuild_filter(preserve_selection=False)
     if window.filtered:
         window.selected = max(0, min(len(window.filtered) - 1, select))
-    window.aurora_energy = 0.85 if query else 0.65
-
-    image = QImage(WINDOW_WIDTH, WINDOW_HEIGHT, QImage.Format_ARGB32_Premultiplied)
-    image.fill(QColor("#21252b") if dark_backdrop else Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    now = time.monotonic()
-    window.enter_started = now - 1.0
-    window.decode_started = now - 1.0
-    window.render_scene(painter, now=now)
-    painter.end()
+    with tide.offscreen(WINDOW_WIDTH, WINDOW_HEIGHT) as renderer:
+        window.render_scene(renderer, tide.Motion(0., 1., -1., 0., 0.), dark_backdrop=dark_backdrop)
+        image = tide.read_frame(WINDOW_WIDTH, WINDOW_HEIGHT)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not image.save(str(output_path)):
@@ -1538,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
             query=args.query,
             select=args.select,
             scope=args.scope,
-            reduced_motion=args.reduced_motion or True,
+            reduced_motion=True,
             dark_backdrop=args.dark_backdrop,
         )
         return 0
@@ -1555,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_file=cache_override,
         reduced_motion=args.reduced_motion,
     )
-    sock = runtime_dir() / "overlay.sock"
+    sock = runtime_dir() / "tide.sock"
     server = CommandServer(sock, window.command_signal)
     server.start()
 
