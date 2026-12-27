@@ -206,9 +206,6 @@ while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/skills)
 while IFS= read -r -d '' f; do
-  link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
-done < <(list_repo_files "$REPO" omp/skill-bundles)
-while IFS= read -r -d '' f; do
   [[ $f == agents/skills/tern-peer/* ]] && continue
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
