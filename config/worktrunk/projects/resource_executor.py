@@ -145,13 +145,34 @@ def monitor(registry, backend, base, unit, samples):
         rate = max(0, used-job.get('last_usage', used))/dt
         job['last_sample'], job['last_usage'] = now, used
         if available >= GIB+jitter and job.get('elastic'):
-            pressure = dict(line.split('=', 1) for line in
-                            (root / 'memory.pressure').read_text().splitlines()[0].split()[1:])
+            try:
+                pressure_lines = (root / 'memory.pressure').read_text().splitlines()
+            except FileNotFoundError:
+                if backend.scope_root(unit) is None:
+                    registry.save(state)
+                    return
+                raise
+            pressure = (dict(line.split('=', 1) for line in pressure_lines[0].split()[1:])
+                        if pressure_lines else {})
             # A margin on measured growth gives the control plane time to react;
             # no guarantee is made for instantaneous allocations.
             target = round_up(used + max(STEP, int(rate*3), used*3//10))
             if used >= job['memory_high']-STEP or (float(pressure.get('avg10', 0)) > 1 and rate > 0):
-                usage = {name: backend.memory_usage(name) for name in state['jobs']}
+                usage = {}
+                for name in state['jobs']:
+                    try:
+                        usage[name] = backend.memory_usage(name)
+                    except FileNotFoundError:
+                        if backend.scope_root(name) is None:
+                            if name == unit:
+                                registry.save(state)
+                                return
+                            usage[name] = 0
+                            continue
+                        raise
+                if backend.scope_root(unit) is None:
+                    registry.save(state)
+                    return
                 if grow(state, backend, registry, base, unit, target, available, usage, jitter):
                     return
         registry.save(state)

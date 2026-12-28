@@ -717,6 +717,129 @@ class CollectedCgroupTests(unittest.TestCase):
             with self.assertRaises(guard.GuardError):
                 backend.stop(SCOPE)
 
+    def _make_monitor_fixture(self, tmp, *, extra_jobs=None, used_bytes=None, memory_high=None):
+        run_dir = Path(tmp) / 'run'
+        run_dir.mkdir(mode=0o700)
+        registry = guard.Registry(run_dir)
+        cgroup = Path(tmp) / 'cgroup'
+        cgroup.mkdir()
+        (cgroup / 'memory.stat').write_text('file 0\nshmem 0\nslab_reclaimable 0\n')
+        limit = 4 * G
+        high = memory_high if memory_high is not None else 3 * G
+        jobs = {
+            SCOPE: {
+                **job(limit=limit),
+                'elastic': True,
+                'ceiling': 8 * G,
+                'memory_high': high,
+                'runtime': 600,
+                'policy_version': 2,
+                'tasks': 256,
+            }
+        }
+        budget = limit
+        if extra_jobs:
+            for name, rec in extra_jobs.items():
+                jobs[name] = rec
+                budget += rec['limit']
+        state = {'budget': budget, 'jobs': jobs, 'policy_version': 2}
+        with registry.lock():
+            registry.save(state)
+        return registry, cgroup, used_bytes if used_bytes is not None else high
+
+    def test_monitor_tolerates_reaped_cgroup_before_memory_pressure_read(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(tmp)
+            # memory.pressure does NOT exist (simulating cgroup reaped right after memory.stat/memory_usage).
+            backend = unittest.mock.Mock()
+            backend.scope_root.side_effect = [cgroup, None]
+            backend.memory_usage.return_value = used
+            with patch.object(guard, 'mem_available', return_value=16 * G):
+                executor.monitor(registry, backend, guard, SCOPE, [])
+            saved = registry.load()['jobs'][SCOPE]
+            self.assertEqual(saved['peak'], used)
+
+    def test_monitor_surfaces_missing_memory_pressure_on_live_scope(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(tmp)
+            backend = unittest.mock.Mock()
+            # Scope stays live (non-None) when re-checked after FileNotFoundError.
+            backend.scope_root.side_effect = [cgroup, cgroup]
+            backend.memory_usage.return_value = used
+            with patch.object(guard, 'mem_available', return_value=16 * G):
+                with self.assertRaises(FileNotFoundError):
+                    executor.monitor(registry, backend, guard, SCOPE, [])
+
+    def test_monitor_tolerates_reaped_cgroup_during_growth_memory_usage_read(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(tmp)
+            (cgroup / 'memory.pressure').write_text('some avg10=5.00 avg60=1.00 avg300=0.50 total=100\n')
+            backend = unittest.mock.Mock()
+            # First scope_root returns cgroup; after growth-loop memory_usage raises ENOENT, scope_root returns None.
+            backend.scope_root.side_effect = [cgroup, None]
+            backend.memory_usage.side_effect = [used, FileNotFoundError('cgroup reaped')]
+            with patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(executor, 'grow') as grow_mock:
+                executor.monitor(registry, backend, guard, SCOPE, [])
+            grow_mock.assert_not_called()
+            self.assertEqual(registry.load()['jobs'][SCOPE]['peak'], used)
+
+    def test_monitor_tolerates_reaped_peer_scope_during_growth_memory_usage_read(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(
+                tmp, extra_jobs={OTHER: {**job(limit=2 * G), 'policy_version': 2, 'tasks': 256}}
+            )
+            (cgroup / 'memory.pressure').write_text('some avg10=5.00 avg60=1.00 avg300=0.50 total=100\n')
+            backend = unittest.mock.Mock()
+            def scope_root_for(name):
+                return cgroup if name == SCOPE else None
+            backend.scope_root.side_effect = scope_root_for
+            calls = {'scope': 0}
+            def mem_usage_for(name):
+                if name == SCOPE:
+                    calls['scope'] += 1
+                    return used
+                raise FileNotFoundError('peer scope reaped')
+            backend.memory_usage.side_effect = mem_usage_for
+            with patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(executor, 'grow', return_value=True) as grow_mock:
+                executor.monitor(registry, backend, guard, SCOPE, [])
+            grow_mock.assert_called_once()
+            usage_arg = grow_mock.call_args.args[7]
+            self.assertEqual(usage_arg, {SCOPE: used, OTHER: 0})
+
+    def test_monitor_skips_grow_when_unit_reaped_after_memory_usage_returns_zero(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(tmp)
+            (cgroup / 'memory.pressure').write_text('some avg10=5.00 avg60=1.00 avg300=0.50 total=100\n')
+            backend = unittest.mock.Mock()
+            # Initial scope_root succeeds; by the time growth checks scope_root again, unit was reaped.
+            backend.scope_root.side_effect = [cgroup, None]
+            backend.memory_usage.side_effect = [used, 0]
+            with patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(executor, 'grow') as grow_mock:
+                executor.monitor(registry, backend, guard, SCOPE, [])
+            grow_mock.assert_not_called()
+
+    def test_monitor_surfaces_memory_usage_error_on_live_scope(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, cgroup, used = self._make_monitor_fixture(tmp)
+            (cgroup / 'memory.pressure').write_text('some avg10=5.00 avg60=1.00 avg300=0.50 total=100\n')
+            backend = unittest.mock.Mock()
+            backend.scope_root.return_value = cgroup
+            backend.memory_usage.side_effect = [used, FileNotFoundError('unexpected live error')]
+            with patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(executor, 'grow') as grow_mock:
+                with self.assertRaises(FileNotFoundError):
+                    executor.monitor(registry, backend, guard, SCOPE, [])
+            grow_mock.assert_not_called()
+
 
 class ProfileStoreTests(unittest.TestCase):
     def test_profiles_path_uses_xdg_state_home_without_hardcoded_home(self):
