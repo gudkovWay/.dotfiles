@@ -235,6 +235,7 @@ while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
 link "$REPO" agents/skills/tern-android-deploy "$HOME/.gemini/config/skills/tern-android-deploy"
+link "$REPO" agents/skills/ui-craft "$HOME/.gemini/config/skills/ui-craft"
 if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
   link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
 fi

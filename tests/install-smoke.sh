@@ -69,6 +69,8 @@ for rule in verdict-first.md multipart-answer.md; do
   test "$TMP/h/.gemini/config/rules/$rule" -ef "$REPO/omp/rules/$rule"
 done
 test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$REPO/agents/skills/ui-craft/SKILL.md"
+test -L "$TMP/h/.gemini/config/skills/ui-craft"
+test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$TMP/h/.gemini/config/skills/ui-craft/SKILL.md"
 for ref in contexts.md foundations.md web.md native.md redesign-and-recovery.md concept-packs.md knowledge.md; do
   test "$TMP/h/.agents/skills/ui-craft/references/$ref" -ef "$REPO/agents/skills/ui-craft/references/$ref"
 done
@@ -112,6 +114,8 @@ test "$TMP/skills/.local/bin/omp-bridge" -ef "$TMP/priv/local/bin/omp-bridge"
 test "$TMP/skills/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test "$TMP/skills/.agents/skills/example/SKILL.md" -ef "$TMP/priv/agents/skills/example/SKILL.md"
 test -L "$TMP/skills/.agents/skills/ui-craft/SKILL.md"
+test -L "$TMP/skills/.gemini/config/skills/ui-craft"
+test "$TMP/skills/.agents/skills/ui-craft/SKILL.md" -ef "$TMP/skills/.gemini/config/skills/ui-craft/SKILL.md"
 test -L "$TMP/skills/.gemini/config/rules/verdict-first.md"
 test -L "$TMP/skills/.gemini/config/rules/multipart-answer.md"
 grep -qx personal "$TMP/skills/.omp/agent/config.yml"
