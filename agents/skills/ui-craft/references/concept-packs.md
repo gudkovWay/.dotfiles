@@ -2,6 +2,8 @@
 
 Applies **only** when concept exploration or redesign variants are explicitly requested — never as an automatic tax on routine fixes or straightforward implementation.
 
+- **Personal native C1/C2 exploration** (Tern, Quickshell/Noctalia, Hyprland, Qt, Android, TUI): also load `references/native-concepts.md` for divergence, Subtraction test, medium selection, and the 5-axis native rubric.
+
 ## 1. Three-Tier Concept Contract
 
 | Tier | When to Use | Mandatory Deliverables |

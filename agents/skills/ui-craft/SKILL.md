@@ -54,6 +54,7 @@ Load **only** the reference file(s) required for the active task (`agents/skills
 | `references/foundations.md` | Checking typography, OKLCH/WCAG/APCA contrast, concentric geometry, states, 12 Motion Laws, Anti-Slop |
 | `references/web.md` | Building Web apps, landings, docs, AI web, Vue/Nuxt/React stacks, 2026 CSS baseline, Taste bridge |
 | `references/native.md` | Building Tern (`stencil_ui`/WGSL), Quickshell/Noctalia, Qt, Android APK, or TUI |
+| `references/native-concepts.md` | Running personal native C1/C2 creative exploration only (never work-repo web packs) |
 | `references/redesign-and-recovery.md` | Running bounded fixes, full redesign matrix, dense-ops playbooks, or Visual Recovery Loop |
 | `references/concept-packs.md` | Building C1/C2/C3 interactive concept packs, N-up comparisons, C1 image-heavy art direction (§5), or motion prototypes |
 | `references/knowledge.md` | Querying `ai ask --store design`, `design/wiki/`, `design/web/INDEX.md`, Refero CLI, or recording cases |

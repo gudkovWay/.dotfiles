@@ -42,3 +42,25 @@ Never import web DOM/CSS assumptions (hover-only cues, arbitrary pixel boxes, br
 - **Palette Degradation:** Verify legibility across truecolor, 256-color, and 16-color ANSI terminals, plus both dark and light terminal themes (e.g., Nibelung Dark & Light) without assuming a hardcoded dark canvas.
 - **Keyboard-Only Discoverability:** Every action must be reachable via keyboard with explicit mode/focus indicators, zero mouse-only affordances, predictable `Esc`/back behavior, and an inline/toggleable keybind footer.
 - **Truthful Async / Streaming:** Never block the input loop; separate render ticks from background I/O and show honest status indicators without flicker.
+
+## 5. Hyprland Compositor Choreography
+
+- **Source of truth:** Read `~/storage/projects/design/wiki/products/hyprland.md` and `~/storage/projects/design/wiki/products/desktop-ecosystem.md` before tuning compositor motion, borders, or framing.
+- **Motion & corners:** Use Hyprland's Lua spring curves (critically damped for window/workspace focus, mildly underdamped only for spatial reveal) and squircle geometry (`rounding_power=2` matched to shell radii).
+- **Framing & coexistence zones:** Respect active framing scripts and exclusive shell zones (top bar, lyrics/dock, OSD, notification lane); compositor animations must never clip layer-shell surfaces or fight shell-owned transitions.
+
+## 6. Creative License & Coexistence Laws (Personal Native)
+
+For personal native C1/C2 creative exploration, load `references/native-concepts.md` and `~/storage/projects/design/wiki/references/native-creative-atlas.md`.
+
+- **Creative License Split:**
+  - *Engineering Invariants* (Authority Levels 1–3 — untouchable): `0ms` power paths, focus truthfulness, untouched wallpaper pixels, and RAM/GPU/idle budgets.
+  - *Product Identity* (evolvable in C1/C2): signature materials, spatial topology, kinetic voice, and chrome silhouette.
+  - *Implementation Accidents* (discard freely): stock defaults like CachyOS borders or generic Primer cards. *Existing ≠ approved; Familiar ≠ intentional.*
+- **Expressiveness & Coexistence Laws:**
+  - **Constant character, event-driven motion:** *Expressiveness is constant; motion is event-driven.* Static form carries identity; idle surfaces stay still.
+  - **Frequency Tax:** Higher-frequency actions get less spectacle; destructive confirms demand clarity and zero theater.
+  - **One Hero at a Time:** Only one surface claims visual attention simultaneously; secondary layers recede.
+  - **Dual-Backdrop Law (mandatory for wallpaper-facing overlays):** Test **2 contrasting wallpapers × 2 states** — empty live `skwd` (wallpaper + bar + lyrics) AND dense dark Tern window — statically right at C1.
+  - **Wayland Behind-Window Limit:** Wayland clients cannot sample pixels behind them; never fake behind-window refraction with muddy drop shadows bleeding over code.
+  - **Diegetic Integration:** On wallpapered shells, chrome emerges from surface optics and composition — reject generic web-card defaults and foreign object metaphors disconnected from the wallpaper.
