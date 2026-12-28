@@ -31,9 +31,11 @@ Test **both** the **400ms transition moment** AND the **8-hour resting state** i
 
 ## 4. Cost, Efficiency & Polish Guardrails
 
+- **Topology-Before-Texture Stop-Loss:** Lock spatial topology, silhouette, and edge-anchoring first in cheap geometry before running shader/image passes — ban blind 5–10-round shotgun generation loops and multi-app showcase collages (**Single-Surface Concept Rule**: show one coherent target surface per concept).
 - **Ban QHD 60fps MP4 renders in C1:** Validate the metaphor first on lightweight static frames or interactive Canvas2D/WebGL2 before recording motion.
 - **Inspection resolution split:** Use **contact sheets (`2×3` / `4×2`)** for C1 selection to avoid context-window image bloat; switch to **1:1 original crops** for C3 polish so seam and typography defects cannot hide.
 - **Mandatory C3 Visual-Defect Polish Pass:** Before shipping, audit seam/crop collisions, bright-zone label contrast, active/search/empty state balance, and 2-wallpaper switch resilience (Dual-Backdrop Law from `references/native.md`).
+- **C3 Concept-to-Runtime Parity Gate:** Never silently downgrade an approved concept's silhouette, material kinship, or bar/edge joinery into a flat stock box during implementation; if a native constraint blocks a visual mechanic, stop and report the exact delta before simplifying.
 
 ## 5. Five-Axis Native Eval Rubric
 
