@@ -2,7 +2,7 @@
 
 Applies **only** when concept exploration or redesign variants are explicitly requested — never as an automatic tax on routine fixes or straightforward implementation.
 
-- **Personal native C1/C2 exploration** (Tern, Quickshell/Noctalia, Hyprland, Qt, Android, TUI): also load `references/native-concepts.md` for divergence, Subtraction test, medium selection, and the 5-axis native rubric.
+- **Personal native C1/C2 exploration & refinement** (Tern, Quickshell/Noctalia, Hyprland, Qt, Android, TUI): also load `references/native-concepts.md` for content/proportion-first framing, exploration vs refinement, lean medium selection, and defect-first blind review.
 
 ## 1. Three-Tier Concept Contract
 
@@ -49,6 +49,7 @@ Decision criterion:    <what observation/priority makes this option win>
 - **Approval & translation gate:**
   - **Choosing a concept ≠ authorization to implement, publish, or ship**, and a chosen concept is **not** a shipped production case.
   - When implementation is authorized, render only real API fields and approved controls (zero invented buttons/badges) and map every prototype surface, color, and radius into the target repo's semantic tokens.
+  - **C3 Concept-to-Runtime Parity:** Never silently downgrade an approved concept's silhouette, material kinship, or edge/bar joinery into a flat stock widget during implementation; if a native constraint blocks a visual mechanic, stop and report the exact delta before simplifying.
   - **Preserve rejected concept lessons:** Once the chosen direction ships and is recorded in `design/wiki/cases/`, fold the key ruled-out variants into the accepted case's 4-line `Rejected / Consequence` block (see `references/knowledge.md`) so disproved layouts and failure modes survive scratch cleanup.
 
 ## 5. Optional Two-Stage Visual Art-Direction Recipe (C1 Image-Heavy Only)
