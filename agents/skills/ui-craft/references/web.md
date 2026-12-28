@@ -9,7 +9,7 @@ Covers dense web applications, brand-bounded landings, editorial/greenfield site
 | **Dense Ops / B2B / Fintech** (`p2p-frontend`, `ecom-frontend`) | DS-Strict | Scan speed, auditability, `tabular-nums`, right-aligned numeric columns, left-aligned text/status, explicit 1-click actions, recoverable errors, zero decorative shaders. Reuse repo DS tokens/components; in `p2p-frontend`, `agent-override/rules/p2p-code.md` governs tokens and radii. |
 | **Brand-Bounded Landings** (`landing-luckypay`, `landing-payscrow`) | Brand-Bounded | Expressive composition, clear value proof, conversion flow, varied section rhythm — strictly inside the existing brand palette, typography, and factual claims (no rebranding). |
 | **Technical Docs** (`p2p-docs` / VitePress) | Documentation | Clear heading hierarchy, scannable navigation, accurate copyable code blocks, high-contrast light/dark themes, zero distracting chrome. |
-| **Greenfield / Editorial** | Art Direction | Start from subject/data inventory, pick one primary visual thesis, maintain craft across all subpages (not hero-only), verify real imagery and copy. |
+| **Greenfield / Editorial** | Art Direction | Start from subject/data inventory, pick one primary visual thesis, maintain craft across all subpages (not hero-only), verify real imagery and copy (for image-heavy C1 spikes, see `references/concept-packs.md` §5). |
 | **AI / Agentic Web** | Trust-Critical Overlay | Dual Message + Tool state machines (`references/contexts.md` §4), incremental markdown/code rendering without layout jank, sticky scroll that yields on upward scroll, non-focus-stealing tool cards, explicit HITL approval previews. |
 
 ## 2. Framework & Primitive Selection (2026 Verified Stacks)
