@@ -55,23 +55,96 @@ def profile_spec(repo_entry, profile):
     return profiles[profile]
 
 
+GENERATED_SCHEMA = 4
+SKIP_WALK_DIRS = frozenset({".nuxt", ".output", ".playground", "node_modules", ".git"})
+_TEST_FILE_SUFFIXES = (".test.ts", ".spec.ts", ".test.mts", ".spec.mts", ".test.js", ".spec.js")
+_FULL_HASH_EXTS = frozenset({".ts", ".mts", ".js", ".mjs", ".json"})
+_EXPORT_DECL_RE = re.compile(
+    rb"^[ \t]*export(?:(?:\s+type)?\s*\{[^}]*\}[^\r\n]*|\s+[^\r\n]*)",
+    re.M,
+)
+
+
+def _is_config_manifest(name):
+    return (
+        name in {"package.json", "package-lock.json", ".nuxtrc"}
+        or name.startswith("nuxt.config.")
+        or name.startswith("router.options.")
+        or (name.startswith("tsconfig") and name.endswith(".json"))
+    )
+
+
+def _hash_export_declarations(h, path):
+    data = path.read_bytes()
+    for match in _EXPORT_DECL_RE.findall(data):
+        h.update(match)
+        h.update(b"\n")
+
+
 def generated_key(root, dirs, depkey):
-    h = hashlib.sha256(depkey.encode())
+    h = hashlib.sha256(f"generated-schema:{GENERATED_SCHEMA}\0{depkey}\0".encode())
+    seen = set()
+
+    def hash_cfg(path):
+        rel_str = str(path.relative_to(root))
+        if rel_str in seen:
+            return
+        seen.add(rel_str)
+        h.update(b"cfg\0")
+        h.update(rel_str.encode())
+        h.update(b"\0")
+        h.update(path.read_bytes())
+        h.update(b"\0")
+
+    def hash_path_only(tag, path):
+        rel_str = str(path.relative_to(root))
+        if rel_str in seen:
+            return
+        seen.add(rel_str)
+        h.update(tag)
+        h.update(rel_str.encode())
+        h.update(b"\0")
+
+    # Root-level config/manifest files affect every layer/app prepare even when root itself isn't in `dirs`.
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and _is_config_manifest(entry.name):
+                hash_cfg(entry)
+
     for rel in dirs:
         base = root / rel
         if not base.is_dir():
             continue
         for current, directories, files in os.walk(base):
-            directories[:] = sorted(
-                d for d in directories if d not in {".nuxt", ".output", ".playground", "node_modules", ".git"}
-            )
+            directories[:] = sorted(d for d in directories if d not in SKIP_WALK_DIRS)
+            cur_path = Path(current)
+            rel_parts = cur_path.relative_to(base).parts
+            in_modules = "modules" in rel_parts
+            in_i18n = "i18n" in rel_parts
+            in_icons = "icons" in rel_parts
             for name in sorted(files):
-                path = Path(current) / name
-                if path.suffix not in {".ts", ".mts", ".vue"} or name.endswith((".test.ts", ".spec.ts")):
+                path = cur_path / name
+                if _is_config_manifest(name):
+                    hash_cfg(path)
                     continue
-                h.update(str(path.relative_to(root)).encode())
-                if path.suffix != ".vue":
-                    h.update(path.read_bytes())
+                if name.endswith(_TEST_FILE_SUFFIXES):
+                    continue
+                if (in_modules or in_i18n) and path.suffix in _FULL_HASH_EXTS:
+                    hash_cfg(path)
+                    continue
+                if path.suffix == ".vue":
+                    hash_path_only(b"vue\0", path)
+                elif in_icons and path.suffix == ".svg":
+                    hash_path_only(b"svg\0", path)
+                elif path.suffix in {".ts", ".mts"}:
+                    rel_str = str(path.relative_to(root))
+                    if rel_str not in seen:
+                        seen.add(rel_str)
+                        h.update(b"exp\0")
+                        h.update(rel_str.encode())
+                        h.update(b"\0")
+                        _hash_export_declarations(h, path)
+                        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -98,7 +171,7 @@ def step_status(root, spec, key):
         current_key = generated_key(root, hash_dirs, key)
         metadata = read_json(stamp) if stamp.exists() else {}
         current = (
-            metadata.get("schema") == 3
+            metadata.get("schema") == GENERATED_SCHEMA
             and metadata.get("key") == current_key
             and all((root / target).is_file() for target in outputs)
         )
@@ -212,7 +285,7 @@ def prepare(root, repo_entry, profile, key):
         missing = [target for target in step["outputs"] if not (root / target).is_file()]
         if missing:
             fail("prepare exited successfully but required output is missing: " + ", ".join(missing))
-        step["stamp"].write_text(json.dumps({"schema": 3, "key": step["key"]}) + "\n")
+        step["stamp"].write_text(json.dumps({"schema": GENERATED_SCHEMA, "key": step["key"]}) + "\n")
 
 
 def main():
