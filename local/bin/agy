@@ -46,4 +46,15 @@ if [ "$#" -eq 0 ] && [ -z "${TERN_AGY_ACP_GUARD:-}" ] && [ -n "${TERN_PANE:-}" ]
             ;;
     esac
 fi
+# Only Tern's per-pane route needs a private proxy namespace.
+if [ -n "${TERN_PANE:-}" ]; then
+    for route in "${HTTPS_PROXY:-}" "${https_proxy:-}" "${HTTP_PROXY:-}" "${http_proxy:-}"; do
+        case "$route" in
+            http://agy-*@127.0.0.1:*|http://127.0.0.1:0)
+                launcher=$(realpath "$0") || exit 1
+                exec /usr/bin/python3 -I "${launcher%/*}/../../tools/agy_route.py" "$REAL" "$@"
+                ;;
+        esac
+    done
+fi
 exec "$REAL" "$@"
