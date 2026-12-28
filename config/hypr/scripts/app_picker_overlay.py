@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tide — resident Wayland app picker for Hyprland (Super+D)."""
+"""Rift — resident Wayland app picker for Hyprland (Super+D)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ else:
     os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
 os.environ.setdefault("QT_WAYLAND_APP_ID", "q-app-picker")
 
-from PySide6.QtCore import QPointF, QProcess, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QProcess, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPixmap, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLWindow
 from PySide6.QtWidgets import QApplication, QStyle
@@ -36,7 +36,8 @@ WINDOW_HEIGHT = 1440
 ICON_RENDER_PX = tide.ICON_SIZE
 SPRING_OMEGA = 26.0
 MAX_VISUAL_OFFSET = 3.25
-CLOSE_SECONDS = .30
+OPEN_SECONDS = .39
+CLOSE_SECONDS = .27
 HALF_LIFE_MS = 7.0 * 24.0 * 3600.0 * 1000.0
 
 DEFAULT_FAVORITE_HINTS = (
@@ -462,7 +463,7 @@ class IconResolver:
             if not theme_ic.isNull():
                 pm = theme_ic.pixmap(QSize(ICON_RENDER_PX, ICON_RENDER_PX))
 
-        # A tray-size icon is visibly blurred in the large lens. Probe the
+        # A tray-size icon is visibly blurred beside the headline. Probe the
         # requested basename only, never walk every installed theme on input.
         if pm.width() < 96 and icon_value and Path(icon_value).name == icon_value:
             for base in (tide.data_dir().parent, Path("/usr/local/share"), Path("/usr/share")):
@@ -523,6 +524,26 @@ class CommandServer(threading.Thread):
                     self.signal.emit(command)
 
 
+def desktop_is_clear(monitor: Mapping[str, Any], clients: list[dict[str, Any]] | None) -> bool:
+    """Use the live wallpaper only when the focused workspace is known to be empty."""
+    active = monitor.get("activeWorkspace")
+    if clients is None or not isinstance(active, dict) or active.get("id") is None:
+        return False
+    visible = {active["id"]}
+    special = monitor.get("specialWorkspace")
+    if isinstance(special, dict) and special.get("id"):
+        visible.add(special["id"])
+    for client in clients:
+        if client.get("hidden") or not client.get("mapped", True):
+            continue
+        if client.get("pinned") and client.get("monitor") == monitor.get("id"):
+            return False
+        workspace = client.get("workspace")
+        if isinstance(workspace, dict) and workspace.get("id") in visible:
+            return False
+    return True
+
+
 class PickerWindow(QOpenGLWindow):
     command_signal = Signal(str)
 
@@ -548,10 +569,12 @@ class PickerWindow(QOpenGLWindow):
         self.setFormat(fmt)
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.renderer: tide.Renderer | None = None
-        self.painted: list[tide.Lens] = []
+        self.painted: list[tide.Row] = []
+        self.painted_scope = QRectF()
+        self.desktop = False
 
         self.cache_file = cache_file or (runtime_dir() / "apps.json")
-        self.open_flag = runtime_dir() / "tide.open"
+        self.open_flag = runtime_dir() / "rift.open"
         self.picker_state = state_dir()
         self.reduced_motion = reduced_motion or (
             os.environ.get("APP_PICKER_REDUCED_MOTION") == "1"
@@ -587,10 +610,10 @@ class PickerWindow(QOpenGLWindow):
         if self.running and self.screen() == screen:
             self.hide_picker()
 
-    def refresh_running_clients(self) -> None:
+    def refresh_running_clients(self) -> list[dict[str, Any]] | None:
         self.running_workspaces.clear()
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or os.environ.get("APP_PICKER_NO_HYPRCTL") == "1":
-            return
+            return None
         try:
             result = subprocess.run(
                 ["hyprctl", "clients", "-j"],
@@ -599,19 +622,18 @@ class PickerWindow(QOpenGLWindow):
                 text=True,
                 timeout=0.6,
             )
-            clients = json.loads(result.stdout) if result.returncode == 0 else []
-            if not isinstance(clients, list):
-                return
+            clients = json.loads(result.stdout) if result.returncode == 0 else None
+            if not isinstance(clients, list) or not all(isinstance(c, dict) for c in clients):
+                return None
             for client in clients:
-                if not isinstance(client, dict):
-                    continue
                 cls = str(client.get("class") or client.get("initialClass") or "").strip().casefold()
                 ws = client.get("workspace")
                 ws_name = str(ws.get("name", "")) if isinstance(ws, dict) else ""
                 if cls and ws_name and not ws_name.startswith("special:"):
                     self.running_workspaces.setdefault(cls, ws_name)
+            return clients
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-            pass
+            return None
 
     def workspace_for_app(self, app: Mapping[str, Any]) -> str | None:
         if not self.running_workspaces:
@@ -627,14 +649,17 @@ class PickerWindow(QOpenGLWindow):
                 return self.running_workspaces[key]
         return None
 
-    def place_on_focused_output(self) -> None:
+    def place_on_focused_output(self, clients: list[dict[str, Any]] | None) -> None:
         screen = self.application.primaryScreen()
+        self.desktop = False
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and os.environ.get("APP_PICKER_NO_HYPRCTL") != "1":
             try:
                 result = subprocess.run(["hyprctl", "monitors", "-j"], check=True, capture_output=True,
                                         text=True, timeout=.6)
-                name = next((m["name"] for m in json.loads(result.stdout) if m.get("focused")), None)
-                screen = next((s for s in self.application.screens() if s.name() == name), screen)
+                monitor = next((m for m in json.loads(result.stdout) if isinstance(m, dict) and m.get("focused")), None)
+                if monitor:
+                    screen = next((s for s in self.application.screens() if s.name() == monitor["name"]), screen)
+                    self.desktop = desktop_is_clear(monitor, clients)
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError):
                 pass
         if screen is not None:
@@ -696,9 +721,10 @@ class PickerWindow(QOpenGLWindow):
         else:
             self.selected = 0
 
-        # A new result set has no positional relationship with the previous arc.
+        # Search can change every index, including the row under the pointer.
         self.spring = Spring1D()
         self.painted.clear()
+        self.painted_scope = QRectF()
         self.update()
 
     def update_query(self, query: str) -> None:
@@ -713,9 +739,8 @@ class PickerWindow(QOpenGLWindow):
     def show_picker(self) -> None:
         self.scope = "apps"
         self.query = ""
-        self.refresh_running_clients()
+        self.place_on_focused_output(self.refresh_running_clients())
         self.load_apps()
-        self.place_on_focused_output()
         self.enter_started = None  # Start at the first drawable frame, after shader compilation.
         self.close_started = None
         self.last_tick_at = time.monotonic()
@@ -814,8 +839,9 @@ class PickerWindow(QOpenGLWindow):
             now = time.monotonic()
             if self.enter_started is None:
                 self.enter_started = now
-            opening = (now - self.enter_started) * 1.55
-            closing = (now - self.close_started) * .82 / CLOSE_SECONDS if self.close_started is not None else -1.
+            # Closing mid-entry must retract from the current extent, not keep expanding.
+            opening = ((self.close_started or now) - self.enter_started) / OPEN_SECONDS
+            closing = (now - self.close_started) / CLOSE_SECONDS if self.close_started is not None else -1.
             motion = tide.Motion(now % 8., opening, closing, self.spring.position,
                                  min(1., abs(self.spring.velocity) / 8.))
             if self.reduced_motion:
@@ -823,13 +849,15 @@ class PickerWindow(QOpenGLWindow):
             self.render_scene(self.renderer, motion)
 
     def render_scene(self, renderer: tide.Renderer, motion: tide.Motion, *, dark_backdrop: bool = False) -> None:
-        self.painted = motion.lenses(len(self.filtered), self.selected)
-        keys = {lens.index: self.filtered[lens.index]["id"] for lens in self.painted}
-        running = {i for i in keys if self.workspace_for_app(self.filtered[i]) is not None}
+        self.painted = motion.rows(len(self.filtered), self.selected)
+        self.painted_scope = motion.scope_rect()
+        entries = {row.index: (self.filtered[row.index]["id"], self.filtered[row.index]["name"])
+                   for row in self.painted}
+        running = {i for i in entries if self.workspace_for_app(self.filtered[i]) is not None}
         ratio = self.devicePixelRatio()
         renderer.draw(round(self.width() * ratio), round(self.height() * ratio), motion, self.painted,
-                      self.caption(), keys, lambda i: self.icons.pixmap(self.filtered[i], self.application.style()),
-                      running, dark_backdrop=dark_backdrop)
+                      self.caption(), entries, lambda i: self.icons.pixmap(self.filtered[i], self.application.style()),
+                      running, desktop=self.desktop, dark_backdrop=dark_backdrop)
 
     def caption(self) -> tide.Caption:
         scope = "ВСЕ" if self.scope == "all" else "ПРИЛОЖЕНИЯ"
@@ -909,21 +937,21 @@ class PickerWindow(QOpenGLWindow):
             return
         scale, x, y = tide.layout(self.width(), self.height())
         point = (event.position() - QPointF(x, y)) / scale
-        if tide.SCOPE.contains(point):
+        if self.painted_scope.contains(point):
             self.toggle_scope()
-        elif tide.TITLE.contains(point) and self.filtered:
-            if self.painted and self.painted[-1].index == self.selected:
-                self.launch_selected()
         else:
-            for lens in reversed(self.painted):
-                if lens.contains(point):
-                    if lens.index == self.selected:
-                        self.launch_selected()
-                    else:
-                        # Input may have advanced the target since the last paint.
-                        self.step(lens.distance if (self.selected + lens.distance) % len(self.filtered) == lens.index
-                                  else lens.index - self.selected)
-                    break
+            for row in reversed(self.painted):
+                if not row.contains(point):
+                    continue
+                if row.index == self.selected and row is self.painted[-1]:
+                    self.launch_selected()
+                elif row.index != self.selected:
+                    # Input may have advanced the target since the last paint.
+                    delta = row.distance
+                    if (self.selected + delta) % len(self.filtered) != row.index:
+                        delta = row.index - self.selected
+                    self.step(delta)
+                break
             else:
                 self.close_picker()
         event.accept()
@@ -1010,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_file=cache_override,
         reduced_motion=args.reduced_motion,
     )
-    sock = runtime_dir() / "tide.sock"
+    sock = runtime_dir() / "rift.sock"
     server = CommandServer(sock, window.command_signal)
     server.start()
 

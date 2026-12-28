@@ -3,7 +3,7 @@
 -- Generic floating position
 hl.window_rule({ match = { float = true }, center = true, persistent_size = true })
 
--- Tide (SUPER+D) draws the wallpaper and the picker on the focused output.
+-- Rift (SUPER+D): full-output input surface, transparent outside the left edge.
 hl.window_rule({
     name            = "app-picker-overlay",
     match           = { class = "^(q-app-picker|python3)$", title = "^(q-app-picker)$" },

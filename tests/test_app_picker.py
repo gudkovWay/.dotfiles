@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavioral and native rendering tests for the Win+D Tide picker."""
+"""Behavioral and native rendering tests for the Win+D Rift picker."""
 
 from __future__ import annotations
 
@@ -199,35 +199,57 @@ class AppPickerTests(unittest.TestCase):
         self.assertTrue(spring.settled())
         self.assertEqual(spring.position, 0.0)
 
-    def test_lenses_follow_the_selected_id_through_wrap_and_repeats(self) -> None:
+    def test_rows_follow_the_selected_id_through_wrap_and_repeats(self) -> None:
         rest = tide.Motion(0., 1., -1., 0., 0.)
         for count in (1, 2, 3, 5, 6, 7, 8, 1024):
-            lenses = rest.lenses(count, count - 1)
-            self.assertEqual(len(lenses), min(count, 7))
-            self.assertEqual(len(set(l.index for l in lenses)), len(lenses))
-            self.assertEqual(lenses[-1].index, count - 1)
-            self.assertTrue(all(l.radius < lenses[-1].radius for l in lenses[:-1]))
-        self.assertEqual(rest.lenses(0, 0), [])
-        before = rest.lenses(88, 87)[-1]
-        after = tide.Motion(0., 1., -1., -1., 0.).lenses(88, 0)[-1]
+            rows = rest.rows(count, count - 1)
+            self.assertEqual([r.index for r in reversed(rows)], [(count - 1 + i) % count for i in range(min(count, 5))])
+            self.assertEqual(rows[-1].position, 0)
+            self.assertTrue(all(r.y > rows[-1].y for r in rows[:-1]))
+            for tick in range(-32, 33):
+                moving = tide.Motion(.2, 1., -1., tick / 10, 1.).rows(count, 0)
+                self.assertEqual(len({r.index for r in moving}), len(moving))
+                self.assertLessEqual(len(moving), tide.ROWS)
+                self.assertLessEqual(abs(moving[-1].position), .5)
+        self.assertEqual(rest.rows(0, 0), [])
+        before = rest.rows(88, 87)[-1]
+        after = tide.Motion(0., 1., -1., -1., 0.).rows(88, 0)[-1]
         self.assertEqual((before.index, before.x, before.y), (after.index, after.x, after.y))
-        self.assertEqual(rest.lenses(88, 0)[-1].index, 0)
-        moving = tide.Motion(.2, 1., -1., -3.25, 1.).lenses(88, 0)
-        self.assertEqual(moving[-1].index, 85)
-        self.assertLessEqual(len(moving), tide.ROWS)
-        self.assertTrue(all(l.alpha == 0 for l in tide.Motion(0., 0., -1., 0., 0.).lenses(8, 0)))
-        self.assertTrue(all(l.alpha == 0 for l in tide.Motion(0., 1., .8, 0., 0.).lenses(8, 0)))
+        self.assertEqual(rest.rows(88, 0)[-1].index, 0)
+        self.assertEqual(tide.Motion(.2, 1., -1., -3.25, 1.).rows(88, 0)[-1].index, 85)
+        for hidden in (tide.Motion(0., 0., -1., 0., 0.), tide.Motion(0., 1., .8, 0., 0.)):
+            self.assertTrue(hidden.scope_rect().isEmpty())
+            for row in hidden.rows(8, 0):
+                self.assertEqual(row.alpha, 0.)
+                self.assertFalse(row.contains(overlay.QPointF(row.x, row.y)))
 
-    def test_arc_is_not_cropped_by_cover_fit_or_an_ultrawide_output(self) -> None:
+    def test_rift_anchors_to_the_left_and_keeps_each_row_on_screen(self) -> None:
         for w, h in ((2560, 1440), (3440, 1440), (1280, 720), (768, 1366)):
             scale, dx, dy = tide.layout(w, h)
-            for lens in tide.Motion(4., 1., -1., 0., 0.).lenses(88, 0):
-                self.assertGreater(dx + (lens.x - lens.radius) * scale, 0)
-                self.assertLess(dx + (lens.x + lens.radius) * scale, w)
-                self.assertGreater(dy + (lens.y - lens.radius) * scale, 0)
-                self.assertLess(dy + (lens.y + lens.radius) * scale, h)
+            self.assertEqual(dx, 0)
+            rows = tide.Motion(4., 1., -1., 0., 0.).rows(88, 0)
+            for row in rows:
+                self.assertGreater(dx + (row.x - 35) * scale, 0)
+                self.assertLess(dx + (row.x + 357) * scale, w)
+                self.assertGreater(dy + (row.y - 43) * scale, 0)
+                self.assertLess(dy + (row.y + 43) * scale, h)
+                for x in (row.x, row.x + 135):
+                    self.assertEqual([r.index for r in rows if r.contains(overlay.QPointF(x, row.y))], [row.index])
 
-    def test_offscreen_render_has_transparent_margins_and_opaque_lens(self) -> None:
+    def test_only_a_known_empty_focused_workspace_uses_the_live_wallpaper(self):
+        monitor = {"id": 0, "activeWorkspace": {"id": 4}, "specialWorkspace": {"id": 0}}
+        tern = {"workspace": {"id": 4}, "mapped": True, "monitor": 0}
+        other = {"workspace": {"id": 1}, "monitor": 1}
+        self.assertFalse(overlay.desktop_is_clear({}, []))
+        self.assertFalse(overlay.desktop_is_clear(monitor, None))
+        self.assertFalse(overlay.desktop_is_clear(monitor, [other, tern]))
+        self.assertTrue(overlay.desktop_is_clear(monitor, [other, dict(tern, hidden=True), dict(tern, mapped=False)]))
+        self.assertTrue(overlay.desktop_is_clear(monitor, [dict(other, pinned=True)]))
+        self.assertFalse(overlay.desktop_is_clear(monitor, [dict(other, pinned=True, monitor=0)]))
+        special = dict(monitor, specialWorkspace={"id": -99})
+        self.assertFalse(overlay.desktop_is_clear(special, [{"workspace": {"id": -99}}]))
+
+    def test_offscreen_render_has_transparent_margins_and_legible_fallback(self) -> None:
         from PySide6.QtGui import QImage
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,12 +274,11 @@ class AppPickerTests(unittest.TestCase):
             self.assertEqual((img.width(), img.height()), (overlay.WINDOW_WIDTH, overlay.WINDOW_HEIGHT))
             # Outer corner outside shadow margin stays completely transparent
             self.assertEqual(img.pixelColor(2, 2).alpha(), 0)
-            # With no local art, the far side is transparent and the active lens
-            # still occludes underlying text. No central deck remains.
+            # Missing portrait must not make underlying window text compete with results.
             self.assertEqual(img.pixelColor(img.width() // 2, img.height() - 55).alpha(), 0)
-            center_px = img.pixelColor(round(img.width() * 134 / 1568), round(img.height() * 452 / 882))
-            self.assertGreaterEqual(center_px.alpha(), 238)
-            self.assertGreater(center_px.red(), 20)
+            self.assertGreaterEqual(img.pixelColor(220, 740).alpha(), 238)
+            self.assertTrue(any(img.pixelColor(x, y).red() > 200
+                                for x in range(220, 690, 2) for y in range(710, 818, 2)))
 
     def test_local_artwork_and_empty_search_are_drawn_without_any_desktop(self) -> None:
         from PySide6.QtGui import QImage, QColor
@@ -269,10 +290,14 @@ class AppPickerTests(unittest.TestCase):
             frame = Path(tmp) / 'frame.png'
             overlay.render_offscreen_png(frame, cache_file=Path(tmp) / 'missing', query='xyz')
             img = QImage(str(frame))
-            self.assertEqual(img.pixelColor(1, 1).alpha(), 255)
-            self.assertEqual(img.pixelColor(1160, 750).name(), '#19395f')
+            self.assertEqual(img.pixelColor(1, 1).alpha(), 0)
+            self.assertEqual(img.pixelColor(120, 110).alpha(), 255)
+            self.assertEqual(img.pixelColor(120, 110).name(), '#19395f')
+            self.assertEqual(img.pixelColor(1160, 750).alpha(), 0)
             self.assertTrue(any(img.pixelColor(x, y).red() > 200
-                                for x in range(430, 920, 2) for y in range(703, 784, 2)))
+                                for x in range(90, 620, 2) for y in range(703, 784, 2)))
+            self.assertTrue(any(img.pixelColor(x, y).red() > 200
+                                for x in range(102, 310, 2) for y in range(837, 876, 2)))
 
 
 class TideInteractionTests(unittest.TestCase):
@@ -341,7 +366,42 @@ class TideInteractionTests(unittest.TestCase):
         self.assertEqual(w.caption().title, 'Tern')
         self.assertFalse((w.picker_state / 'usage.json').exists())
 
-    def test_mouse_hit_uses_the_rendered_arc_not_the_old_horizontal_stage(self):
+    def test_water_front_opens_from_the_left_retracts_and_never_tints_lyrics(self):
+        w = self.window
+        w.resize(1568, 882)
+        w.apps += [dict(id=str(n), name="Редактор очень длинных названий приложений " * 3,
+                        path="/apps/editor.desktop", is_game=False) for n in range(6)]
+        w.rebuild_filter()
+        with tide.offscreen(w.width(), w.height()) as renderer:
+            extents = []
+            for opened, closed in ((0., -1.), (.18, -1.), (.28, -1.), (1., -1.), (1., .5), (1., 1.)):
+                w.render_scene(renderer, tide.Motion(.3, opened, closed, 0., 0.))
+                img = tide.read_frame(w.width(), w.height())
+                self.assertTrue(all(img.pixelColor(x, 15).alpha() == 0 for x in range(0, 1568, 8)))
+                self.assertTrue(all(img.pixelColor(x, y).alpha() == 0
+                                    for x in range(610, 1568, 12) for y in range(0, 882, 11)))
+                extents.append(sum(img.pixelColor(x, 467).alpha() > 180 for x in range(623)))
+            self.assertEqual(extents[0], 0)
+            self.assertLess(0, extents[1])
+            self.assertLess(extents[1], extents[2])
+            self.assertLess(extents[2], extents[3])
+            self.assertLess(extents[4], extents[3])
+            self.assertGreater(extents[4], 0)
+            self.assertEqual(extents[5], 0)
+            # Even an elided title and the following labels must fit inside the water.
+            w.selected = len(w.filtered) - 1
+            rest = tide.Motion(0., 1., -1., 0., 0.)
+            w.render_scene(renderer, rest)
+            frame = tide.read_frame(w.width(), w.height())
+            self.assertTrue(any(frame.pixelColor(x, 467).red() > 200 for x in range(140, 430)))
+            for row in w.painted[:-1]:
+                self.assertTrue(any(frame.pixelColor(x, int(row.y)).red() > 200 for x in range(115, 332)))
+            w.render_scene(renderer, rest, dark_backdrop=True)
+            dark = tide.read_frame(w.width(), w.height())
+            self.assertEqual(dark.pixelColor(1220, 735).name(), '#21252b')
+            self.assertEqual(dark.pixelColor(1220, 735).alpha(), 255)
+
+    def test_mouse_hit_uses_the_rendered_result_name_and_scope(self):
         from PySide6.QtCore import QEvent, QPointF
         from PySide6.QtGui import QMouseEvent
         w = self.window
@@ -355,16 +415,43 @@ class TideInteractionTests(unittest.TestCase):
                                 overlay.Qt.KeyboardModifier.NoModifier)
             self.app.sendEvent(w, event)
 
-        w.painted = tide.Motion(0., 1., -1., 0., 0.).lenses(len(w.filtered), w.selected)
+        motion = tide.Motion(0., 1., -1., 0., 0.)
+        w.painted = motion.rows(len(w.filtered), w.selected)
+        w.painted_scope = motion.scope_rect()
         neighbour = w.painted[0]
-        click(QPointF(neighbour.x, neighbour.y))
+        click(QPointF(neighbour.x + 115, neighbour.y))
         self.assertEqual(w.selected, neighbour.index)
         self.assertEqual(w.spring.position, 0.)
         click(tide.SCOPE.center())
         self.assertEqual(w.scope, 'all')
         self.assertEqual(w.caption().title, 'Zen Browser')
+        self.assertFalse(w.painted)
+        w.painted = motion.rows(len(w.filtered), w.selected)
         click(QPointF(1100, 450))
         self.assertFalse(w.running)
+
+    def test_wheel_and_click_cannot_launch_a_result_before_its_headline_is_painted(self):
+        from PySide6.QtCore import QEvent, QPoint, QPointF
+        from PySide6.QtGui import QMouseEvent, QWheelEvent
+        w = self.window
+        rest = tide.Motion(0., 1., -1., 0., 0.)
+        w.painted = rest.rows(len(w.filtered), w.selected)
+        scale, _, _ = tide.layout(w.width(), w.height())
+        pos = QPointF(180, 559) * scale
+        button = overlay.Qt.MouseButton.LeftButton
+        mods = overlay.Qt.KeyboardModifier.NoModifier
+        self.app.sendEvent(w, QWheelEvent(pos, pos, QPoint(), QPoint(0, -120), overlay.Qt.MouseButton.NoButton,
+                                        mods, overlay.Qt.ScrollPhase.ScrollUpdate, False))
+        self.assertEqual(w.selected, 1)
+        with patch.object(overlay.QProcess, "startDetached", return_value=(True, 1)) as launch:
+            self.app.sendEvent(w, QMouseEvent(QEvent.Type.MouseButtonPress, pos, pos, button, button, mods))
+            launch.assert_not_called()
+            w.painted = rest.rows(len(w.filtered), w.selected)
+            pos = QPointF(180, 467) * scale
+            self.app.sendEvent(w, QMouseEvent(QEvent.Type.MouseButtonPress, pos, pos, button, button, mods))
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[1][-1], '/apps/zen.desktop')
+            self.assertFalse(w.running)
 
     def test_escape_while_closing_cannot_launch_and_cleanup_cancels_the_timer(self):
         w = self.window
@@ -386,9 +473,9 @@ class TideInteractionTests(unittest.TestCase):
     def test_picker_does_not_send_new_toggles_to_legacy_socket(self):
         w = self.window
         self.assertEqual(w.open_flag, apps_open.open_flag_path())
-        self.assertNotEqual(apps_open.socket_path().name, 'overlay.sock')
-        (overlay.runtime_dir() / 'overlay.sock').touch()
-        (overlay.runtime_dir() / 'open').touch()
+        self.assertNotIn(apps_open.socket_path().name, ('overlay.sock', 'tide.sock'))
+        for name in ('overlay.sock', 'open', 'tide.sock', 'tide.open'):
+            (overlay.runtime_dir() / name).touch()
         self.assertFalse(apps_open.picker_is_open())
         w.open_flag.touch()
         apps_open.socket_path().touch()
@@ -474,7 +561,7 @@ class TideWaylandTests(unittest.TestCase):
                 ("so.stencil.tern", "Tern"), ("com.ayugram.desktop", "AyuGram Desktop"),
                 ("zen", "Zen Browser"), ("blender", "Blender"), ("mpv", "mpv"),
                 ("dev.zed.Zed", "Zed"), ("emacs", "Emacs"), ("com.obsproject.Studio", "OBS Studio"),
-                ("discord", "Discord"), ("probe", "Tide Probe"),
+                ("discord", "Discord"), ("probe", "Rift Probe"),
             ]
             for name, title in catalogue:
                 (apps / f"{name}.desktop").write_text(
@@ -487,6 +574,10 @@ class TideWaylandTests(unittest.TestCase):
             with patch.dict(os.environ, APP_PICKER_RUNTIME_DIR=tmp, APP_PICKER_STATE_DIR=str(state),
                             APP_PICKER_DISABLE_QS_SEED="0", XDG_STATE_HOME=str(state)):
                 apps_open.write_cache(apps_open.discover_apps([root]))
+                background = QWidget()
+                self.addCleanup(background.close)
+                background.showFullScreen()
+                self.assertTrue(QTest.qWaitForWindowFocused(background, 3000))
                 w = CaptureWindow(app)
                 self.addCleanup(w.close)
                 w.show_picker()
@@ -503,6 +594,11 @@ class TideWaylandTests(unittest.TestCase):
                 self.assertEqual(w.caption().title, "Tern")
                 frame = w.snapshot()
                 self.assertFalse(frame.isNull())
+                self.assertTrue(w.renderer.has_art)
+                self.assertFalse(w.desktop)
+                self.assertEqual(frame.pixelColor(130, 195).alpha(), 255)
+                self.assertEqual(frame.pixelColor(60, 10).alpha(), 0)
+                self.assertEqual(frame.pixelColor(w.width() // 2, w.height() // 2).alpha(), 0)
                 self.assertTrue(frame.save(str(output / "opened.png")))
                 QTest.qWait(420)
                 self.assertNotEqual(frame, w.snapshot())
@@ -512,6 +608,14 @@ class TideWaylandTests(unittest.TestCase):
                     QTest.qWait(380)
                     self.assertEqual(w.caption().title, title)
                 self.assertTrue(w.snapshot().save(str(output / "zen.png")))
+                for c in "ZEN":
+                    QTest.keyClick(w, getattr(overlay.Qt.Key, "Key_" + c))
+                self.assertTrue(w.snapshot().save(str(output / "search.png")))
+                self.assertEqual(w.caption().title, "Zen Browser")
+                self.assertEqual(len(w.filtered), 1)
+                QTest.keyClick(w, overlay.Qt.Key.Key_Escape)
+                self.assertTrue(w.running)
+                self.assertEqual(w.query, "")
                 QTest.keyClick(w, overlay.Qt.Key.Key_Tab)
                 self.assertEqual(w.scope, "all")
                 QTest.keyClick(w, overlay.Qt.Key.Key_Tab)
@@ -519,17 +623,35 @@ class TideWaylandTests(unittest.TestCase):
                     QTest.keyClick(w, getattr(overlay.Qt.Key, "Key_" + c))
                 QTest.qWait(220)
                 self.assertTrue(w.used_game_fallback)
-                self.assertEqual(w.caption().title, "Tide Probe")
+                self.assertEqual(w.caption().title, "Rift Probe")
                 self.assertTrue(w.snapshot().save(str(output / "filtered.png")))
                 QTest.keyClick(w, overlay.Qt.Key.Key_Return)
                 self.assertFalse(w.isVisible())
                 self.assertFalse(w.timer.isActive())
                 self.assertFalse(w.open_flag.exists())
-                w.toggle_picker()
+                background.hide()
+                # Weston has no Hyprland IPC. Supply just the two compositor replies;
+                # use the same live GL context and picker instance on an empty workspace.
+                monitor = {"name": app.primaryScreen().name(), "focused": True, "activeWorkspace": {"id": 2}}
+                replies = [overlay.subprocess.CompletedProcess([], 0, stdout=json.dumps(value))
+                           for value in ([], [monitor])]
+                with (patch.dict(os.environ, APP_PICKER_NO_HYPRCTL="0"),
+                      patch.object(overlay.subprocess, "run", side_effect=replies) as ipc):
+                    w.toggle_picker()
+                    self.assertEqual([call.args[0][1] for call in ipc.call_args_list], ["clients", "monitors"])
                 self.assertTrue(QTest.qWaitForWindowExposed(w, 5000))
                 self.assertTrue(QTest.qWaitForWindowFocused(w, 3000))
                 QTest.qWait(560)
-                self.assertEqual(w.snapshot().pixelColor(w.width() // 2, w.height() // 2).alpha(), 255)
+                self.assertTrue(w.desktop)
+                desktop = w.snapshot()
+                self.assertTrue(desktop.save(str(output / "desktop.png")))
+                self.assertLess(desktop.pixelColor(130, 195).alpha(), 64)
+                self.assertGreaterEqual(desktop.pixelColor(220, 740).alpha(), 238)
+                for image in (frame, desktop):
+                    self.assertTrue(all(image.pixelColor(x, y).alpha() == 0
+                                        for x in range(w.width() // 2 - 200, w.width() // 2 + 200, 3)
+                                        for y in range(1125, 1250, 3)))
+                    self.assertEqual(image.pixelColor(w.width() // 2, w.height() // 2).alpha(), 0)
                 self.assertTrue(marker.exists())
                 self.assertFalse((root / "wrong").exists())
                 self.assertEqual(w.query, "")

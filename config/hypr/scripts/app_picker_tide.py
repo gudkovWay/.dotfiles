@@ -1,4 +1,4 @@
-"""Tide: the same lens geometry drives Wayland painting, pointer hits and PNG export."""
+"""Rift: shared geometry for the Wayland picker, pointer hits and PNG export."""
 
 from __future__ import annotations
 
@@ -33,10 +33,9 @@ void main() {
 """
 RGBA = QImage.Format.Format_RGBA8888_Premultiplied
 ICON_SIZE = 192
-# Seven resting places and one incoming icon while crossing the boundary.
-ROWS = 8
-SCOPE = QRectF(250, 384, 338, 37)
-TITLE = QRectF(250, 421, 338, 78)
+# One headline, four following results and an incoming row during a step.
+ROWS = 6
+SCOPE = QRectF(36, 360, 402, 44)
 
 
 def data_dir() -> Path:
@@ -44,10 +43,9 @@ def data_dir() -> Path:
 
 
 def layout(width: float, height: float) -> tuple[float, float, float]:
-    """Fit the whole arc, even on an ultrawide where the photo is cropped vertically."""
+    """Anchor to the left edge, independent of the wallpaper's cover crop."""
     scale = min(height / 882, width / 688)
-    x = max(0.0, (width / 1568 - scale) * 134)
-    return scale, x, (height - scale * 882) / 2
+    return scale, 0., (height - scale * 882) / 2
 
 
 def _ramp(lo: float, hi: float, v: float) -> float:
@@ -56,18 +54,20 @@ def _ramp(lo: float, hi: float, v: float) -> float:
 
 
 @dataclass(frozen=True, slots=True)
-class Lens:
+class Row:
     index: int
     distance: int
     x: float
     y: float
-    radius: float
-    focus: float
+    position: float
     alpha: float
-    tension: float
 
     def contains(self, point: QPointF) -> bool:
-        return self.alpha > .25 and math.hypot(point.x() - self.x, point.y() - self.y) <= self.radius
+        if self.alpha < .45:
+            return False
+        headline = abs(self.position) < .5
+        return (-35 <= point.x() - self.x <= (357 if headline else 253)
+                and abs(point.y() - self.y) <= (43 if headline else 25))
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,36 +78,39 @@ class Motion:
     offset: float
     kick: float
 
-    def lenses(self, count: int, selected: int) -> list[Lens]:
-        if count == 0:
+    @property
+    def reveal(self) -> float:
+        enter = 1 - (1 - min(1., max(0., self.opened))) ** 3.5
+        return enter * (1 - _ramp(0., 1., self.closed))
+
+    def scope_rect(self) -> QRectF:
+        return SCOPE.translated(-74 * (1 - self.reveal), 0) if self.reveal > .78 else QRectF()
+
+    def rows(self, count: int, selected: int) -> list[Row]:
+        if not count:
             return []
-        phase = self.seconds * math.tau / 8
-        # Only one copy of each result. A short list wraps on its far side,
-        # never by teleporting the outgoing selection to the other side.
-        first = math.floor(self.offset - min(count, ROWS) / 2) + 1
+        reveal = self.reveal
+        offset = self.offset if count > 1 else 0.
+        first = math.floor(offset)
         items = []
         for delta in range(first, first + min(count, ROWS)):
-            u = delta - self.offset
-            d = abs(u)
-            if d >= 3.64:
+            d = delta - offset
+            alpha = _ramp(-.72, -.08, d)
+            # Recycle a short list's departing result below the last row only
+            # after it has faded out above the headline. Never paint it twice.
+            if count < ROWS and d < -.72:
+                alpha = _ramp(-.72, -1., d)
+                delta += count
+                d += count
+            if d >= 5:
                 continue
-            index = (selected + delta) % count
-            focus = math.exp(-((d / .668) ** 2))
-            delay = .052 * d
-            enter = 1 - (1 - min(1., max(0., (self.opened - delay) / .49))) ** 3.8
-            collapse = _ramp(.14 - delay, .56 - delay, self.closed)
-            spread = enter * (1 - collapse)
-            angle = u * (.357 + .284 / (1 + .594 * d) + .078 * math.exp(-.5 * u * u)) * spread
-            drift = 1.7 + 1.48 * d
-            x = 134 + 349 * (1 - math.cos(angle)) + math.cos(2 * phase + index * 2.7) * drift - 13 * (1 - enter)
-            y = 452 + 287 * math.sin(angle) + math.sin(3 * phase + index * 1.3) * drift - 4 * (1 - enter)
-            wobble = math.exp(-(((self.opened - delay - .347) / .082) ** 2))
-            radius = (27 + 21.5 * math.exp(-.51 * (d - 1)) + 27.5 * focus)
-            radius *= (.19 + .81 * spread + .073 * wobble) * (1 - .043 * self.kick)
-            alpha = _ramp(delay, delay + .173, self.opened) * _ramp(.96, .54, collapse)
-            alpha *= _ramp(3.64, 3.05, d) * (1 - .15 * _ramp(.65, 3.2, d))
-            items.append(Lens(index, delta, x, y, radius, focus, alpha, self.kick + .68 * wobble + .74 * collapse))
-        return sorted(items, key=lambda item: item.focus)
+            lag = max(d, 0.)
+            enter = _ramp(.46 + .072 * lag, .90 + .02 * lag, reveal)
+            x = 78 - 74 * (1 - reveal) - 16 * (1 - enter)
+            y = 467 + 53 * d + 39 * _ramp(0., 1., d) + 22 * (1 - enter)
+            alpha *= enter * _ramp(5., 4., d)
+            items.append(Row((selected + delta) % count, delta, x, y, d, alpha))
+        return sorted(items, key=lambda row: -abs(row.position))
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,43 +122,49 @@ class Caption:
 
     def paint(self) -> tuple[QImage, float]:
         # Only rerasterize text when the selection or search actually changes.
-        image = QImage(768, 416, RGBA)
+        # 2× raster, origin (40, 355). Keep header, title and search detail
+        # in separate bands so the shader can reflect just the display type.
+        image = QImage(840, 384, RGBA)
         image.fill(Qt.GlobalColor.transparent)
         with QPainter(image) as p:
             p.setPen(Qt.GlobalColor.white)
             header = QFont("Noto Sans")
             header.setBold(True)
-            header.setPixelSize(26)
-            header.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 6)
+            header.setPixelSize(24 if self.query else 28)
+            header.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4 if self.query else 7)
             p.setFont(header)
-            p.drawText(54, 72, self.scope)
+            width = p.fontMetrics().horizontalAdvance(self.scope)
+            p.drawText(786 - width if self.query else 46, 64, self.scope)
+            header.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0)
+            header.setBold(False)
+            if self.query:
+                header.setPixelSize(40)
+                p.setFont(header)
+                query = p.fontMetrics().elidedText(self.query, Qt.TextElideMode.ElideLeft, 684 - width)
+                p.drawText(46, 68, query)
+                p.fillRect(51 + p.fontMetrics().horizontalAdvance(query), 35, 3, 39, Qt.GlobalColor.white)
+            if self.detail:
+                header.setPixelSize(26)
+                p.setFont(header)
+                limit = 733 if self.query else 704 - width
+                info = p.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, limit)
+                x = 46 if self.query else 786 - p.fontMetrics().horizontalAdvance(info)
+                p.drawText(x, 349 if self.query else 64, info)
+
             font = QFont("Noto Serif Display")
             font.setItalic(True)
             font.setWeight(QFont.Weight.Medium)
-            font.setPixelSize(152)
+            font.setPixelSize(192)
             metrics = QFontMetricsF(font)
             bounds = metrics.tightBoundingRect(self.title)
             width = max(1., bounds.width(), metrics.horizontalAdvance(self.title))
-            size = int(152 * min(1., 632 / width, 116 / max(1., bounds.height())))
-            font.setPixelSize(max(60, size))
+            size = int(192 * min(1., 593 / width, 138 / max(1., bounds.height())))
+            font.setPixelSize(max(58, size))
             p.setFont(font)
             metrics = QFontMetricsF(font)
-            name = metrics.elidedText(self.title, Qt.TextElideMode.ElideRight, 641)
+            name = metrics.elidedText(self.title, Qt.TextElideMode.ElideRight, 593)
             bounds = metrics.tightBoundingRect(name)
-            p.drawText(QPointF(20 - bounds.left(), 164 - bounds.center().y()), name)
-            header.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0)
-            header.setPixelSize(32)
-            header.setBold(False)
-            p.setFont(header)
-            if self.query:
-                query = p.fontMetrics().elidedText(self.query, Qt.TextElideMode.ElideLeft, 610)
-                p.drawText(20, 315, query)
-                p.fillRect(25 + p.fontMetrics().horizontalAdvance(query), 288, 3, 33, Qt.GlobalColor.white)
-            if self.detail:
-                header.setPixelSize(25)
-                p.setFont(header)
-                info = p.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, 635)
-                p.drawText(20, 371 if self.query else 311, info)
+            p.drawText(QPointF(184 - bounds.left(), 224 - bounds.center().y()), name)
         return image, max(1., bounds.width() / 2)
 
 
@@ -174,7 +183,7 @@ def _texture(unit: int, image: QImage) -> int:
 
 
 class Renderer:
-    """One compositing pass, with a transparent fallback when artwork is absent."""
+    """One premultiplied pass over the left strip, never a desktop-sized photo."""
 
     def __init__(self) -> None:
         self.vao = int(gl.glGenVertexArrays(1))
@@ -184,9 +193,9 @@ class Renderer:
                                       compileShader(fragment, gl.GL_FRAGMENT_SHADER))
         gl.glUseProgram(self.program)
         self.uniform = {name: gl.glGetUniformLocation(self.program, name) for name in (
-            'art', 'icons', 'labels', 'viewport', 'origin', 'px', 'time', 'opened', 'closed',
-            'kick', 'travel', 'titleOffset', 'titleWidth', 'hasArt', 'darkBackdrop', 'count',
-            'lenses', 'optics')}
+            'art', 'icons', 'labels', 'height', 'top', 'px', 'time', 'reveal',
+            'kick', 'titleWidth', 'searching', 'portrait', 'darkBackdrop', 'count',
+            'rows', 'entries')}
         for unit, name in enumerate(('art', 'icons', 'labels')):
             gl.glUniform1i(self.uniform[name], unit)
         art = QImage(str(data_dir() / 'tide.png'))
@@ -204,9 +213,9 @@ class Renderer:
             gl.glDeleteTextures([self.textures[unit]])
         self.textures[unit] = _texture(unit, image)
 
-    def draw(self, width: int, height: int, motion: Motion, lenses: list[Lens], caption: Caption,
-             icon_keys: dict[int, str], pixmap: Callable[[int], QPixmap], running: set[int],
-             *, dark_backdrop: bool = False) -> None:
+    def draw(self, width: int, height: int, motion: Motion, rows: list[Row], caption: Caption,
+             entries: dict[int, tuple[str, str]], pixmap: Callable[[int], QPixmap], running: set[int],
+             *, desktop: bool, dark_backdrop: bool = False) -> None:
         gl.glViewport(0, 0, width, height)
         gl.glUseProgram(self.program)
         gl.glBindVertexArray(self.vao)
@@ -214,41 +223,54 @@ class Renderer:
             labels, self.title_width = caption.paint()
             self._replace(2, labels)
             self.caption = caption
-        if not self.textures[1] or any(key not in self.rows for key in icon_keys.values()):
-            atlas = QImage(ICON_SIZE, ROWS * ICON_SIZE, RGBA)
+        if not self.textures[1] or any(key not in self.rows for key, _ in entries.values()):
+            # Pack each icon next to its 2× list label; reuse while scrolling.
+            atlas = QImage(ICON_SIZE + 448, ROWS * ICON_SIZE, RGBA)
             atlas.fill(Qt.GlobalColor.transparent)
             self.rows.clear()
             with QPainter(atlas) as p:
                 p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                for i, key in icon_keys.items():
+                font = QFont("Noto Sans")
+                font.setPixelSize(48)
+                p.setFont(font)
+                p.setPen(Qt.GlobalColor.white)
+                metrics = p.fontMetrics()
+                for i, (key, name) in entries.items():
                     row = len(self.rows)
                     self.rows[key] = row
                     pm = pixmap(i)
-                    p.drawPixmap(QRectF(0, row * ICON_SIZE, ICON_SIZE, ICON_SIZE), pm, QRectF(pm.rect()))
+                    y = row * ICON_SIZE
+                    p.drawPixmap(QRectF(0, y, ICON_SIZE, ICON_SIZE), pm, QRectF(pm.rect()))
+                    label = metrics.elidedText(name, Qt.TextElideMode.ElideRight, 428)
+                    p.drawText(ICON_SIZE + 8, y + (ICON_SIZE + metrics.capHeight()) // 2, label)
             self._replace(1, atlas)
         for unit, texture in enumerate(self.textures):
             gl.glActiveTexture(gl.GL_TEXTURE0 + unit)
             gl.glBindTexture(gl.GL_TEXTURE_2D, texture)
         u = self.uniform
-        scale, left, top = layout(width, height)
-        gl.glUniform2f(u['viewport'], width, height)
-        gl.glUniform2f(u['origin'], left, top)
+        scale, _, top = layout(width, height)
+        gl.glUniform1f(u['height'], height)
+        gl.glUniform1f(u['top'], top)
         gl.glUniform1f(u['px'], 1. / scale)
         gl.glUniform1f(u['time'], motion.seconds)
-        gl.glUniform1f(u['opened'], motion.opened)
-        gl.glUniform1f(u['closed'], motion.closed)
-        gl.glUniform1f(u['travel'], motion.offset)
+        gl.glUniform1f(u['reveal'], motion.reveal)
         gl.glUniform1f(u['kick'], motion.kick)
-        gl.glUniform1f(u['titleOffset'], motion.offset - lenses[-1].distance if lenses else 0.)
         gl.glUniform1f(u['titleWidth'], self.title_width)
-        gl.glUniform1i(u['hasArt'], self.has_art)
+        gl.glUniform1i(u['searching'], bool(caption.query))
+        gl.glUniform1i(u['portrait'], self.has_art and not desktop)
         gl.glUniform1i(u['darkBackdrop'], dark_backdrop)
-        gl.glUniform1i(u['count'], len(lenses))
-        for slot, lens in enumerate(lenses):
-            gl.glUniform4f(u['lenses'] + slot, lens.x, lens.y, lens.radius, lens.focus)
-            gl.glUniform4f(u['optics'] + slot, lens.alpha, lens.tension,
-                           self.rows[icon_keys[lens.index]], lens.index in running)
+        gl.glUniform1i(u['count'], len(rows))
+        for slot, row in enumerate(rows):
+            gl.glUniform4f(u['rows'] + slot, row.x, row.y, row.position, row.alpha)
+            gl.glUniform2f(u['entries'] + slot, self.rows[entries[row.index][0]], row.index in running)
+
+        # The window still covers the monitor to receive outside clicks.
+        gl.glClearColor(*((.129, .145, .169, 1.) if dark_backdrop else (0., 0., 0., 0.)))
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT)
+        gl.glEnable(gl.GL_SCISSOR_TEST)
+        gl.glScissor(0, 0, min(width, math.ceil(623 * scale)), height)
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
+        gl.glDisable(gl.GL_SCISSOR_TEST)
 
 
 @contextmanager

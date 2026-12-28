@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh and toggle the Tide application picker overlay (Super+D).
+"""Refresh and toggle the Rift application picker overlay (Super+D).
 
 The hotkey path reads local XDG desktop entries only. Launching happens inside
 the overlay via ``uwsm app -- gio launch <desktop-file>`` (or ``gio launch``
@@ -48,12 +48,12 @@ def cache_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def open_flag_path(env: Mapping[str, str] | None = None) -> Path:
-    return runtime_dir(env) / "tide.open"
+    return runtime_dir(env) / "rift.open"
 
 
 def socket_path(env: Mapping[str, str] | None = None) -> Path:
-    # The legacy deck may still own overlay.sock until the next login.
-    return runtime_dir(env) / "tide.sock"
+    # A previous resident may still own overlay.sock or tide.sock until logout.
+    return runtime_dir(env) / "rift.sock"
 
 
 CACHE = cache_path()
