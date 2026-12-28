@@ -1,0 +1,9 @@
+#!/bin/sh
+# Public Worktrunk `wt deps` dispatcher (avoids Worktrunk 0.82.0 alias stacking).
+# Wraps `deps-bootstrap` with sibling `toolchain-dispatch` when present.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$HERE/toolchain-dispatch" ]; then
+  exec "$HERE/toolchain-dispatch" sh "$HERE/deps-bootstrap" "$@"
+fi
+exec sh "$HERE/deps-bootstrap" "$@"

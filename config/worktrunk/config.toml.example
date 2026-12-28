@@ -6,8 +6,8 @@ skip-shell-integration-prompt = true
 
 [aliases]
 cleanup = "python3 ~/.config/worktrunk/projects/post-merge-cleanup {{ args }}"
-deps = "sh ~/.config/worktrunk/projects/deps-bootstrap {{ args }}"
-env = "python3 ~/.config/worktrunk/projects/project-environment {{ args }}"
+deps = "sh ~/.config/worktrunk/projects/deps-dispatch {{ args }}"
+env = "sh ~/.config/worktrunk/projects/env-dispatch {{ args }}"
 ship = "python3 ~/.config/worktrunk/projects/personal-ship {{ args }}"
 squash = "python3 ~/.config/worktrunk/projects/history-hygiene {{ args }}"
 

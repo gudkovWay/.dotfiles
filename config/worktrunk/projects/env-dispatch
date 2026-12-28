@@ -1,0 +1,9 @@
+#!/bin/sh
+# Public Worktrunk `wt env` dispatcher (avoids Worktrunk 0.82.0 alias stacking).
+# Wraps `project-environment` with sibling `toolchain-dispatch` when present.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$HERE/toolchain-dispatch" ]; then
+  exec "$HERE/toolchain-dispatch" python3 "$HERE/project-environment" "$@"
+fi
+exec python3 "$HERE/project-environment" "$@"
