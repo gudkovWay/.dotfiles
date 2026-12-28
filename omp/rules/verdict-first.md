@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+trigger: always_on
 description: "Direct 1-line verdict first on binary/evaluative questions."
 agents: main
 ---

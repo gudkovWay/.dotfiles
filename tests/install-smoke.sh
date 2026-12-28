@@ -8,10 +8,17 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMP/no-user-bus"
 export XDG_DATA_HOME="$TMP/data"
 tide="$XDG_DATA_HOME/noctalia-app-picker"
 movie="$TMP/h/Pictures/Wallpapers/Anime/zero-two-water-tide.mp4"
-mkdir -p "$TMP/config/tern/plugins"
+mkdir -p "$TMP/config/tern/plugins" "$TMP/h/.gemini/config/skills"
 printf '/tmp/legacy/tern-wt-flow/tern-plugin\n' > "$TMP/config/tern/plugins/wt-flow.path"
+# Legacy duplicate ~/.gemini/config/skills symlinks should be pruned on real install, preserved on --dry-run.
+for dup in tern-peer tern-android-deploy ui-craft; do
+  ln -s "$REPO/agents/skills/$dup" "$TMP/h/.gemini/config/skills/$dup"
+done
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --dry-run --no-private >/dev/null
 test -f "$TMP/config/tern/plugins/wt-flow.path"
+for dup in tern-peer tern-android-deploy ui-craft; do
+  test -L "$TMP/h/.gemini/config/skills/$dup"
+done
 test ! -e "$tide"
 test ! -L "$tide"
 test ! -e "$movie"
@@ -28,6 +35,10 @@ test "$TMP/h/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test -f "$TMP/config/worktrunk/config.toml"
 test -L "$TMP/config/worktrunk/projects/guarded-run"
 test -L "$TMP/config/worktrunk/projects/resource_guard.py"
+test -L "$TMP/config/worktrunk/projects/env-dispatch"
+test -x "$TMP/config/worktrunk/projects/env-dispatch"
+test -L "$TMP/config/worktrunk/projects/deps-dispatch"
+test -x "$TMP/config/worktrunk/projects/deps-dispatch"
 test -L "$TMP/config/worktrunk/projects/history-hygiene"
 test -x "$TMP/config/worktrunk/projects/history-hygiene"
 test -L "$TMP/config/worktrunk/projects/stop-worktree-dev"
@@ -59,18 +70,49 @@ test ! -e "$TMP/config/user/night-mode.service"
 agent="$TMP/h/.omp/agent"
 test "$agent/extensions/agy/index.js" -ef "$REPO/omp/extensions/agy/index.js"
 test "$agent/extensions/agy/runner.py" -ef "$REPO/omp/extensions/agy/runner.py"
-test -L "$TMP/h/.gemini/config/skills/tern-peer"
-test "$TMP/h/.agents/skills/tern-peer/SKILL.md" -ef "$TMP/h/.gemini/config/skills/tern-peer/SKILL.md"
+test "$TMP/h/.agents/skills/tern-peer/SKILL.md" -ef "$REPO/agents/skills/tern-peer/SKILL.md"
 test "$TMP/h/.agents/skills/tern-android-deploy/SKILL.md" -ef "$REPO/agents/skills/tern-android-deploy/SKILL.md"
-test -L "$TMP/h/.gemini/config/skills/tern-android-deploy"
-test "$TMP/h/.agents/skills/tern-android-deploy/SKILL.md" -ef "$TMP/h/.gemini/config/skills/tern-android-deploy/SKILL.md"
+test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$REPO/agents/skills/ui-craft/SKILL.md"
+for dup in tern-peer tern-android-deploy ui-craft; do
+  test ! -e "$TMP/h/.gemini/config/skills/$dup"
+  test ! -L "$TMP/h/.gemini/config/skills/$dup"
+done
+# Zero duplicate skill names across all discovery roots.
+python3 - "$TMP/h" <<'PYEOF'
+from pathlib import Path
+import sys
+home = Path(sys.argv[1])
+seen = {}
+for root in (home / ".agents/skills", home / ".omp/agent/skills", home / ".gemini/config/skills"):
+    if not root.is_dir():
+        continue
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and (child / "SKILL.md").is_file():
+            seen.setdefault(child.name, []).append(str(child))
+dups = {k: v for k, v in seen.items() if len(v) > 1}
+assert not dups, f"duplicate skill roots found: {dups}"
+PYEOF
 for rule in verdict-first.md multipart-answer.md; do
   test -L "$TMP/h/.gemini/config/rules/$rule"
   test "$TMP/h/.gemini/config/rules/$rule" -ef "$REPO/omp/rules/$rule"
 done
-test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$REPO/agents/skills/ui-craft/SKILL.md"
-test -L "$TMP/h/.gemini/config/skills/ui-craft"
-test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$TMP/h/.gemini/config/skills/ui-craft/SKILL.md"
+# Every installed AGY rule must have a valid `trigger:` frontmatter key (and shared rules keep `alwaysApply: true`).
+python3 - "$TMP/h/.gemini/config/rules" <<'PYEOF'
+from pathlib import Path
+import re, sys
+rules_dir = Path(sys.argv[1])
+valid_triggers = {"always_on", "model_decision", "glob", "manual"}
+rules = sorted(rules_dir.glob("*.md"))
+assert rules, "expected installed AGY rules"
+for rule in rules:
+    text = rule.read_text(encoding="utf-8")
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert m, f"{rule.name}: missing YAML frontmatter"
+    fm = m.group(1)
+    tm = re.search(r"^trigger:\s*(\S+)\s*$", fm, re.M)
+    assert tm and tm.group(1) in valid_triggers, f"{rule.name}: invalid or missing trigger in frontmatter"
+    assert re.search(r"^alwaysApply:\s*true\s*$", fm, re.M), f"{rule.name}: missing alwaysApply: true"
+PYEOF
 for ref in contexts.md foundations.md web.md native.md redesign-and-recovery.md concept-packs.md knowledge.md; do
   test "$TMP/h/.agents/skills/ui-craft/references/$ref" -ef "$REPO/agents/skills/ui-craft/references/$ref"
 done
@@ -114,8 +156,8 @@ test "$TMP/skills/.local/bin/omp-bridge" -ef "$TMP/priv/local/bin/omp-bridge"
 test "$TMP/skills/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test "$TMP/skills/.agents/skills/example/SKILL.md" -ef "$TMP/priv/agents/skills/example/SKILL.md"
 test -L "$TMP/skills/.agents/skills/ui-craft/SKILL.md"
-test -L "$TMP/skills/.gemini/config/skills/ui-craft"
-test "$TMP/skills/.agents/skills/ui-craft/SKILL.md" -ef "$TMP/skills/.gemini/config/skills/ui-craft/SKILL.md"
+test ! -e "$TMP/skills/.gemini/config/skills/ui-craft"
+test ! -L "$TMP/skills/.gemini/config/skills/ui-craft"
 test -L "$TMP/skills/.gemini/config/rules/verdict-first.md"
 test -L "$TMP/skills/.gemini/config/rules/multipart-answer.md"
 grep -qx personal "$TMP/skills/.omp/agent/config.yml"
@@ -129,14 +171,23 @@ unlink "$tide"
 ln -s "$TMP/custom-tide" "$tide"
 printf 'mine\n' > "$movie"
 
-# Test overlay systemd/user destination and TOML [aliases] dedup merge
-mkdir -p "$TMP/priv/systemd/user/sample.service.d" "$TMP/priv/config/worktrunk"
+# Test overlay systemd/user destination, generic overlay dispatchers/extensions, and TOML [aliases] dedup merge
+mkdir -p "$TMP/priv/systemd/user/sample.service.d" "$TMP/priv/config/worktrunk/projects" "$TMP/priv/omp/extensions"
 printf '[Service]\n' > "$TMP/priv/systemd/user/sample.service.d/10-test.conf"
+printf '#!/bin/sh\nexec "$@"\n' > "$TMP/priv/config/worktrunk/projects/toolchain-dispatch"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/priv/config/worktrunk/projects/review-dispatch"
+chmod +x "$TMP/priv/config/worktrunk/projects/toolchain-dispatch" "$TMP/priv/config/worktrunk/projects/review-dispatch"
+printf 'export default function () {}\n' > "$TMP/priv/omp/extensions/sample-scope.js"
 printf '[aliases]\ncleanup = "python3 /opt/custom/cleanup {{ args }}"\nfoo = "echo ok"\n\n[projects."example/repo"]\nworktree-path = "{{ repo_path }}/.wt/{{ branch }}"\n' > "$TMP/priv/config/worktrunk/config.local.toml"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" DOTFILES_PRIVATE="$TMP/priv" "$REPO/install.sh" >/dev/null
 test "$(readlink "$tide")" = "$TMP/custom-tide"
 grep -qx mine "$movie"
 test -L "$TMP/config/systemd/user/sample.service.d/10-test.conf"
 test ! -e "$TMP/config/user/sample.service.d/10-test.conf"
-python3 -c "import tomllib, sys; d = tomllib.load(open('$TMP/config/worktrunk/config.toml', 'rb')); assert d['aliases']['cleanup'].startswith('python3 /opt/custom/'); assert d['aliases']['foo'] == 'echo ok'; assert 'deps' in d['aliases']; assert 'squash' in d['aliases']; assert 'history-hygiene' in d['pre-merge']; assert 'stop-dev' in d['pre-remove']; assert '\"{{' not in d['pre-remove']['stop-dev'] and '\"{{' not in d['pre-merge']['history-hygiene']"
+test -L "$TMP/config/worktrunk/projects/toolchain-dispatch"
+test -x "$TMP/config/worktrunk/projects/toolchain-dispatch"
+test -L "$TMP/config/worktrunk/projects/review-dispatch"
+test -x "$TMP/config/worktrunk/projects/review-dispatch"
+test -L "$TMP/h/.omp/agent/extensions/sample-scope.js"
+python3 -c "import tomllib, sys; d = tomllib.load(open('$TMP/config/worktrunk/config.toml', 'rb')); assert d['aliases']['cleanup'].startswith('python3 /opt/custom/'); assert d['aliases']['foo'] == 'echo ok'; assert 'deps-dispatch' in d['aliases']['deps']; assert 'env-dispatch' in d['aliases']['env']; assert 'squash' in d['aliases']; assert 'history-hygiene' in d['pre-merge']; assert 'stop-dev' in d['pre-remove']; assert '\"{{' not in d['pre-remove']['stop-dev'] and '\"{{' not in d['pre-merge']['history-hygiene']"
 echo "install-smoke: OK"

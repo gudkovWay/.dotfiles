@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+trigger: always_on
 description: "Treat multi-part prompts as a checklist; preserve prior requirements across turns."
 agents: main
 ---

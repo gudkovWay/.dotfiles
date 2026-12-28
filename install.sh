@@ -65,6 +65,18 @@ link() {  # link <base_dir> <rel_path> <dst>
   echo "link  $dst"
 }
 
+prune_dup_gemini_skill() {  # prune_dup_gemini_skill <skill_name>
+  local name="$1" dst="$HOME/.gemini/config/skills/$1" src="$REPO/agents/skills/$1"
+  if [[ -L $dst ]] && [[ $dst -ef $src || $(readlink "$dst") == */agents/skills/"$name" ]]; then
+    if $DRY; then
+      echo "rm    $dst (migrated: single root in ~/.agents/skills/$name)"
+    else
+      rm -f "$dst"
+      echo "rm    $dst"
+    fi
+  fi
+}
+
 list_repo_files() {
   local base="$1" prefix="$2"
   if git -C "$base" rev-parse --git-dir >/dev/null 2>&1; then
@@ -86,7 +98,7 @@ install_peer() {
     done < <(list_repo_files "$REPO" "$dir")
   done
   link "$REPO" agents/skills/tern-peer/SKILL.md "$HOME/.agents/skills/tern-peer/SKILL.md"
-  link "$REPO" agents/skills/tern-peer "$HOME/.gemini/config/skills/tern-peer"
+  prune_dup_gemini_skill tern-peer
   for cmd in peer peer.list peer.ensure peer.read peer.ask peer.wait peer.context; do
     link "$REPO" omp/skills/tern-agy/scripts/api.mjs "$HOME/.local/bin/$cmd"
   done
@@ -234,8 +246,8 @@ while IFS= read -r -d '' f; do
   [[ $f == agents/skills/tern-peer/* ]] && continue
   link "$REPO" "$f" "$HOME/.agents/${f#agents/}"
 done < <(list_repo_files "$REPO" agents/skills)
-link "$REPO" agents/skills/tern-android-deploy "$HOME/.gemini/config/skills/tern-android-deploy"
-link "$REPO" agents/skills/ui-craft "$HOME/.gemini/config/skills/ui-craft"
+prune_dup_gemini_skill tern-android-deploy
+prune_dup_gemini_skill ui-craft
 if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
   link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
 fi
