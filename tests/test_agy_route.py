@@ -47,6 +47,34 @@ class LauncherTests(unittest.TestCase):
                                           "-c", "import urllib.request; print(urllib.request.getproxies())"], env=env)
         self.assertEqual(output.strip(), b"{}")
 
+    def test_default_is_opt_in_and_respects_existing_modes(self):
+        env = agy_route.route_env(pane_env(self.home))
+        routes = self.home / ".config/tern/ai-routes"
+        routes.mkdir(parents=True)
+        mode = routes / "agy-42.mode"
+        agy_route.seed_pane_mode(env)
+        self.assertFalse(mode.exists())
+        (routes / "agy.default").write_text("alternate\n")
+        agy_route.seed_pane_mode(env)
+        self.assertEqual(mode.read_text(), "alternate")
+        for selected in ("auto", "direct", "via", "system"):
+            mode.write_text(selected)
+            agy_route.seed_pane_mode(env)
+            self.assertEqual(mode.read_text(), selected)
+        self.assertFalse((routes / "omp-42.mode").exists())
+
+    def test_only_matching_pane_in_selected_config_gets_default(self):
+        env = agy_route.route_env(pane_env(self.home))
+        env["XDG_CONFIG_HOME"] = str(self.home / "xdg")
+        env["TERN_CONFIG_DIR"] = str(self.home / "profile")
+        routes = self.home / "profile/ai-routes"
+        routes.mkdir(parents=True)
+        (routes / "agy.default").write_text("alternate")
+        agy_route.seed_pane_mode({**env, "TERN_PANE": "43"})
+        self.assertFalse((routes / "agy-43.mode").exists())
+        agy_route.seed_pane_mode(env)
+        self.assertEqual((routes / "agy-42.mode").read_text(), "alternate")
+
     def test_no_pane_or_non_tern_proxy_passes_through(self):
         self.cli.symlink_to("/usr/bin/env")
         outside = pane_env(self.home)
@@ -77,6 +105,9 @@ class LauncherTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("AGY_TEST_CLI"), "requires the private pinned Linux CLI")
     def test_native_cli_proxy_and_cached_acp_environment(self):
         self.cli.symlink_to(os.environ["AGY_TEST_CLI"])
+        routes = self.home / ".config/tern/ai-routes"
+        routes.mkdir(parents=True)
+        (routes / "agy.default").write_text("alternate")
         requests = []
 
         class Proxy(BaseHTTPRequestHandler):
@@ -103,6 +134,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 auth = "Basic " + base64.b64encode(b"agy-42:fixture").decode()
                 self.assertIn(("example.invalid:443", auth), requests, result.stderr)
+                self.assertEqual((routes / "agy-42.mode").read_text(), "alternate")
                 target = next(self.cli.parent.glob("tern-*/agy"))
                 with self.cli.open("rb") as f:
                     self.assertEqual(hashlib.file_digest(f, "sha256").hexdigest(), agy_route.SOURCE)

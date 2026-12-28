@@ -30,6 +30,32 @@ def route_env(env):
     return env
 
 
+def seed_pane_mode(env):
+    # The running router reads <agent>-<pane>.mode on each CONNECT. An
+    # explicit selection (including Auto) or a fork's inherited mode wins.
+    pane = env.get("TERN_PANE", "")
+    if not (pane.isascii() and pane.isdecimal() and len(pane) <= 20):
+        return
+    if not env["AGY_HTTPS_X"].startswith(f"http://agy-{pane}:"):
+        return
+    config = env.get("XDG_CONFIG_HOME") or Path(env["HOME"]) / ".config"
+    root = Path(env.get("TERN_CONFIG_DIR") or Path(config) / "tern") / "ai-routes"
+    path = root / f"agy-{pane}.mode"
+    if path.exists():
+        return
+    try:
+        default = (root / "agy.default").read_text().strip()
+    except FileNotFoundError:
+        return
+    if default not in ("alternate", "direct", "via", "auto"):
+        raise ValueError("invalid AGY default route")
+    try:
+        with path.open("x") as mode:
+            mode.write(default)
+    except FileExistsError:
+        pass
+
+
 def prepare(source, target):
     # Concurrent pane launches may build the same image. Never expose a partial
     # executable or write into the original (also used outside Tern).
@@ -62,6 +88,7 @@ def run(source, args):
     with target.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != ROUTED:
             raise ValueError(f"invalid AGY cache; remove {target} to rebuild")
+        seed_pane_mode(env)
         os.execve(f.fileno(), [str(source), *args], env)
 
 
