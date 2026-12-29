@@ -93,8 +93,8 @@ to_min() {
     echo $(( 10#$h * 60 + 10#$m ))
 }
 
-# Вычислить (фактор, температуру) для минуты суток. Эхо двух строк:
-# фактор и целевую температуру (или слово identity, если день).
+# Фактор и температура (identity днём). Только на спуске добавляем
+# прошедшие минуты и длину спуска для независимой кривой DDC.
 # Вся математика — в целых числах: квантование всё равно целочисленное,
 # а дробная арифметика в bash только добавила бы зависимости.
 curve() {
@@ -131,6 +131,7 @@ curve() {
         span=$(( bot_low - start ))
         frac_num=$(( (t - start) * 1000 / span )) # 0..1000, тысячные
         emit "down" "$frac_num"
+        printf '%d\n' "$(( t - start ))" "$span"
     elif (( t < rise_at )); then
         # Удержание дна: минимум и ночная температура без движения —
         # отдельный сегмент, чтобы подъём не начинался раньше NIGHT_RISE.
@@ -195,16 +196,25 @@ gamma_target() {
 display_target() {
     local base=$1 minimum=$2 factor=$3
     awk -v b="$base" -v n="$minimum" -v f="$factor" \
-        -v m="$NIGHT_MIN_FACTOR" 'BEGIN{
+        -v elapsed="${4:-0}" -v span="${5:-0}" -v m="$NIGHT_MIN_FACTOR" 'BEGIN{
         m = sprintf("%.0f", m * 1000) / 1000
-        if (n == "") target = b * f
+        # За 15 минут снимаем 30% дневной яркости, затем замедляемся
+        # к минимуму. Для короткого спуска оставляем линейный переход.
+        if (span > 15) {
+            if (n == "") n = b * m
+            knee = 0.7 * b
+            if (knee < n) knee = n
+            if (elapsed <= 15) target = b + (knee - b) * elapsed / 15
+            else target = n + (knee - n) * ((span - elapsed) / (span - 15)) ^ 2
+        }
+        else if (n == "") target = b * f
         else if (f >= 1) target = b
         else target = n + (b - n) * (f - m) / (1 - m)
         printf "%.0f", target
     }'
 }
 
-# RGB follows the monitor ramp's progress, but reaches its own 5% minimum.
+# RGB keeps the linear schedule and its own 5% minimum.
 rgb_target() {
     awk -v f="$1" -v m="$NIGHT_MIN_FACTOR" -v s="$NIGHT_RGB_STEP" 'BEGIN{
         m = sprintf("%.0f", m * 1000) / 1000
@@ -232,7 +242,7 @@ if [[ ${1:-} == print ]]; then
     IFS=';' read -ra displays <<<"$NIGHT_DISPLAYS"
     for pair in "${displays[@]}"; do
         IFS=':' read -r spec base minimum <<<"$pair"
-        target=$(display_target "$base" "$minimum" "${res[0]}")
+        target=$(display_target "$base" "$minimum" "${res[0]}" "${res[@]:2}")
         echo "display: $spec -> $target"
     done
     exit 0
@@ -285,7 +295,7 @@ now_min=$(to_min "$(date +%H:%M)")
 readarray -t res < <(curve "$now_min")
 # Пустой вывод curve = сломанный конфиг времён (to_min уже кричал в stderr).
 # Без guard пустой фактор превратился бы в 0.000: LED гаснут, мониторы в ноль.
-(( ${#res[@]} == 2 )) || { printf 'night-mode: curve failed\n' >&2; exit 1; }
+(( ${#res[@]} == 2 || ${#res[@]} == 4 )) || { printf 'night-mode: curve failed\n' >&2; exit 1; }
 factor=${res[0]}
 temp_target=${res[1]}
 
@@ -448,7 +458,7 @@ IFS=';' read -ra displays <<<"$NIGHT_DISPLAYS"
 for pair in "${displays[@]}"; do
     [[ -n $pair ]] || continue
     IFS=':' read -r spec base minimum <<<"$pair"
-    target=$(display_target "$base" "$minimum" "$factor")
+    target=$(display_target "$base" "$minimum" "$factor" "${res[@]:2}")
     key="DISPLAY:${spec}"
     failkey="DDCFAIL:${spec}"
     backoffkey="DDCBACKOFF:${spec}"
