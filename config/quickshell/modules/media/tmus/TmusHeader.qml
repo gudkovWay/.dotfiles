@@ -22,6 +22,7 @@ Item {
     property bool showQueueToolbar: false
     property bool queueEmpty: false
     property bool showLibraryNew: false
+    property bool libraryRefreshing: false
     property bool shuffleOn: false
     property string loopMode: "none" // "none" | "queue" | "track"
     property bool canJumpPlaying: false
@@ -63,6 +64,7 @@ Item {
     signal saveQueueClicked()
     signal clearQueueClicked()
     signal newPlaylistClicked()
+    signal refreshLibraryClicked()
     signal searchEdited(string text)
     signal searchFocusEntered()
     signal commitSearch()
@@ -527,7 +529,22 @@ Item {
                     }
                 }
 
-                // Library "+ New Playlist" button
+                // Library Refresh + "+ New Playlist" buttons
+                TmusIconButton {
+                    visible: root.showLibraryNew
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: root.compact ? 24 : 28
+                    cornerRadius: root.compact ? 6 : 8
+                    iconSize: root.compact ? 14 : 15
+                    icon: "refresh"
+                    active: root.libraryRefreshing
+                    spinning: root.libraryRefreshing
+                    enabled: !root.libraryRefreshing
+                    reducedMotion: root.reducedMotion
+                    tooltip: root.libraryRefreshing ? "Refreshing library…" : "Refresh library (Ctrl+R / F5)"
+                    onClicked: root.refreshLibraryClicked()
+                }
+
                 TmusIconButton {
                     visible: root.showLibraryNew
                     anchors.verticalCenter: parent.verticalCenter

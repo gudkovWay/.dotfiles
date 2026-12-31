@@ -15,6 +15,7 @@ Rectangle {
     property bool filled: false
     property bool active: false
     property bool accented: false
+    property bool spinning: false
     property bool subtleBg: true
     property string tooltip: ""
     property bool reducedMotion: false
@@ -25,7 +26,7 @@ Rectangle {
     width: size
     height: size
     radius: cornerRadius
-    opacity: enabled ? 1.0 : 0.38
+    opacity: (enabled || spinning) ? 1.0 : 0.38
     color: root.active
         ? Qt.alpha(Theme.accent, mouse.pressed && root.enabled ? 0.28 : (mouse.containsMouse && root.enabled ? 0.24 : 0.16))
         : Qt.alpha(Theme.text, mouse.pressed && root.enabled ? 0.18 : (mouse.containsMouse && root.enabled ? 0.12 : (root.subtleBg ? 0.05 : 0)))
@@ -61,20 +62,32 @@ Rectangle {
     }
 
     Icon {
+        id: btnIcon
         anchors.centerIn: parent
         text: root.icon
         font.pixelSize: root.iconSize
         fill: root.filled ? 1 : 0
         color: (root.active || root.accented) ? Theme.accent : (mouse.containsMouse && root.enabled ? Theme.text : Theme.subtext)
+
+        RotationAnimation on rotation {
+            from: 0
+            to: 360
+            duration: 900
+            loops: Animation.Infinite
+            running: root.spinning && !root.reducedMotion
+            onRunningChanged: if (!running) btnIcon.rotation = 0
+        }
     }
 
     MouseArea {
         id: mouse
         anchors.fill: parent
-        enabled: root.enabled
+        enabled: root.enabled || root.spinning
         hoverEnabled: true
-        cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+        cursorShape: root.spinning ? Qt.BusyCursor : (root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor)
         onClicked: {
+            if (!root.enabled)
+                return;
             Sfx.tap("click");
             root.clicked();
         }
@@ -82,7 +95,7 @@ Rectangle {
 
     QQC.ToolTip {
         id: tip
-        visible: root.tooltip.length > 0 && root.enabled && mouse.containsMouse && !mouse.pressed
+        visible: root.tooltip.length > 0 && (root.enabled || root.spinning) && mouse.containsMouse && !mouse.pressed
         delay: 450
         timeout: 3500
         text: root.tooltip

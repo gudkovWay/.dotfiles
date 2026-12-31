@@ -105,7 +105,9 @@ Singleton {
     property string releaseId: ""
     property bool releaseNext: false
     property bool releaseLoading: false
+    property bool releaseRefreshing: false
     property bool releaseMoreLoading: false
+    property real releaseLoadedAt: 0
     property string releaseError: ""
 
     // --- пользовательские плейлисты (Add-to-Playlist CRUD) ---
@@ -1469,9 +1471,39 @@ Singleton {
     // --- библиотека ---
     property int libraryGen: 0
 
-    function refreshLibrary() {
+    function _trackListRefreshSummary(prevTracks, nextTracks) {
+        const prev = Array.isArray(prevTracks) ? prevTracks : [];
+        const next = Array.isArray(nextTracks) ? nextTracks : [];
+        const prevKeys = {};
+        for (let i = 0; i < prev.length; ++i) {
+            const k = root.keyOf(prev[i]);
+            if (k)
+                prevKeys[k] = true;
+        }
+        let newCount = 0;
+        for (let i = 0; i < next.length; ++i) {
+            const k = root.keyOf(next[i]);
+            if (k && !prevKeys[k])
+                newCount++;
+        }
+        const changed = !root.sameTrackList(prev, next);
+        let samePrefix = prev.length >= next.length && next.length > 0;
+        if (samePrefix) {
+            for (let i = 0; i < next.length; ++i) {
+                if (!root.sameTrack(prev[i], next[i])) {
+                    samePrefix = false;
+                    break;
+                }
+            }
+        }
+        return { changed: changed, newCount: newCount, samePrefix: samePrefix };
+    }
+
+    function refreshLibrary(notify) {
+        const isManual = !!notify;
         const gen = ++root.libraryGen;
         const src = root.source;
+        const prevLib = root.library ? root.library.slice() : [];
         root.libraryLoading = true;
         root.libraryError = "";
         root.spawnJob("library", [root.bin, "library", "--provider", src || "all", "--json"], function(code, outText, errText) {
@@ -1481,17 +1513,25 @@ Singleton {
             if (src !== root.source)
                 return;
             if (code !== 0) {
-                root.libraryError = root.stderrMessage(errText, code, "Failed to load library");
+                const msg = root.stderrMessage(errText, code, "Failed to load library");
+                root.libraryError = msg;
+                if (isManual)
+                    root.toast(msg, "error_outline");
                 return;
             }
             try {
                 const rawLib = JSON.parse(outText) || [];
                 const nextLib = root.dedupPlaylists(rawLib);
-                if (!root.sameTrackList(root.library, nextLib))
+                const changed = !root.sameTrackList(prevLib, nextLib);
+                if (changed)
                     root.library = nextLib;
                 root.libraryError = "";
+                if (isManual)
+                    root.toast(changed ? "Library updated" : "Library is up to date", changed ? "refresh" : "check");
             } catch (e) {
                 root.libraryError = "library: " + e;
+                if (isManual)
+                    root.toast("Library refresh failed", "error_outline");
             }
         }, 25000);
     }
@@ -1540,9 +1580,9 @@ Singleton {
                     root.refreshUserPlaylists();
                 }
                 if (root.playlistId === pl)
-                    root.loadPlaylist(false);
+                    root.loadPlaylist(false, true, true);
                 if (root.releaseId === pl && root.releaseMeta)
-                    root.openRelease(root.releaseMeta, true);
+                    root.openRelease(root.releaseMeta, true, false);
                 root.toast("Added to " + label, "playlist_add_check");
             } else {
                 root.toast(root.stderrMessage(errText, code, "Failed to add to playlist"), "error_outline");
@@ -1621,9 +1661,9 @@ Singleton {
                 root.refreshLibrary();
                 root.refreshUserPlaylists();
                 if (root.playlistId === pl)
-                    root.loadPlaylist(false);
+                    root.loadPlaylist(false, true, true);
                 if (root.releaseId === pl && root.releaseMeta)
-                    root.openRelease(root.releaseMeta, true);
+                    root.openRelease(root.releaseMeta, true, false);
                 root.toast(label ? ("Removed: " + label) : "Removed from playlist", "playlist_remove");
             } else {
                 root.toast(root.stderrMessage(errText, code, "Failed to remove from playlist"), "error_outline");
@@ -1666,12 +1706,14 @@ Singleton {
                     root.playlistTitle = "";
                     root.playlistTracks = [];
                     root.playlistNext = false;
+                    root.playlistLoadedAt = 0;
                 }
                 if (root.releaseId === pl) {
                     root.releaseId = "";
                     root.releaseMeta = null;
                     root.releaseTracks = [];
                     root.releaseNext = false;
+                    root.releaseLoadedAt = 0;
                 }
                 root.refreshLibrary();
                 root.refreshUserPlaylists();
@@ -2123,7 +2165,10 @@ Singleton {
     property int playlistStructureVersion: -1
     property int playlistGen: 0
     property bool playlistLoading: false
+    property bool playlistRefreshing: false
     property bool playlistLoadingMore: false
+    property real playlistLoadedAt: 0
+    readonly property int playlistCacheTtlMs: 600000
 
     function openPlaylist(entry) {
         const nextId = root.keyOf(entry);
@@ -2133,9 +2178,13 @@ Singleton {
         const versionFresh = isLiked
             ? (root.playlistLikedVersion === root.likedVersion)
             : (root.playlistStructureVersion === root.playlistsStructureVersion);
-        const same = nextId === root.playlistId
+        const freshByTtl = root.playlistLoadedAt > 0
+            && (Date.now() - root.playlistLoadedAt) < root.playlistCacheTtlMs;
+        const sameId = nextId === root.playlistId;
+        const same = sameId
             && root.playlistTracks.length > 0
             && versionFresh
+            && freshByTtl
             && !root.playlistError;
         root.playlistId = nextId;
         root.playlistTitle = entry?.title || root.playlistTitle;
@@ -2143,45 +2192,70 @@ Singleton {
         // Правило контракта A: openPlaylist() НЕ меняет root.tab (остаётся foryou|queue|library)
         if (same)
             return;
+        if (sameId && root.playlistTracks.length > 0) {
+            root.loadPlaylist(false, false, true);
+            return;
+        }
         root.playlistTracks = [];
         root.playlistNext = false;
         root.playlistEmptyPages = 0;
-        root.loadPlaylist(false);
+        root.playlistLoadedAt = 0;
+        root.loadPlaylist(false, false, false);
+    }
+
+    function refreshPlaylist() {
+        if (!root.playlistId || root.playlistRefreshing)
+            return;
+        root.refreshRatings();
+        root.loadPlaylist(false, true, root.playlistTracks.length > 0, true);
     }
 
     function loadMorePlaylist() {
-        root.loadPlaylist(true);
+        root.loadPlaylist(true, false, false, false);
     }
 
-    function loadPlaylist(more) {
+    function loadPlaylist(more, forceRefresh, preserveExisting, notify) {
         if (!root.playlistId)
             return;
-        if (more && (!root.playlistNext || root.playlistLoading))
+        const isMore = !!more;
+        const isForce = !isMore && !!forceRefresh;
+        const isNotify = !isMore && !!notify;
+        if (isMore && (!root.playlistNext || root.playlistLoading || root.playlistRefreshing))
             return;
-        if (!more)
+        if (!isMore)
             root.playlistGen++;
         const gen = root.playlistGen;
         const targetId = root.playlistId;
+        const prevTracks = !isMore ? (root.playlistTracks ? root.playlistTracks.slice() : []) : [];
+        const keepExisting = !isMore && !!preserveExisting && prevTracks.length > 0;
         root.playlistError = "";
         root.playlistLoading = true;
-        root.playlistLoadingMore = !!more;
-        const args = more
+        root.playlistRefreshing = isForce || keepExisting;
+        root.playlistLoadingMore = isMore;
+        const args = isMore
             ? [root.bin, "library-tracks-more", targetId, "--json"]
-            : [root.bin, "library-tracks", targetId, "--json"];
+            : (isForce
+                ? [root.bin, "library-tracks", targetId, "--refresh", "--json"]
+                : [root.bin, "library-tracks", targetId, "--json"]);
         root.spawnJob("playlistTracks", args, function(code, outText, errText) {
             if (gen !== root.playlistGen)
                 return;
             root.playlistLoading = false;
+            root.playlistRefreshing = false;
             root.playlistLoadingMore = false;
             if (targetId !== root.playlistId)
                 return;
             if (code !== 0) {
-                root.playlistError = root.stderrMessage(errText, code, "Failed to load playlist");
+                const msg = root.stderrMessage(errText, code, "Failed to load playlist");
+                if (!keepExisting)
+                    root.playlistError = msg;
+                if (isNotify || keepExisting)
+                    root.toast(msg, "error_outline");
                 return;
             }
             try {
                 const v = JSON.parse(outText);
-                if (more) {
+                if (isMore) {
                     const list = Array.isArray(v?.tracks) ? v.tracks : (Array.isArray(v) ? v : []);
                     if (list.length > 0) {
                         const res = root.dedupAppendTracks(root.playlistTracks, list);
@@ -2193,14 +2267,15 @@ Singleton {
                         // Пустая нетерминальная страница с живым курсором: сразу запрашиваем следующую
                         root.playlistEmptyPages++;
                         root.playlistNext = true;
-                        Qt.callLater(() => root.loadPlaylist(true));
+                        Qt.callLater(() => root.loadPlaylist(true, false, false, false));
                     } else {
                         root.playlistEmptyPages = 0;
                         root.playlistNext = false;
                     }
                 } else {
                     const list = Array.isArray(v) ? v : (Array.isArray(v?.tracks) ? v.tracks : []);
-                    if (!root.sameTrackList(root.playlistTracks, list))
+                    const summary = root._trackListRefreshSummary(prevTracks, list);
+                    if (summary.changed)
                         root.playlistTracks = list;
                     root.playlistEmptyPages = 0;
                     const isLocal = targetId.startsWith("local:") && targetId !== "local:liked";
@@ -2208,10 +2283,23 @@ Singleton {
                     root.playlistLibraryVersion = root.libraryVersion;
                     root.playlistLikedVersion = root.likedVersion;
                     root.playlistStructureVersion = root.playlistsStructureVersion;
+                    root.playlistLoadedAt = Date.now();
+                    if (isNotify) {
+                        if (summary.newCount > 0)
+                            root.toast("Updated (+" + summary.newCount + " new)", "refresh");
+                        else if (summary.changed && !summary.samePrefix)
+                            root.toast("Playlist updated", "refresh");
+                        else
+                            root.toast("Already up to date", "check");
+                    }
                 }
                 root.playlistError = "";
             } catch (e) {
-                root.playlistError = "tracks: " + e;
+                const msg = "tracks: " + e;
+                if (!keepExisting)
+                    root.playlistError = msg;
+                if (isNotify || keepExisting)
+                    root.toast(msg, "error_outline");
             }
         }, 25000);
     }
@@ -2629,13 +2717,19 @@ Singleton {
     // --- детали релиза (альбом / EP / сингл / плейлист) ---
     property int releaseGen: 0
 
-    function openRelease(release, force) {
+    function openRelease(release, force, notify) {
         const nextId = root.keyOf(release);
         if (!nextId)
             return;
-        const isCachedSame = !force
-            && nextId === root.releaseId
+        const isForce = !!force;
+        const isNotify = !!notify;
+        const sameId = nextId === root.releaseId;
+        const freshByTtl = root.releaseLoadedAt > 0
+            && (Date.now() - root.releaseLoadedAt) < root.playlistCacheTtlMs;
+        const isCachedSame = !isForce
+            && sameId
             && root.releaseTracks.length > 0
+            && freshByTtl
             && !root.releaseError;
         root.releaseMeta = release;
         root.releaseId = nextId;
@@ -2643,36 +2737,71 @@ Singleton {
         if (isCachedSame)
             return;
         const gen = ++root.releaseGen;
-        root.releaseTracks = [];
-        root.releaseNext = false;
+        const prevTracks = sameId ? (root.releaseTracks ? root.releaseTracks.slice() : []) : [];
+        const keepExisting = sameId && prevTracks.length > 0;
+        if (!keepExisting) {
+            root.releaseTracks = [];
+            root.releaseNext = false;
+            root.releaseLoadedAt = 0;
+        }
         root.releaseLoading = true;
+        root.releaseRefreshing = isForce || keepExisting;
         root.releaseMoreLoading = false;
-        root.spawnJob("release", [root.bin, "library-tracks", nextId, "--json"], function(code, outText, errText) {
+        const args = isForce
+            ? [root.bin, "library-tracks", nextId, "--refresh", "--json"]
+            : [root.bin, "library-tracks", nextId, "--json"];
+        root.spawnJob("release", args, function(code, outText, errText) {
             if (gen !== root.releaseGen)
                 return;
             root.releaseLoading = false;
+            root.releaseRefreshing = false;
             if (nextId !== root.releaseId)
                 return;
             if (code !== 0) {
-                root.releaseError = root.stderrMessage(errText, code, "Failed to load release");
+                const msg = root.stderrMessage(errText, code, "Failed to load release");
+                if (!keepExisting)
+                    root.releaseError = msg;
+                if (isNotify || keepExisting)
+                    root.toast(msg, "error_outline");
                 return;
             }
             try {
                 const v = JSON.parse(outText);
                 const list = Array.isArray(v) ? v : (Array.isArray(v?.tracks) ? v.tracks : []);
-                if (!root.sameTrackList(root.releaseTracks, list))
+                const summary = root._trackListRefreshSummary(prevTracks, list);
+                if (summary.changed)
                     root.releaseTracks = list;
                 const isLocal = nextId.startsWith("local:") && nextId !== "local:liked";
                 root.releaseNext = Array.isArray(v) ? (list.length > 0 && !isLocal) : !!v?.next;
+                root.releaseLoadedAt = Date.now();
                 root.releaseError = "";
+                if (isNotify) {
+                    if (summary.newCount > 0)
+                        root.toast("Updated (+" + summary.newCount + " new)", "refresh");
+                    else if (summary.changed && !summary.samePrefix)
+                        root.toast("Tracks updated", "refresh");
+                    else
+                        root.toast("Already up to date", "check");
+                }
             } catch (e) {
-                root.releaseError = "release: " + e;
+                const msg = "release: " + e;
+                if (!keepExisting)
+                    root.releaseError = msg;
+                if (isNotify || keepExisting)
+                    root.toast(msg, "error_outline");
             }
         }, 25000);
     }
 
+    function refreshRelease() {
+        if (!root.releaseId || root.releaseRefreshing)
+            return;
+        root.refreshRatings();
+        root.openRelease(root.releaseMeta || { id: root.releaseId }, true, true);
+    }
+
     function loadMoreReleaseTracks() {
-        if (!root.releaseId || !root.releaseNext || root.releaseLoading || root.releaseMoreLoading)
+        if (!root.releaseId || !root.releaseNext || root.releaseLoading || root.releaseRefreshing || root.releaseMoreLoading)
             return;
         const gen = root.releaseGen;
         const targetId = root.releaseId;

@@ -15,6 +15,7 @@ Item {
     property string fallbackArtistName: ""
     property var tracks: []
     property bool loading: false
+    property bool refreshing: false
     property bool loadingMore: false
     property bool hasMore: false
     property string errorText: ""
@@ -33,6 +34,7 @@ Item {
     signal startRadio()
     signal copyLinkClicked()
     signal filterToggleClicked()
+    signal refreshRequested()
     signal artistClicked()
     signal trackActivated(int origIndex, int displayIndex)
     signal rowSelected(int displayIndex)
@@ -70,7 +72,7 @@ Item {
         }
         return false;
     }
-    readonly property bool hasPlayableTracks: !loading && tracks && tracks.length > 0
+    readonly property bool hasPlayableTracks: (!loading || refreshing) && tracks && tracks.length > 0
 
     readonly property string displayArtistName: {
         if (fallbackArtistName && fallbackArtistName.trim().length > 0)
@@ -649,8 +651,21 @@ Item {
                         active: root.localFilterOpen
                         compact: root.compact
                         reducedMotion: root.reducedMotion
-                        tooltip: "Filter tracks"
+                        tooltip: "Filter tracks (F)"
                         onClicked: root.filterToggleClicked()
+                    }
+
+                    // Force-reload tracks from provider (bypasses daemon TTL cache)
+                    TmusHeroPill {
+                        icon: "refresh"
+                        label: ""
+                        active: root.refreshing
+                        spinning: root.refreshing
+                        enabled: !root.refreshing && !root.loading
+                        compact: root.compact
+                        reducedMotion: root.reducedMotion
+                        tooltip: root.refreshing ? "Refreshing…" : "Refresh tracks (Ctrl+R / F5)"
+                        onClicked: root.refreshRequested()
                     }
 
                     // Share YTM/SC Link pill
@@ -659,7 +674,7 @@ Item {
                         label: ""
                         compact: root.compact
                         reducedMotion: root.reducedMotion
-                        tooltip: "Copy link"
+                        tooltip: "Copy link (Y)"
                         onClicked: root.copyLinkClicked()
                     }
                 }

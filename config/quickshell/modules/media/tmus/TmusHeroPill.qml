@@ -12,6 +12,7 @@ Rectangle {
     property string label: ""
     property bool active: false
     property bool primary: false
+    property bool spinning: false
     property bool compact: false
     property bool reducedMotion: false
     property string tooltip: ""
@@ -22,7 +23,7 @@ Rectangle {
     height: compact ? 26 : 32
     width: label.length > 0 ? (row.implicitWidth + (primary ? 24 : 20)) : height
     radius: height / 2
-    opacity: enabled ? 1.0 : 0.42
+    opacity: (enabled || spinning) ? 1.0 : 0.42
     color: root.primary
         ? (root.compact
             ? (mouse.pressed && root.enabled ? Qt.darker(Theme.accent, 1.15) : (mouse.containsMouse && root.enabled ? Qt.lighter(Theme.accent, 1.08) : Theme.accent))
@@ -67,10 +68,20 @@ Rectangle {
         spacing: root.primary ? 6 : 5
 
         Icon {
+            id: pillIcon
             anchors.verticalCenter: parent.verticalCenter
             text: root.icon
             font.pixelSize: root.primary ? 16 : 15
             color: (root.primary && root.compact) ? Theme.bg : (root.primary ? Theme.accent : (root.active ? Theme.accent : Theme.text))
+
+            RotationAnimation on rotation {
+                from: 0
+                to: 360
+                duration: 900
+                loops: Animation.Infinite
+                running: root.spinning && !root.reducedMotion
+                onRunningChanged: if (!running) pillIcon.rotation = 0
+            }
         }
 
         Label {
@@ -86,10 +97,12 @@ Rectangle {
     MouseArea {
         id: mouse
         anchors.fill: parent
-        enabled: root.enabled
+        enabled: root.enabled || root.spinning
         hoverEnabled: true
-        cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+        cursorShape: root.spinning ? Qt.BusyCursor : (root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor)
         onClicked: {
+            if (!root.enabled)
+                return;
             Sfx.tap("click");
             root.clicked();
         }
@@ -97,7 +110,7 @@ Rectangle {
 
     QQC.ToolTip {
         id: tip
-        visible: root.tooltip.length > 0 && root.enabled && mouse.containsMouse && !mouse.pressed
+        visible: root.tooltip.length > 0 && (root.enabled || root.spinning) && mouse.containsMouse && !mouse.pressed
         delay: 450
         timeout: 3500
         text: root.tooltip

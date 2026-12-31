@@ -739,6 +739,7 @@ Item {
                 { key: "Enter", label: "play" },
                 { key: "Ctrl+l", label: "artist" },
                 { key: "Ctrl+h", label: "back" },
+                { key: "Ctrl+r", label: "refresh" },
                 { key: "y", label: "link" },
                 escHint
             ];
@@ -1123,9 +1124,9 @@ Item {
                 }
                 artistView.restoreScrollOffset(topFrame.scrollOffset ?? 0, frameSubTab);
             } else if (topFrame.type === "release") {
-                const relEmpty = !(Tmus.releaseTracks && Tmus.releaseTracks.length > 0);
+                // Always call Tmus.openRelease() so TTL freshness is verified
                 const relMeta = topFrame.meta || (topFrame.key ? { id: topFrame.key, title: topFrame.title || "" } : null);
-                if (typeof Tmus.openRelease === "function" && (Tmus.releaseId !== topFrame.key || relEmpty) && relMeta)
+                if (typeof Tmus.openRelease === "function" && relMeta)
                     Tmus.openRelease(relMeta, false);
                 releaseView.restoreScrollOffset(topFrame.scrollOffset ?? 0);
             } else if (topFrame.type === "playlist") {
@@ -2636,6 +2637,58 @@ Item {
         }
     }
 
+    function refreshActiveView() {
+        cancelGChord();
+        closeContextMenu();
+        if (activeViewType === "playlist") {
+            if (frameCursor === 0)
+                frameSelectedKey = "";
+            if (typeof Tmus.refreshPlaylist === "function")
+                Tmus.refreshPlaylist();
+            else
+                Tmus.loadPlaylist(false, true, true, true);
+            return;
+        }
+        if (activeViewType === "release") {
+            if (frameCursor === 0)
+                frameSelectedKey = "";
+            if (typeof Tmus.refreshRelease === "function")
+                Tmus.refreshRelease();
+            else if (typeof Tmus.openRelease === "function" && topFrame?.meta)
+                Tmus.openRelease(topFrame.meta, true, true);
+            return;
+        }
+        if (activeViewType === "artist" && topFrame) {
+            if (typeof Tmus.openArtist === "function")
+                Tmus.openArtist(topFrame.provider, topFrame.artistId, topFrame.title || "", true);
+            if (topFrame.provider === "soundcloud" && frameSubTab === 1 && typeof Tmus.loadArtistFeed === "function")
+                Tmus.loadArtistFeed(topFrame.key, scFeedKind, true);
+            toast.show("Refreshing artist…", "refresh");
+            return;
+        }
+        if (stackDepth === 0 && searching) {
+            if (query.length > 0)
+                Tmus.search(query);
+            return;
+        }
+        if (stackDepth === 0 && rootTab === "foryou") {
+            if (forYouSubTab === 1 && typeof Tmus.refreshHome === "function")
+                Tmus.refreshHome(true);
+            else if (typeof Tmus.refreshRecommend === "function")
+                Tmus.refreshRecommend(true);
+            return;
+        }
+        if (stackDepth === 0 && rootTab === "library") {
+            Tmus.refreshLibrary(true);
+            return;
+        }
+        if (stackDepth === 0 && rootTab === "queue") {
+            Tmus.refreshQueue();
+            Tmus.refreshRatings();
+            toast.show("Queue synced", "refresh");
+        }
+    }
+
     // --- Complete Conflict-Free NORMAL Mode Keyboard Router (local-linux-keyboard-ui) ---
     function handleKey(event) {
         if (playlistPicker.open) {
@@ -2759,14 +2812,11 @@ Item {
             return;
         }
 
-        // Ctrl+R (scan 27, RU к): refresh active For You feed
-        if (ctrl && !alt && !meta && !shift && (event.key === Qt.Key_R || scan === 27 || ch === "к")) {
-            if (!event.isAutoRepeat && stackDepth === 0 && !searching && rootTab === "foryou") {
-                if (forYouSubTab === 1 && typeof Tmus.refreshHome === "function")
-                    Tmus.refreshHome(true);
-                else if (typeof Tmus.refreshRecommend === "function")
-                    Tmus.refreshRecommend(true);
-            }
+        // Ctrl+R (scan 27, RU к) or F5: force-refresh active view (playlist / release / artist / For You / library / queue)
+        if ((ctrl && !alt && !meta && !shift && (event.key === Qt.Key_R || scan === 27 || ch === "к"))
+                || (plain && event.key === Qt.Key_F5)) {
+            if (!event.isAutoRepeat)
+                refreshActiveView();
             event.accepted = true;
             return;
         }
@@ -3552,6 +3602,7 @@ Item {
                     filterMode: root.localFilterOpen && localFilterInput.activeFocus
                     queueEmpty: (Tmus.queue ? Tmus.queue.length : 0) === 0
                     showLibraryNew: root.stackDepth === 0 && !root.searching && root.rootTab === "library"
+                    libraryRefreshing: !!Tmus.libraryLoading
                     stackDepth: root.stackDepth
                     breadcrumbs: root.breadcrumbsList()
                     activeRootTab: root.rootTab
@@ -3609,6 +3660,10 @@ Item {
                     onNewPlaylistClicked: {
                         if (typeof playlistPicker.openForNewPlaylist === "function")
                             playlistPicker.openForNewPlaylist();
+                    }
+                    onRefreshLibraryClicked: {
+                        Tmus.refreshLibrary(true);
+                        root.forceActiveFocus();
                     }
 
                     onSearchFocusEntered: {
@@ -5154,6 +5209,7 @@ Item {
                             editablePlaylist: !isRel && typeof Tmus.isLocalPlaylist === "function" && Tmus.isLocalPlaylist(root.topFrame?.meta)
                             tracks: isRel ? (Tmus.releaseTracks ?? []) : (Tmus.playlistTracks ?? [])
                             loading: isRel ? !!(Tmus.releaseLoading) : !!(Tmus.playlistLoading)
+                            refreshing: isRel ? !!(Tmus.releaseRefreshing) : !!(Tmus.playlistRefreshing)
                             loadingMore: isRel ? !!(Tmus.releaseMoreLoading) : !!(Tmus.playlistLoadingMore)
                             hasMore: isRel ? !!(Tmus.releaseNext) : !!(Tmus.playlistNext)
                             errorText: isRel ? (Tmus.releaseError ?? "") : (Tmus.playlistError ?? "")
@@ -5186,6 +5242,10 @@ Item {
                                 root.forceActiveFocus();
                             }
                             onFilterToggleClicked: root.toggleLocalFilter()
+                            onRefreshRequested: {
+                                root.refreshActiveView();
+                                root.forceActiveFocus();
+                            }
                             onCopyLinkClicked: {
                                 if (meta) root.copyShareLinkFor(meta, isRel ? "release" : "playlist");
                                 root.forceActiveFocus();
@@ -5253,10 +5313,7 @@ Item {
                             }
                             onRowHovered: (item, x, y, idx) => root.hoverFrameItem(item, x, y, idx)
                             onRetryRequested: {
-                                if (isRel && typeof Tmus.openRelease === "function" && root.topFrame?.meta)
-                                    Tmus.openRelease(root.topFrame.meta, true);
-                                else if (!isRel)
-                                    Tmus.loadPlaylist(false);
+                                root.refreshActiveView();
                                 root.forceActiveFocus();
                             }
                         }
