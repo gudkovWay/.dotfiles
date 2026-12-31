@@ -53,6 +53,102 @@ class SkillAssetTests(unittest.TestCase):
         self.assertIn('references/ux-review.md', text)
         self.assertLessEqual(len(text.splitlines()), 15)
 
+    def test_web_research_fieldnotes_skill_budget_triggers_and_references(self):
+        skill_dir = ROOT / 'agents/skills/web-research-fieldnotes'
+        skill_text = (skill_dir / 'SKILL.md').read_text(encoding='utf-8')
+        lines = skill_text.splitlines()
+        self.assertLessEqual(len(lines), 90, f'web-research-fieldnotes/SKILL.md exceeded 90 lines ({len(lines)})')
+        self.assertTrue(skill_text.startswith('---\nname: web-research-fieldnotes\n'))
+        for token in (
+            'x.com',
+            't.me',
+            'PDF',
+            'JS SPA',
+            'scout fetch',
+            'scout repo',
+            'scout cve',
+            'scout search',
+            'scout contents',
+            'scout research',
+            'scout bundle',
+            'scout budget',
+            'scout doctor',
+            '--profile work',
+            'next_cursor',
+        ):
+            self.assertIn(token, skill_text, f'missing required token in SKILL.md: {token}')
+
+        expected_refs = (
+            'fetch-ladder.md',
+            'exa-playbook.md',
+            'deep-research.md',
+            'attribution.md',
+            'claim-triage.md',
+            'capability-layers.md',
+        )
+        for ref_name in expected_refs:
+            self.assertTrue((skill_dir / 'references' / ref_name).is_file(), f'missing reference: {ref_name}')
+            self.assertIn(f'`references/{ref_name}`', skill_text, f'reference not indexed in SKILL.md: {ref_name}')
+        for ref_path in re.findall(r'`(references/[a-z0-9-]+\.md)`', skill_text):
+            self.assertTrue((skill_dir / ref_path).is_file(), f'missing reference listed in SKILL.md: {ref_path}')
+
+    def test_web_research_fieldnotes_playbooks_and_guardrails(self):
+        refs = ROOT / 'agents/skills/web-research-fieldnotes/references'
+
+        ladder = (refs / 'fetch-ladder.md').read_text(encoding='utf-8')
+        for dead in ('xcancel.com', 'nitter'):
+            self.assertNotIn(dead, ladder.lower(), f'dead fallback still referenced in fetch-ladder.md: {dead}')
+        for token in (
+            'api.fxtwitter.com/2/thread/:id',
+            'api.vxtwitter.com',
+            '--verify',
+            'scout repo',
+            'gh api',
+            'scout cve',
+            'api.osv.dev',
+            't.me/s/',
+            'ru_direct',
+            'ru-market',
+            'pdftotext',
+            'trafilatura',
+            'guarded-run',
+            '--js',
+            'status: "gated"',
+        ):
+            self.assertIn(token, ladder, f'missing token in fetch-ladder.md: {token}')
+
+        exa_text = (refs / 'exa-playbook.md').read_text(encoding='utf-8')
+        exa_lines = exa_text.splitlines()
+        self.assertTrue(65 <= len(exa_lines) <= 95, f'exa-playbook.md unexpected line count: {len(exa_lines)}')
+        for token in (
+            '--mode lite',
+            '--mode auto',
+            '--mode deep',
+            'outputSchema',
+            '--highlights-chars 600',
+            '--subpages 8',
+            '--subpage-target docs,api,changelog,pricing',
+            'category: "tweet"',
+            '/research/*',
+            '/findSimilar',
+            'extras.codeBlocks',
+            'scout budget --set-cap',
+        ):
+            self.assertIn(token, exa_text, f'missing token in exa-playbook.md: {token}')
+
+        deep_text = (refs / 'deep-research.md').read_text(encoding='utf-8')
+        deep_lines = deep_text.splitlines()
+        self.assertTrue(55 <= len(deep_lines) <= 85, f'deep-research.md unexpected line count: {len(deep_lines)}')
+        for token in (
+            'cache.sqlite',
+            'bundles/<id>.jsonl',
+            'scout bundle show',
+            'next_cursor',
+            '/swarm',
+            'peer ask',
+        ):
+            self.assertIn(token, deep_text, f'missing token in deep-research.md: {token}')
+
 
 if __name__ == '__main__':
     unittest.main()

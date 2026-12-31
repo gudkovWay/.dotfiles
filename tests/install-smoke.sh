@@ -81,6 +81,7 @@ test "$agent/extensions/agy/runner.py" -ef "$REPO/omp/extensions/agy/runner.py"
 test "$TMP/h/.agents/skills/tern-peer/SKILL.md" -ef "$REPO/agents/skills/tern-peer/SKILL.md"
 test "$TMP/h/.agents/skills/tern-android-deploy/SKILL.md" -ef "$REPO/agents/skills/tern-android-deploy/SKILL.md"
 test "$TMP/h/.agents/skills/ui-craft/SKILL.md" -ef "$REPO/agents/skills/ui-craft/SKILL.md"
+test "$TMP/h/.agents/skills/web-research-fieldnotes/SKILL.md" -ef "$REPO/agents/skills/web-research-fieldnotes/SKILL.md"
 for dup in tern-peer tern-android-deploy ui-craft; do
   test ! -e "$TMP/h/.gemini/config/skills/$dup"
   test ! -L "$TMP/h/.gemini/config/skills/$dup"
@@ -123,6 +124,9 @@ for rule in rules:
 PYEOF
 for ref in contexts.md foundations.md web.md native.md native-concepts.md ux-review.md redesign-and-recovery.md concept-packs.md knowledge.md; do
   test "$TMP/h/.agents/skills/ui-craft/references/$ref" -ef "$REPO/agents/skills/ui-craft/references/$ref"
+done
+for ref in fetch-ladder.md exa-playbook.md deep-research.md attribution.md claim-triage.md capability-layers.md; do
+  test "$TMP/h/.agents/skills/web-research-fieldnotes/references/$ref" -ef "$REPO/agents/skills/web-research-fieldnotes/references/$ref"
 done
 test -x "$TMP/h/.agents/skills/ui-craft/scripts/ui-check.mjs"
 test "$TMP/h/.agents/skills/ui-craft/scripts/ui-check.mjs" -ef "$REPO/agents/skills/ui-craft/scripts/ui-check.mjs"
@@ -170,6 +174,8 @@ test "$TMP/skills/.local/bin/omp-bridge" -ef "$TMP/priv/local/bin/omp-bridge"
 test "$TMP/skills/.local/bin/lab" -ef "$REPO/tools/omp-lab/lab"
 test "$TMP/skills/.agents/skills/example/SKILL.md" -ef "$TMP/priv/agents/skills/example/SKILL.md"
 test -L "$TMP/skills/.agents/skills/ui-craft/SKILL.md"
+test -L "$TMP/skills/.agents/skills/web-research-fieldnotes/SKILL.md"
+test "$TMP/skills/.agents/skills/web-research-fieldnotes/SKILL.md" -ef "$REPO/agents/skills/web-research-fieldnotes/SKILL.md"
 test "$TMP/skills/.omp/agent/commands/ux-review.md" -ef "$REPO/omp/commands/ux-review.md"
 test ! -e "$TMP/skills/.gemini/config/skills/ui-craft"
 test ! -L "$TMP/skills/.gemini/config/skills/ui-craft"
