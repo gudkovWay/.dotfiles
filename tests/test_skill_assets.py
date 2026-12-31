@@ -45,6 +45,14 @@ class SkillAssetTests(unittest.TestCase):
             for needle in forbidden:
                 self.assertNotIn(needle, text, f'{path.relative_to(ROOT)} still mentions {needle}')
 
+    def test_omp_ux_review_command_alias(self):
+        cmd = ROOT / 'omp/commands/ux-review.md'
+        text = cmd.read_text(encoding='utf-8')
+        self.assertTrue(text.startswith('---\ndescription: '))
+        self.assertIn('skill://ui-craft', text)
+        self.assertIn('references/ux-review.md', text)
+        self.assertLessEqual(len(text.splitlines()), 15)
+
 
 if __name__ == '__main__':
     unittest.main()

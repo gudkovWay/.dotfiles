@@ -270,6 +270,9 @@ if ! $AGENTS_ONLY && [[ -d "$REPO/omp/herdr-local-files" ]]; then
 fi
 while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
+done < <(list_repo_files "$REPO" omp/commands)
+while IFS= read -r -d '' f; do
+  link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
 done < <(list_repo_files "$REPO" omp/hooks)
 while IFS= read -r -d '' f; do
   link "$REPO" "$f" "$HOME/.omp/agent/${f#omp/}"
