@@ -78,15 +78,18 @@ prune_dup_gemini_skill() {  # prune_dup_gemini_skill <skill_name>
 }
 
 prune_retired_omp_assets() {
-  local rule="$HOME/.omp/agent/rules/frontend-design-flow.md"
-  if [[ -L $rule ]] && [[ $(readlink "$rule") == */omp/rules/frontend-design-flow.md ]]; then
-    if $DRY; then
-      echo "rm    $rule (retired)"
-    else
-      rm -f "$rule"
-      echo "rm    $rule"
+  local rule_name rule
+  for rule_name in frontend-design-flow.md local-linux-keyboard-ui.md; do
+    rule="$HOME/.omp/agent/rules/$rule_name"
+    if [[ -L $rule ]] && [[ $(readlink "$rule") == */omp/rules/"$rule_name" ]]; then
+      if $DRY; then
+        echo "rm    $rule (retired)"
+      else
+        rm -f "$rule"
+        echo "rm    $rule"
+      fi
     fi
-  fi
+  done
   local skill="$HOME/.omp/agent/skills/design-taste-frontend"
   if [[ -L $skill ]] && [[ $(readlink "$skill") == */omp/skills/design-taste-frontend ]]; then
     if $DRY; then

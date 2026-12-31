@@ -16,6 +16,7 @@ for dup in tern-peer tern-android-deploy ui-craft; do
 done
 # Retired OMP assets should be pruned on real install, preserved on --dry-run.
 ln -s "$REPO/omp/rules/frontend-design-flow.md" "$TMP/h/.omp/agent/rules/frontend-design-flow.md"
+ln -s "$TMP/retired/omp/rules/local-linux-keyboard-ui.md" "$TMP/h/.omp/agent/rules/local-linux-keyboard-ui.md"
 ln -s "$REPO/omp/skills/design-taste-frontend/SKILL.md" "$TMP/h/.omp/agent/skills/design-taste-frontend/SKILL.md"
 ln -s "$REPO/omp/skills/design-taste-frontend/references/app-screens.md" "$TMP/h/.omp/agent/skills/design-taste-frontend/references/app-screens.md"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --dry-run --no-private >/dev/null
@@ -24,6 +25,7 @@ for dup in tern-peer tern-android-deploy ui-craft; do
   test -L "$TMP/h/.gemini/config/skills/$dup"
 done
 test -L "$TMP/h/.omp/agent/rules/frontend-design-flow.md"
+test -L "$TMP/h/.omp/agent/rules/local-linux-keyboard-ui.md"
 test -L "$TMP/h/.omp/agent/skills/design-taste-frontend/SKILL.md"
 test ! -e "$tide"
 test ! -L "$tide"
@@ -130,6 +132,8 @@ test -x "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py"
 test "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py" -ef "$REPO/agents/skills/ui-craft/scripts/build-design-index.py"
 test ! -e "$agent/rules/frontend-design-flow.md"
 test ! -L "$agent/rules/frontend-design-flow.md"
+test ! -e "$agent/rules/local-linux-keyboard-ui.md"
+test ! -L "$agent/rules/local-linux-keyboard-ui.md"
 test ! -e "$agent/skills/design-taste-frontend"
 test ! -L "$agent/skills/design-taste-frontend"
 test "$agent/commands/ux-review.md" -ef "$REPO/omp/commands/ux-review.md"
