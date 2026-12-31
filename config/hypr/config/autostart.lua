@@ -48,9 +48,9 @@ hl.on("hyprland.start", function()
   -- (all "silent", so nothing steals focus while they come up).
   local launch = "uwsm app -- "
   hl.exec_cmd(launch .. "discord")
-  -- Start AyuGram in tray at login (notifications, SNI tray, and MCP stay live;
-  -- avoids eager NVIDIA GL surface/SHM allocation and enables idle compaction).
-  hl.exec_cmd(launch .. os.getenv("HOME") .. "/.local/bin/AyuGram -startintray")
+  -- Start AyuGram directly on workspace 11 (silent rule in windowrules.lua
+  -- keeps focus unchanged so it is already open without needing Win+T).
+  hl.exec_cmd(launch .. os.getenv("HOME") .. "/.local/bin/AyuGram")
   -- Browser (Zen), Steam, and OpenRGB GUI tray removed from eager autostart
   -- (launch on demand; LED hardware and saved profile belong to
   -- openrgb-server.service + quickshell-openrgb-sync.service).
