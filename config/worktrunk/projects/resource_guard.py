@@ -19,7 +19,8 @@ import uuid
 from resource_policy import (
     GuardError, Busy, MAX_JOBS, CPU_COUNT, PARENT_PIDS, DEFAULT_TASKS, admit_tasks,
     available_budget, reservation_headroom, admission, allocate_memory,
-    explicit_memory_high, memory_buffer, profile_need,
+    explicit_memory_high, memory_buffer, mandatory_buffer, mandatory_reservation,
+    profile_need,
 )
 
 GIB = 1024 ** 3
@@ -27,6 +28,7 @@ STEP = 256 * 1024 ** 2
 DEFAULT_MEMORY = 2 * GIB
 DEFAULT_RUNTIME = 1800
 RETRY_RUNTIME = 3600
+MAX_RUNTIME = 28800
 POLICY_VERSION = 2
 SLICE = 'omp-heavy.slice'
 SCOPE_RE = re.compile(r'omp-heavy-job-[0-9a-f]{32}\.scope\Z')
@@ -125,18 +127,22 @@ def validate_state(state):
         if not fields.issubset(job) or not set(job).issubset(fields | {
                 'runtime', 'memory_high', 'policy_version', 'ceiling', 'elastic',
                 'pending_limit', 'pending_high', 'started_at', 'workload', 'last_reclaim',
-                'last_sample', 'last_usage', 'goal', 'peak', 'scope_peak', 'oom_events',
-                'job_label', 'repo_key', 'profile_key', 'deadline',
-                'tasks', 'pids_peak', 'pids_events'}):
+                'last_sample', 'last_usage', 'last_charged', 'goal', 'peak', 'scope_peak',
+                'oom_events', 'memory_high_events', 'memory_max_events',
+                'job_label', 'repo_key', 'profile_key', 'deadline', 'effective_need',
+                'workload_started', 'tasks', 'pids_peak', 'pids_events'}):
             raise GuardError('invalid resource registry reservation')
         tasks = job.get('tasks', DEFAULT_TASKS)
         if type(tasks) is not int or not 1 <= tasks <= PARENT_PIDS:
             raise GuardError('invalid resource registry task cap')
-        for metric in ('pids_peak', 'pids_events', 'scope_peak', 'oom_events'):
+        for metric in ('pids_peak', 'pids_events', 'scope_peak', 'oom_events',
+                       'memory_high_events', 'memory_max_events', 'last_charged', 'effective_need'):
             if metric in job and (type(job[metric]) is not int or job[metric] < 0):
                 raise GuardError('invalid resource registry metric')
+        if 'workload_started' in job and type(job['workload_started']) is not bool:
+            raise GuardError('invalid resource registry workload_started flag')
         runtime = job.get('runtime', DEFAULT_RUNTIME)
-        if runtime != 'infinity' and (type(runtime) is not int or not 1 <= runtime <= 28800):
+        if runtime != 'infinity' and (type(runtime) is not int or not 1 <= runtime <= MAX_RUNTIME):
             raise GuardError('invalid resource registry runtime')
         if job.get('policy_version', 1) not in (1, 2):
             raise GuardError('invalid reservation policy')
@@ -199,12 +205,13 @@ def validate_state(state):
         if not re.fullmatch('[a-f0-9]{64}', digest) or not isinstance(entries, list) or len(entries) > 20:
             raise GuardError('invalid workload history entry')
         for entry in entries:
-            if not isinstance(entry, dict) or not {'seconds', 'peak', 'exit'}.issubset(entry) or set(entry) - {'seconds', 'peak', 'exit', 'pids_peak', 'pids_events'} or (
+            if not isinstance(entry, dict) or not {'seconds', 'peak', 'exit'}.issubset(entry) or set(entry) - {
+                    'seconds', 'peak', 'working_peak', 'charged_peak', 'exit', 'pids_peak', 'pids_events'} or (
                     type(entry['seconds']) not in (int, float) or not math.isfinite(entry['seconds']) or
                     entry['seconds'] < 0 or type(entry['peak']) is not int or entry['peak'] < 0 or
                     (entry['exit'] is not None and type(entry['exit']) is not int)):
                 raise GuardError('invalid workload measurement')
-            for metric in ('pids_peak', 'pids_events'):
+            for metric in ('pids_peak', 'pids_events', 'working_peak', 'charged_peak'):
                 if metric in entry and (type(entry[metric]) is not int or entry[metric] < 0):
                     raise GuardError('invalid workload PID measurement')
 
@@ -357,6 +364,15 @@ class Registry:
 
 
 class Systemd:
+    def __init__(self):
+        self._root_cache = {}
+        self._slice_root = None
+
+    def invalidate_root(self, unit):
+        cache = getattr(self, '_root_cache', None)
+        if isinstance(cache, dict):
+            cache.pop(unit, None)
+
     def command(self, *args):
         try:
             return subprocess.check_output(['systemctl', '--user', *args], text=True,
@@ -366,7 +382,7 @@ class Systemd:
 
     def info(self, unit):
         output = self.command('show', unit, '--property=LoadState,ActiveState,ControlGroup,'
-                              'CPUWeight,IOWeight,RuntimeMaxUSec,OOMPolicy,Result')
+                              'CPUWeight,IOWeight,RuntimeMaxUSec,OOMPolicy,Result,MemoryPeak')
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         if not values.get('ActiveState') or not values.get('LoadState'):
             raise GuardError(f'cannot inspect {unit}')
@@ -399,15 +415,35 @@ class Systemd:
         return info['ActiveState'] in ACTIVE
 
     def scope_root(self, unit):
+        cache = getattr(self, '_root_cache', None)
+        if isinstance(cache, dict):
+            cached = cache.get(unit)
+            if cached is not None and (cached / 'memory.current').exists():
+                return cached
+            cache.pop(unit, None)
         info = self.info(unit)
         if info.get('ControlGroup'):
             root = cgroup_root(info['ControlGroup'])
             if (root / 'memory.current').exists():
+                if isinstance(cache, dict):
+                    cache[unit] = root
                 return root
             info = self.info(unit)
-        if info['ActiveState'] not in ACTIVE and not info.get('ControlGroup'):
+        if info['ActiveState'] not in ACTIVE:
             return None
         raise GuardError('live scope accounting unavailable: ' + unit)
+
+    def slice_root(self):
+        cached = getattr(self, '_slice_root', None)
+        if cached is not None and (cached / 'memory.max').exists():
+            return cached
+        info = self.info(SLICE)
+        if info.get('ActiveState') in ACTIVE and info.get('ControlGroup'):
+            root = cgroup_root(info['ControlGroup'])
+            if (root / 'memory.max').exists():
+                self._slice_root = root
+                return root
+        return None
 
     def memory_usage(self, unit):
         root = self.scope_root(unit)
@@ -420,23 +456,48 @@ class Systemd:
             cache = max(0, int(stats['file']) - int(stats['shmem'])) + int(stats['slab_reclaimable'])
             return max(0, current - cache)
         except FileNotFoundError as exc:
+            self.invalidate_root(unit)
             if self.scope_root(unit) is None:
                 return 0
             raise GuardError('live memory accounting unavailable: ' + unit) from exc
         except (OSError, ValueError, KeyError) as exc:
             raise GuardError('live memory accounting unavailable: ' + unit) from exc
 
+    def memory_charged(self, unit):
+        root = self.scope_root(unit)
+        if root is None:
+            return 0
+        try:
+            return int((root / 'memory.current').read_text())
+        except FileNotFoundError as exc:
+            self.invalidate_root(unit)
+            if self.scope_root(unit) is None:
+                return 0
+            raise GuardError('live charged memory accounting unavailable: ' + unit) from exc
+        except (OSError, ValueError) as exc:
+            raise GuardError('live charged memory accounting unavailable: ' + unit) from exc
 
     def configure_slice(self, budget):
         self.command('set-property', '--runtime', SLICE, *COMMON,
                      f'TasksMax={PARENT_PIDS}', f'MemoryHigh={budget}', f'MemoryMax={budget}')
 
     def stop(self, unit):
+        self.invalidate_root(unit)
         try:
             self.command('stop', unit)
         except GuardError:
-            # A --collect transient scope can vanish between populated() and stop().
+            # A transient scope can vanish between populated() and stop().
             if self.populated(unit):
+                raise
+
+    def reset_failed(self, unit):
+        """Clear a failed transient scope so it cannot linger and lock out reconcile()."""
+        self.invalidate_root(unit)
+        try:
+            self.command('reset-failed', unit)
+        except GuardError:
+            info = self.info(unit)
+            if info.get('ActiveState') in ACTIVE or info.get('ActiveState') == 'failed':
                 raise
 
     def infrastructure(self):
@@ -450,13 +511,19 @@ class Systemd:
 
 
 def reconcile(state, backend):
-    unknown = set(backend.units()) - set(state['jobs'])
+    live_units = set(backend.units())
+    unknown = live_units - set(state['jobs'])
     if unknown:
         raise GuardError('unregistered guarded scopes: ' + ', '.join(sorted(unknown)))
     for unit, job in list(state['jobs'].items()):
         if not (backend.alive(job['pid'], job['start']) or
                 backend.alive(job['launcher_pid'], job['launcher_start']) or backend.populated(unit)):
+            if unit in live_units and hasattr(backend, 'reset_failed'):
+                backend.reset_failed(unit)
             del state['jobs'][unit]
+    if not state['jobs']:
+        # Decay idle slice budget instead of keeping a monotonic ratchet across idle periods.
+        state['budget'] = 0
 
 
 def runtime_matches(value, seconds):
@@ -619,15 +686,21 @@ def mem_available():
     return int(match[1]) * 1024
 
 
-def scope_command(unit, limit, command, options, runtime=DEFAULT_RUNTIME, memory_high=None, tasks=DEFAULT_TASKS):
+def scope_command(unit, limit, command, options, runtime=DEFAULT_RUNTIME, memory_high=None,
+                  tasks=DEFAULT_TASKS, started_marker=None):
     duration = 'infinity' if runtime == 'infinity' else f'{runtime}s'
     high = explicit_memory_high(limit) if memory_high is None else memory_high
     properties = (*COMMON, f'TasksMax={tasks}', f'MemoryHigh={high}', f'MemoryMax={limit}',
                   f'RuntimeMaxSec={duration}', 'OOMPolicy=kill')
-    return ['systemd-run', '--user', '--scope', f'--unit={unit}', '--collect',
+    env_args = ['NODE_OPTIONS=' + options]
+    if started_marker is not None:
+        env_args.append('OMP_HEAVY_STARTED_MARKER=' + str(started_marker))
+    # Do not pass --collect unconditionally so failed scopes retain systemd Result/MemoryPeak
+    # until execute() captures terminal telemetry and runs reset-failed.
+    return ['systemd-run', '--user', '--scope', f'--unit={unit}',
             f'--slice={SLICE}', '--expand-environment=no',
             *[item for prop in properties for item in ('-p', prop)], '--', 'nice', '-n', '10',
-            'env', 'NODE_OPTIONS=' + options, sys.executable, str(Path(__file__).resolve()),
+            'env', *env_args, sys.executable, str(Path(__file__).resolve()),
             '--inside', '--', *command]
 
 
@@ -714,6 +787,8 @@ def main():
                         help='legacy explicit retry: double an explicit fixed memory cap and requested runtime')
     parser.add_argument('--approved-no-timeout', action='store_true',
                         help='legacy explicit mode: disable only this job runtime timeout')
+    parser.add_argument('--approved-runtime', action='store_true',
+                        help='explicitly authorize finite runtime above 3600s (up to 28800s)')
     parser.add_argument('--wait', type=int, default=60, metavar='SECONDS')
     parser.add_argument('--admission-windows', type=int, choices=(1, 2), default=1,
                         help='bounded pre-exec admission windows; never retries a started workload')
@@ -731,19 +806,30 @@ def main():
         with registry.lock():
             print(json.dumps(registry.load()))
         return 0
-    if args.wait < 0 or not 0 <= args.runtime <= 28800:
-        parser.error('invalid wait/runtime')
-    if args.wait > 60 or (isinstance(args.runtime, int) and args.runtime > RETRY_RUNTIME):
-        parser.error('wait/runtime exceeds safe limit')
-    if args.elastic and (not args.ceiling or args.ceiling < (args.memory or args.need or DEFAULT_MEMORY)):
-        parser.error('--elastic requires a ceiling at least as large as initial need')
+    if args.wait < 0 or args.wait > 60:
+        parser.error('wait must be between 0 and 60 seconds')
+    if not 0 <= args.runtime <= MAX_RUNTIME:
+        parser.error(f'runtime must be between 0 and {MAX_RUNTIME} seconds')
+    if args.runtime > RETRY_RUNTIME and not args.approved_runtime:
+        parser.error(f'wait/runtime exceeds safe limit ({RETRY_RUNTIME}s; pass --approved-runtime up to {MAX_RUNTIME}s)')
     if args.ceiling and not args.elastic:
         parser.error('--ceiling requires --elastic')
+    if args.elastic:
+        if not args.ceiling:
+            parser.error('--elastic requires --ceiling')
+        min_initial = args.memory if explicit_memory else mandatory_reservation(args.need or DEFAULT_MEMORY)
+        if args.ceiling // STEP * STEP < min_initial:
+            parser.error(
+                f'profile_conflict: --ceiling ({args.ceiling}) must be at least initial need + '
+                f'mandatory buffer ({min_initial})')
     if args.approved_double:
         if not explicit_memory:
             raise GuardError('--approved-double requires an explicit --memory base; adaptive maximum cannot be doubled')
         args.memory *= 2
-        args.runtime *= 2
+        if args.runtime > 0:
+            args.runtime *= 2
+            if args.runtime > MAX_RUNTIME:
+                parser.error(f'doubled runtime exceeds maximum ({MAX_RUNTIME}s)')
     if args.approved_no_timeout or args.runtime == 0:
         args.runtime = 'infinity'
     if args.check_inside:
@@ -756,7 +842,7 @@ def main():
     relative = current_cgroup()
     nested = any(SCOPE_RE.fullmatch(part) for part in Path(relative).parts)
     if args.inside or nested:
-        if args.approved_double or args.approved_no_timeout or args.elastic:
+        if args.approved_double or args.approved_no_timeout or args.approved_runtime or args.elastic:
             raise GuardError('nested command cannot extend memory/runtime')
         unit = assert_guarded()
         registry = Registry()
@@ -777,6 +863,16 @@ def main():
         if args.exclusive_key:
             reserve_environment(args.exclusive_key, args.wait)
         os.environ['NODE_OPTIONS'] = options
+        marker_path = os.environ.pop('OMP_HEAVY_STARTED_MARKER', None)
+        if marker_path:
+            try:
+                mfd = os.open(marker_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.write(mfd, b'1')
+                finally:
+                    os.close(mfd)
+            except OSError as exc:
+                raise GuardError(f'cannot record workload_start marker: {exc}') from exc
         print('guarded-run: cgroup caps verified; ' + unit, flush=True)
         print(json.dumps(dict(event='workload_start', job_id=unit, workload_started=True)), flush=True)
         os.execvp(command[0], command)
@@ -789,13 +885,12 @@ def main():
             try:
                 profile = Registry().profiles.load()['profiles'].get(pkey)
                 if profile:
-                    dry_need = profile_need(profile, dry_need or DEFAULT_MEMORY)
+                    dry_need = profile_need(profile, args.need, fallback=DEFAULT_MEMORY)
             except GuardError:
                 pass
-        budget, limit, high = allocate_memory({'budget': 0, 'jobs': {}}, available, args.memory, {}, need=dry_need)
-        if args.elastic and limit > args.ceiling and args.job and args.need is not None and args.need <= args.ceiling:
-            limit = args.ceiling
-            high = explicit_memory_high(limit)
+        budget, limit, high = allocate_memory(
+            {'budget': 0, 'jobs': {}}, available, args.memory, {},
+            need=dry_need, ceiling=args.ceiling if args.elastic else None)
         validate_node_command(command, limit)
         options = node_options(options, limit)
         duration = 'infinity' if args.runtime == 'infinity' else f'{args.runtime}s'

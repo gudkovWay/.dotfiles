@@ -7,7 +7,8 @@ GIB = 1024 ** 3
 STEP = 256 * 1024 ** 2
 DEFAULT_MEMORY = 2 * GIB
 MIN_BUFFER = GIB
-MAX_BUFFER = 3 * GIB // 2
+MAX_BUFFER = 2 * GIB
+HEAVY_NEED_THRESHOLD = 12 * GIB
 PROFILE_WINDOW = 6
 MAX_PROFILES = 256
 EXPLICIT_HIGH_PCT = 85
@@ -81,15 +82,36 @@ def admission(state, available, limit, usage=None, jitter=0):
 
 
 def memory_buffer(peak):
+    if type(peak) is not int or peak <= 0:
+        raise GuardError('expected memory must be positive')
+    if peak >= HEAVY_NEED_THRESHOLD:
+        return MAX_BUFFER
     raw = round_up(max(1, int(peak * 0.25)))
-    return min(MAX_BUFFER, max(MIN_BUFFER, raw))
+    return min(3 * GIB // 2, max(MIN_BUFFER, raw))
+
+
+def mandatory_buffer(peak):
+    """Minimum non-shrinkable buffer for expected peak (2 GiB for heavy jobs >= 12 GiB)."""
+    if type(peak) is not int or peak <= 0:
+        raise GuardError('expected memory must be positive')
+    if peak >= HEAVY_NEED_THRESHOLD:
+        return MAX_BUFFER
+    return min(memory_buffer(peak), max(STEP, round_up(peak // 8)))
+
+
+def mandatory_reservation(peak):
+    """Single source of truth for minimum admission reservation (queue_choice + allocate_memory)."""
+    if type(peak) is not int or peak <= 0:
+        raise GuardError('expected memory must be positive')
+    return round_up(peak) + mandatory_buffer(peak)
 
 
 def explicit_memory_high(limit):
     return max(1, limit * EXPLICIT_HIGH_PCT // 100)
 
 
-def allocate_memory(state, available, requested, usage, *, need=None, jitter=0):
+def allocate_memory(state, available, requested, usage, *, need=None, jitter=0,
+                    request=None, candidate_keys=(), now=None, ceiling=None):
     if requested is not None:
         limit = requested
         high = explicit_memory_high(limit)
@@ -98,42 +120,82 @@ def allocate_memory(state, available, requested, usage, *, need=None, jitter=0):
         if type(peak) is not int or peak <= 0:
             raise GuardError('expected memory must be positive')
         free = free_capacity(state, available, usage, jitter)
-        waiting = len(state.get('queue', []))
-        desired = memory_buffer(peak)
-        room = max(0, free - round_up(peak)) // (1 + waiting)
-        buffer = min(desired, room // STEP * STEP)
-        if buffer < STEP:
+        mand_buf = mandatory_buffer(peak)
+        required = mandatory_reservation(peak)
+        if ceiling is not None:
+            aligned_ceiling = ceiling // STEP * STEP
+            if required > aligned_ceiling:
+                raise GuardError(
+                    f'profile_conflict: effective need ({round_up(peak)}) + mandatory buffer ({mand_buf}) '
+                    f'= {required} exceeds elastic ceiling ({ceiling})')
+        if free < required:
             raise Busy(f'ram: expected={peak}; insufficient safe buffer; free={free}',
-                       reason_code='ram', required_bytes=round_up(peak) + STEP,
+                       reason_code='ram', required_bytes=required,
                        free_capacity_bytes=free)
+        desired = memory_buffer(peak)
+        occupied = {k for j in state['jobs'].values() for k in j.get('keys', [])}
+        if candidate_keys:
+            occupied |= set(candidate_keys)
+        other_waiters = sum(
+            1 for e in state.get('queue', [])
+            if e.get('id') != request
+            and (now is None or e.get('deadline', float('inf')) > now)
+            and not occupied.intersection(e.get('keys', []))
+        )
+        optional_free = max(0, free - required)
+        optional_share = (optional_free // (1 + other_waiters)) // STEP * STEP
+        extra = min(max(0, desired - mand_buf), optional_share)
+        buffer = mand_buf + extra
         limit = round_up(peak) + buffer
+        if ceiling is not None:
+            aligned_ceiling = ceiling // STEP * STEP
+            if limit > aligned_ceiling:
+                limit = max(required, aligned_ceiling)
+                buffer = limit - round_up(peak)
         high = round_up(peak) + buffer // 2
     return admission(state, available, limit, usage, jitter), limit, high
 
 
-def profile_need(profile, fallback):
-    """Derive expected peak from recent successful peaks and active OOM floor."""
+def _sample_peak(sample):
+    if not isinstance(sample, dict):
+        return 0
+    vals = [sample.get(k, 0) for k in ('charged_peak', 'working_peak', 'peak')]
+    return max((v for v in vals if type(v) is int and v > 0), default=0)
+
+
+def profile_need(profile, explicit_need=None, *, fallback=DEFAULT_MEMORY):
+    """Derive effective expected peak: max(explicit_need, learned_dirty_peak, oom_floor).
+
+    --job NEVER reduces an explicit --need.
+    """
+    floor = fallback if explicit_need is None else explicit_need
     if not isinstance(profile, dict):
-        return fallback
-    peaks = [int(s['peak']) for s in profile.get('samples', [])
-             if isinstance(s, dict) and s.get('exit') == 0 and isinstance(s.get('peak'), int) and s['peak'] > 0]
+        return floor
+    peaks = [_sample_peak(s) for s in profile.get('samples', [])
+             if isinstance(s, dict) and s.get('exit') == 0 and not s.get('noop')]
+    peaks = [p for p in peaks if p > 0]
     recent = peaks[-PROFILE_WINDOW:]
     oom_floor = profile.get('oom_floor', 0)
     if type(oom_floor) is not int or oom_floor < 0:
         oom_floor = 0
-    if recent:
-        return max(max(recent), oom_floor)
-    if oom_floor > 0:
-        return max(fallback, oom_floor)
+    learned = max(recent) if recent else 0
+    if explicit_need is not None:
+        return max(explicit_need, learned, oom_floor)
+    if learned or oom_floor:
+        return max(learned, oom_floor)
     return fallback
 
 
-def record_profile_sample(profiles, key, *, repo_key, label, peak, exit_code, seconds=0.0,
-                          pids_peak=0, limit=0, oom=False, now=None):
-    """Update a bounded persistent profile with a decaying recent window and OOM floor."""
+def record_profile_sample(profiles, key, *, repo_key, label, peak, exit_code,
+                          working_peak=None, charged_peak=None, seconds=0.0,
+                          pids_peak=0, limit=0, oom=False, effective_need=0, now=None):
+    """Update a bounded persistent profile with dirty-run window, warm no-op protection, and OOM floor."""
     if type(peak) is not int or peak < 0:
         return False
-    if peak == 0 and not oom:
+    charged = charged_peak if type(charged_peak) is int and charged_peak >= 0 else peak
+    working = working_peak if type(working_peak) is int and working_peak >= 0 else peak
+    observed = max(peak, charged, working)
+    if observed == 0 and not oom:
         return False
     entry = profiles.setdefault(key, {
         'repo': repo_key,
@@ -146,8 +208,34 @@ def record_profile_sample(profiles, key, *, repo_key, label, peak, exit_code, se
     entry['repo'] = repo_key
     entry['job'] = label
     samples = entry.setdefault('samples', [])
+    current_oom_floor = entry.get('oom_floor', 0)
+    if type(current_oom_floor) is not int or current_oom_floor < 0:
+        current_oom_floor = 0
+    existing_dirty = max((_sample_peak(s) for s in samples
+                          if isinstance(s, dict) and s.get('exit') == 0 and not s.get('noop')),
+                         default=0)
+    ref_need = max(int(effective_need or 0), current_oom_floor, existing_dirty)
+
+    # Warm no-op runs (tiny peak relative to effective_need / active oom_floor)
+    # MUST NOT zero oom_floor or evict dirty peak samples from the window.
+    is_noop = (
+        not oom
+        and exit_code == 0
+        and (
+            (ref_need > 0 and observed < ref_need // 2)
+            or (current_oom_floor >= 4 * GIB and observed < 4 * GIB)
+        )
+    )
+    if is_noop:
+        entry['last_noop_peak'] = observed
+        if now is not None:
+            entry['updated_at'] = round(float(now), 3)
+        return True
+
     measurement = {
-        'peak': peak,
+        'peak': observed,
+        'working_peak': working,
+        'charged_peak': charged,
         'exit': exit_code,
         'seconds': round(max(0.0, float(seconds)), 2),
         'pids_peak': max(0, int(pids_peak)),
@@ -155,13 +243,14 @@ def record_profile_sample(profiles, key, *, repo_key, label, peak, exit_code, se
     if oom:
         measurement['oom'] = True
     samples.append(measurement)
-    # Keep recent runs (plus up to PROFILE_WINDOW successful runs intact).
     if len(samples) > PROFILE_WINDOW:
         del samples[:-PROFILE_WINDOW]
     if oom:
-        entry['oom_floor'] = max(int(entry.get('oom_floor', 0)), max(peak, int(limit)))
+        base_oom = max(int(limit or 0), charged, observed)
+        oom_bump = max(GIB, round_up(max(1, base_oom // 8)))
+        entry['oom_floor'] = max(current_oom_floor, base_oom + oom_bump)
         entry['clean_streak'] = 0
-    elif exit_code == 0 and peak > 0:
+    elif exit_code == 0 and observed > 0:
         entry['clean_streak'] = int(entry.get('clean_streak', 0)) + 1
         if entry['clean_streak'] >= 3:
             entry['oom_floor'] = 0
@@ -184,11 +273,32 @@ def pressure_action(available, reclaimable, seconds_since_attempt):
     return 'reclaim_cache', min(STEP, reclaimable, HOST_FLOOR - available)
 
 
-def jitter_margin(samples, now, available):
-    """Largest recent observed drop, with bounded observation history, not RAM cap."""
-    samples[:] = [(t, a) for t, a in samples if 0 <= now-t <= 10]
-    drop = max([0] + [a-available for _, a in samples])
-    samples.append((now, available))
+def jitter_margin(samples, now, available, *, working_total=None):
+    """Largest recent external MemAvailable drop, adjusted for registered working growth."""
+    kept = []
+    for entry in samples:
+        if 0 <= now - entry[0] <= 10:
+            kept.append(entry)
+    samples[:] = kept
+    drop = 0
+    for entry in samples:
+        prev_a = entry[1]
+        raw_drop = prev_a - available
+        if raw_drop <= 0:
+            continue
+        if working_total is not None and len(entry) >= 3 and entry[2] is not None:
+            own_growth = max(0, working_total - entry[2])
+            if own_growth > 0:
+                # Subtract registered working growth (never file cache), keeping a conservative floor.
+                adjusted = max(0, raw_drop - own_growth)
+                effective_drop = max(adjusted, min(raw_drop, STEP))
+            else:
+                effective_drop = raw_drop
+        else:
+            effective_drop = raw_drop
+        if effective_drop > drop:
+            drop = effective_drop
+    samples.append((now, available, working_total))
     del samples[:-40]
     return round_up(drop)
 

@@ -170,20 +170,25 @@ class AllocationTests(unittest.TestCase):
         with self.assertRaises(guard.Busy):
             guard.allocate_memory({'budget': 0, 'jobs': {}}, 2 * G, None, {})
 
-    def test_buffer_clamps_between_one_and_one_point_five_gib(self):
+    def test_buffer_scales_to_two_gib_for_heavy_jobs_and_keeps_proportional_small_buffer(self):
         import resource_policy as policy
-        # Small peak -> 1.0 GiB floor buffer.
+        # Small peak -> 1.0 GiB floor buffer, 256 MiB mandatory buffer.
         self.assertEqual(policy.memory_buffer(G // 2), G)
         self.assertEqual(policy.memory_buffer(2 * G), G)
+        self.assertEqual(policy.mandatory_buffer(2 * G), policy.STEP)
         # example-admin (~4.5 GiB peak) -> 1.25 GiB buffer -> 5.75 GiB limit.
         self.assertEqual(policy.memory_buffer(9 * G // 2), 5 * G // 4)
         _, admin_limit, admin_high = guard.allocate_memory({'budget': 0, 'jobs': {}}, 20 * G, None, {}, need=9 * G // 2)
         self.assertEqual(admin_limit, 23 * G // 4)  # 5.75 GiB
         self.assertGreater(admin_high, 9 * G // 2)
-        # Large peak -> 1.5 GiB ceiling buffer.
-        self.assertEqual(policy.memory_buffer(12 * G), 3 * G // 2)
-        _, large_limit, _ = guard.allocate_memory({'budget': 0, 'jobs': {}}, 20 * G, None, {}, need=12 * G)
-        self.assertEqual(large_limit, 27 * G // 2)  # 13.5 GiB
+        # Heavy peak (>= 12 GiB) -> 2.0 GiB mandatory/initial buffer -> 14 GiB limit, 13 GiB high (1 GiB margin).
+        self.assertEqual(policy.memory_buffer(12 * G), 2 * G)
+        self.assertEqual(policy.mandatory_buffer(12 * G), 2 * G)
+        self.assertEqual(policy.mandatory_reservation(12 * G), 14 * G)
+        _, large_limit, large_high = guard.allocate_memory({'budget': 0, 'jobs': {}}, 20 * G, None, {}, need=12 * G)
+        self.assertEqual(large_limit, 14 * G)
+        self.assertEqual(large_high, 13 * G)
+        self.assertEqual(large_limit - large_high, G)
 
     def test_explicit_memory_high_ratio_is_85_percent(self):
         import resource_policy as policy
@@ -867,14 +872,22 @@ class ProfileStoreTests(unittest.TestCase):
         for i in range(policy.PROFILE_WINDOW):
             policy.record_profile_sample(profiles, key, repo_key='/repo', label='typecheck:example-admin',
                                          peak=9 * G // 2, exit_code=0, now=2.0 + i)
-        self.assertEqual(policy.profile_need(profiles[key], 5 * G), 9 * G // 2)
-        # OOM raises floor above the killed limit; 3 clean runs clear it.
+        # Explicit --need (5 GiB) is NEVER reduced by learned peak (4.5 GiB).
+        self.assertEqual(policy.profile_need(profiles[key], 5 * G), 5 * G)
+        # Smaller explicit --need (4 GiB) or omitted --need uses learned 4.5 GiB.
+        self.assertEqual(policy.profile_need(profiles[key], 4 * G), 9 * G // 2)
+        self.assertEqual(policy.profile_need(profiles[key], None), 9 * G // 2)
+        # OOM raises floor ABOVE the killed limit (censored observation + bump); 3 substantial clean runs clear it.
         policy.record_profile_sample(profiles, key, repo_key='/repo', label='typecheck:example-admin',
-                                     peak=6 * G, exit_code=137, limit=6 * G, oom=True, now=20.0)
-        self.assertEqual(policy.profile_need(profiles[key], 4 * G), 6 * G)
+                                     peak=6 * G, working_peak=5 * G, charged_peak=6 * G,
+                                     exit_code=-9, limit=6 * G, oom=True, now=20.0)
+        self.assertEqual(profiles[key]['oom_floor'], 7 * G)
+        self.assertEqual(policy.profile_need(profiles[key], 4 * G), 7 * G)
         for i in range(3):
             policy.record_profile_sample(profiles, key, repo_key='/repo', label='typecheck:example-admin',
-                                         peak=9 * G // 2, exit_code=0, now=21.0 + i)
+                                         peak=9 * G // 2, working_peak=4 * G, charged_peak=9 * G // 2,
+                                         exit_code=0, effective_need=7 * G, now=21.0 + i)
+        self.assertEqual(profiles[key]['oom_floor'], 0)
         self.assertEqual(policy.profile_need(profiles[key], 4 * G), 9 * G // 2)
 
     def test_repo_key_is_shared_across_linked_worktrees(self):
@@ -932,14 +945,682 @@ class ProfileStoreTests(unittest.TestCase):
                     patch.object(guard, 'scope_command', side_effect=capture_scope), \
                     patch.object(executor, 'cleanup_launcher'):
                 self.assertEqual(guard.execute(args, ['/usr/bin/touch', str(marker)], ''), 0)
-            # 4.5 GiB learned peak + 1.25 GiB buffer = 5.75 GiB (not 8 GiB, not cold 5500M+1.5G!).
+            # Explicit --need 5500M is NEVER shrunk by smaller learned peak (4.5 GiB):
+            # round_up(5500M)=5.5 GiB + 1.5 GiB buffer = 7.0 GiB.
+            self.assertEqual(seen['limit'], 7 * G)
+            self.assertGreater(seen['high'], 5500 * 1024 ** 2)
+            # When --need is omitted (None), learned 4.5 GiB peak applies -> 5.75 GiB limit.
+            args.need = None
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(guard, 'resolve_repo_key', return_value=str(Path(tmp).resolve())), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(guard, 'mem_available', return_value=20 * G), \
+                    patch.object(guard, 'scope_command', side_effect=capture_scope), \
+                    patch.object(executor, 'cleanup_launcher'):
+                self.assertEqual(guard.execute(args, ['/usr/bin/touch', str(marker)], ''), 0)
             self.assertEqual(seen['limit'], 23 * G // 4)
-            self.assertGreater(seen['high'], 9 * G // 2)
             # Verify profiles file is symlink-rejected when replaced with symlink.
             profiles_path.unlink()
             profiles_path.symlink_to(marker)
             with self.assertRaises(guard.GuardError):
                 registry.profiles.load()
+
+
+class GuardHardeningRegressionTests(unittest.TestCase):
+    """Covers all 11 hardening regressions for elastic growth, OOM/PID telemetry, profiles, and cleanup."""
+
+    def test_01_single_queued_job_at_exact_need_plus_mandatory_buffer_admits_without_spinloop(self):
+        import resource_policy as policy
+        # Small job: 2G + 256M = 2.25G
+        req_small = policy.mandatory_reservation(2 * G)
+        self.assertEqual(req_small, 2 * G + policy.STEP)
+        state = {
+            'budget': 0, 'jobs': {},
+            'queue': [{'id': SCOPE, 'pid': 1, 'start': 1, 'goal': 'g', 'enqueued_at': 0,
+                       'deadline': 100, 'required': req_small, 'keys': [], 'tasks': 256}],
+        }
+        # MemAvailable = HOST_FLOOR (1G) + req_small -> free_capacity == req_small exactly.
+        available = G + req_small
+        decision = policy.queue_choice(state, req_small, set(), 1, request=SCOPE)
+        self.assertEqual(decision['selected'], SCOPE)
+        budget, limit, high = policy.allocate_memory(state, available, None, {}, need=2 * G, request=SCOPE, now=1)
+        self.assertEqual(limit, req_small)
+        self.assertGreater(limit, high)
+        self.assertEqual(budget, req_small)
+
+        # Heavy job (>= 12G): 12G + 2G mandatory buffer = 14G
+        req_heavy = policy.mandatory_reservation(12 * G)
+        self.assertEqual(req_heavy, 14 * G)
+        state_h = {
+            'budget': 0, 'jobs': {},
+            'queue': [{'id': SCOPE, 'pid': 1, 'start': 1, 'goal': 'g', 'enqueued_at': 0,
+                       'deadline': 100, 'required': req_heavy, 'keys': [], 'tasks': 512}],
+        }
+        decision_h = policy.queue_choice(state_h, req_heavy, set(), 1, request=SCOPE)
+        self.assertEqual(decision_h['selected'], SCOPE)
+        _, limit_h, high_h = policy.allocate_memory(state_h, G + req_heavy, None, {}, need=12 * G, request=SCOPE, now=1)
+        self.assertEqual(limit_h, 14 * G)
+        self.assertEqual(high_h, 13 * G)
+
+    def test_02_multiple_waiters_with_blocked_exclusive_key_and_fair_optional_split(self):
+        import resource_policy as policy
+        # Waiter B is blocked on /repo/target held by active job (or by candidate SCOPE itself).
+        # Candidate SCOPE requests need=2G (mandatory=2.25G, desired=3.0G).
+        # Free capacity = 3.0G -> optional_free = 768M.
+        # Because waiter B is blocked on /repo/target, other_waiters == 0 -> SCOPE gets full 3.0G!
+        state = {
+            'budget': 4 * G,
+            'jobs': {'active': {**job(limit=2 * G, keys=['/repo/target']), 'tasks': 256}},
+            'queue': [
+                {'id': SCOPE, 'pid': 1, 'start': 1, 'goal': 'g1', 'enqueued_at': 0,
+                 'deadline': 100, 'required': 9 * G // 4, 'keys': ['/other'], 'tasks': 256},
+                {'id': OTHER, 'pid': 2, 'start': 2, 'goal': 'g2', 'enqueued_at': 1,
+                 'deadline': 100, 'required': 9 * G // 4, 'keys': ['/repo/target'], 'tasks': 256},
+            ],
+        }
+        # usage={'active': 2*G} -> headroom=0, available=4*G -> free=3*G.
+        _, limit_blocked, _ = policy.allocate_memory(
+            state, 4 * G, None, {'active': 2 * G}, need=2 * G, request=SCOPE, candidate_keys=['/other'], now=5)
+        self.assertEqual(limit_blocked, 3 * G)
+
+        # Now if waiter B has an independent key (unblocked), ONLY optional_free (768M) is split by 2 -> 256M extra,
+        # mandatory_buffer (256M) is NEVER shrunk!
+        state['queue'][1]['keys'] = ['/independent']
+        _, limit_shared, _ = policy.allocate_memory(
+            state, 4 * G, None, {'active': 2 * G}, need=2 * G, request=SCOPE, candidate_keys=['/other'], now=5)
+        self.assertEqual(limit_shared, 2 * G + policy.STEP + policy.STEP)  # 2.5 GiB (mandatory 256M + 256M optional)
+
+        # And if waiter B shares SCOPE's own exclusive key, it also cannot run concurrently -> excluded!
+        state['queue'][1]['keys'] = ['/other']
+        _, limit_same_key, _ = policy.allocate_memory(
+            state, 4 * G, None, {'active': 2 * G}, need=2 * G, request=SCOPE, candidate_keys=['/other'], now=5)
+        self.assertEqual(limit_same_key, 3 * G)
+
+    def test_03_charged_near_high_with_low_working_and_psi_or_events_triggers_growth_and_no_reclaim_early_return(self):
+        import resource_executor as executor
+        import resource_policy as policy
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir(mode=0o700)
+            registry = guard.Registry(run_dir)
+            cgroup = Path(tmp) / 'cgroup'
+            cgroup.mkdir()
+            # Low working memory (1 GiB), high charged memory (3.1 GiB) due to 2.1 GiB file cache,
+            # near memory_high=3.25 GiB, with rising PSI full avg10=2.0 and rate == 0!
+            working = 1 * G
+            charged = 3100 * 1024 ** 2
+            (cgroup / 'memory.current').write_text(str(charged))
+            (cgroup / 'memory.peak').write_text(str(charged))
+            (cgroup / 'memory.stat').write_text(f'file {charged - working}\nshmem 0\nslab_reclaimable 0\n')
+            (cgroup / 'memory.events').write_text('high 2\nmax 0\noom_kill 0\n')
+            (cgroup / 'memory.pressure').write_text(
+                'some avg10=0.20 avg60=0.10 avg300=0.00 total=100\n'
+                'full avg10=2.00 avg60=0.50 avg300=0.00 total=500\n'
+            )
+            state = {
+                'budget': 4 * G, 'policy_version': 2,
+                'jobs': {SCOPE: {
+                    **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                    'memory_high': 13 * G // 4, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                    'last_sample': 10.0, 'last_usage': working, 'last_charged': charged,
+                }},
+            }
+            with registry.lock():
+                registry.save(state)
+            backend = unittest.mock.Mock()
+            backend.scope_root.return_value = cgroup
+            backend.memory_usage.return_value = working
+            with patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(executor, 'grow', return_value=True) as grow_mock:
+                interval = executor.monitor(registry, backend, guard, SCOPE, [])
+            grow_mock.assert_called_once()
+            self.assertEqual(interval, executor.FAST_POLL_SECONDS)
+            # Grow target must be based on charged (not low working 1G), so target > 4G limit.
+            target_arg = grow_mock.call_args.args[5]
+            self.assertGreater(target_arg, 4 * G)
+
+            # Verify reclaim_cache does NOT return early before updating last_sample/last_usage/last_charged.
+            (cgroup / 'memory.reclaim').write_text('')
+            with patch.object(guard, 'mem_available', return_value=G // 2), \
+                    patch.object(executor.time, 'monotonic', return_value=100.0):
+                executor.monitor(registry, backend, guard, SCOPE, [])
+            saved = registry.load()['jobs'][SCOPE]
+            self.assertEqual(saved['last_reclaim'], 100.0)
+            self.assertEqual(saved['last_sample'], 100.0)
+            self.assertEqual(saved['last_usage'], working)
+            self.assertEqual(saved['last_charged'], charged)
+
+        # Verify jitter_margin does not self-cannibalize on registered working growth (but keeps conservative floor).
+        samples = []
+        self.assertEqual(policy.jitter_margin(samples, 0.0, 20 * G, working_total=2 * G), 0)
+        # 4 GiB drop entirely explained by +4 GiB registered working growth -> conservative STEP floor, NOT 4 GiB!
+        self.assertEqual(policy.jitter_margin(samples, 2.0, 16 * G, working_total=6 * G), policy.STEP)
+        # Additional 3 GiB external drop (working unchanged) -> full 3 GiB jitter!
+        self.assertEqual(policy.jitter_margin(samples, 4.0, 13 * G, working_total=6 * G), 3 * G)
+
+    def test_04_partial_elastic_grant_and_skip_redundant_parent_slice_update(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir(mode=0o700)
+            registry = guard.Registry(run_dir)
+            cgroup = Path(tmp) / 'cgroup'
+            slice_cg = Path(tmp) / 'slice'
+            cgroup.mkdir()
+            slice_cg.mkdir()
+            page = os.sysconf('SC_PAGE_SIZE')
+            # Parent slice already has 16 GiB budget configured (sufficient for 4G -> 6G growth).
+            (slice_cg / 'memory.max').write_text(str(16 * G // page * page))
+            (slice_cg / 'memory.high').write_text(str(16 * G // page * page))
+            (cgroup / 'memory.max').write_text(str(4 * G))
+            (cgroup / 'memory.high').write_text(str(3 * G))
+            (cgroup / 'memory.swap.max').write_text('0')
+            (cgroup / 'pids.max').write_text('256')
+            state = {
+                'budget': 16 * G, 'policy_version': 2,
+                'jobs': {SCOPE: {
+                    **job(limit=4 * G), 'elastic': True, 'ceiling': 10 * G,
+                    'memory_high': 3 * G, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                }},
+            }
+            with registry.lock():
+                registry.save(state)
+
+            backend = unittest.mock.Mock()
+            backend.scope_root.return_value = cgroup
+            backend.slice_root.return_value = slice_cg
+
+            def apply_props(*args):
+                for item in args:
+                    if item.startswith('MemoryMax='):
+                        (cgroup / 'memory.max').write_text(item.split('=', 1)[1])
+                    elif item.startswith('MemoryHigh='):
+                        (cgroup / 'memory.high').write_text(item.split('=', 1)[1])
+                return ''
+
+            backend.command.side_effect = apply_props
+            # Request +4G (target=8G) when free_capacity is only 2G:
+            # usage=4G (headroom=0), available=3G -> available_budget=2G -> free=2G.
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                grew = executor.grow(state, backend, registry, guard, SCOPE, 8 * G, 3 * G, {SCOPE: 4 * G}, 0, charged=4 * G)
+            self.assertTrue(grew)
+            # Partial grant: +2G (4G -> 6G) instead of refusing 4G all-or-nothing!
+            self.assertEqual(state['jobs'][SCOPE]['limit'], 6 * G)
+            self.assertNotIn('pending_limit', state['jobs'][SCOPE])
+            # Parent slice budget was already 16G >= 6G and kernel caps matched -> skipped redundant configure_slice!
+            backend.configure_slice.assert_not_called()
+            expanded = json.loads(output.getvalue().strip())
+            self.assertEqual(expanded['event'], 'expanded')
+            self.assertEqual(expanded['previous'], 4 * G)
+            self.assertEqual(expanded['memory'], 6 * G)
+
+    def test_05_fast_oom_before_first_monitor_sample_detected_updates_oom_floor_and_resets_failed(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            profiles_path = Path(tmp) / 'state' / 'profiles.json'
+            cgroup = Path(tmp) / 'cgroup'
+            cgroup.mkdir()
+            (cgroup / 'memory.peak').write_text(str(12 * G))
+            (cgroup / 'memory.events').write_text('high 4\nmax 1\noom_kill 1\n')
+            (cgroup / 'pids.peak').write_text('140')
+            (cgroup / 'pids.events').write_text('max 0\n')
+            registry = guard.Registry(runtime, profiles_path=profiles_path)
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=False, need=10 * G, ceiling=None, job_id=None,
+                job='tern.test.lib', gpu_key=None, tasks=512, admission_windows=1)
+
+            def fake_start(_reg, _fd, st, unit, _cmd):
+                # Spawn a child that kills itself immediately with SIGKILL before any monitor tick!
+                pid = os.fork()
+                if pid == 0:
+                    os.kill(os.getpid(), guard.signal.SIGKILL)
+                    os._exit(137)
+                st['jobs'][unit]['launcher_pid'] = pid
+                st['jobs'][unit]['launcher_start'] = guard.pid_identity(pid)
+                _reg.save(st)
+                return pid
+
+            sd_failed = {
+                'LoadState': 'loaded', 'ActiveState': 'failed',
+                'ControlGroup': '/user.slice/omp-heavy.slice/unit',
+                'Result': 'oom-kill', 'MemoryPeak': str(12 * G),
+            }
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(guard, 'resolve_repo_key', return_value='/repo/tern'), \
+                    patch.object(guard, 'cgroup_root', return_value=cgroup), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(backend, 'info', return_value=sd_failed), \
+                    patch.object(backend, 'reset_failed') as reset_mock, \
+                    patch.object(guard, 'mem_available', return_value=24 * G), \
+                    patch.object(guard, 'start_launcher', side_effect=fake_start), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                rc = guard.execute(args, ['/usr/bin/false'], '')
+            self.assertEqual(rc, 137)
+            reset_mock.assert_called_once()
+            # Registry job removed and idle budget decayed back to 0.
+            saved_reg = registry.load()
+            self.assertEqual(saved_reg['jobs'], {})
+            self.assertEqual(saved_reg['budget'], 0)
+            # Terminal completed JSON emitted AFTER finalization with full OOM telemetry!
+            receipts = [json.loads(line) for line in output.getvalue().splitlines()]
+            comp = receipts[-1]
+            self.assertEqual(comp['event'], 'completed')
+            self.assertEqual(comp['job'], 'tern.test.lib')
+            self.assertIs(comp['admitted'], True)
+            self.assertEqual(comp['exit'], 137)
+            self.assertEqual(comp['result'], 'oom-kill')
+            self.assertIs(comp['oom_kill'], True)
+            self.assertIs(comp['pids_exhausted'], False)
+            self.assertEqual(comp['memory_peak_bytes'], 12 * G)
+            self.assertEqual(comp['memory_high_events'], 4)
+            self.assertEqual(comp['oom_kill_events'], 1)
+            self.assertEqual(comp['pids_peak'], 140)
+            self.assertEqual(comp['pids_max_events'], 0)
+            self.assertIs(comp['accounting_complete'], True)
+            # Profile oom_floor was raised above limit/peak (censored observation + bump)!
+            pkey = guard.make_profile_key('/repo/tern', 'tern.test.lib')
+            prof = registry.profiles.load()['profiles'][pkey]
+            self.assertGreater(prof['oom_floor'], 12 * G)
+
+    def test_06_failure_between_pending_limit_and_cap_apply_recovers_safely(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir(mode=0o700)
+            registry = guard.Registry(run_dir)
+            cgroup = Path(tmp) / 'cgroup'
+            cgroup.mkdir()
+            page = os.sysconf('SC_PAGE_SIZE')
+            (cgroup / 'memory.max').write_text(str(4 * G))
+            (cgroup / 'memory.high').write_text(str(3 * G))
+            (cgroup / 'memory.swap.max').write_text('0')
+            (cgroup / 'pids.max').write_text('256')
+            (cgroup / 'cpu.max').write_text(f'{guard.CPU_COUNT * 100000} 100000')
+            state = {
+                'budget': 4 * G, 'policy_version': 2,
+                'jobs': {SCOPE: {
+                    **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                    'memory_high': 3 * G, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                }},
+            }
+            with registry.lock():
+                registry.save(state)
+            backend = unittest.mock.Mock()
+            backend.scope_root.return_value = cgroup
+            backend.slice_root.return_value = None
+            # Simulate failure AFTER pending_limit is saved and BEFORE cgroup memory.max is updated.
+            backend.command.side_effect = guard.GuardError('systemd D-Bus timeout')
+            with patch.object(guard, 'verify_caps'):
+                with self.assertRaisesRegex(guard.GuardError, 'D-Bus timeout'):
+                    executor.grow(state, backend, registry, guard, SCOPE, 6 * G, 16 * G, {SCOPE: 3 * G}, 0)
+            # Crash safety: pending_limit remains reserved in persisted registry!
+            persisted = registry.load()
+            self.assertEqual(persisted['jobs'][SCOPE]['pending_limit'], 6 * G)
+            self.assertEqual(persisted['budget'], 6 * G)
+
+            # Case A: kernel still has old memory.max (4G) -> recover_growth clears pending without shrinking.
+            backend.command.side_effect = None
+            backend.info.return_value = {'ControlGroup': '/user.slice/omp-heavy.slice/' + SCOPE}
+            with patch.object(guard, 'cgroup_root', return_value=cgroup), \
+                    patch.object(guard, 'verify_caps'):
+                executor.recover_growth(persisted, backend, registry, guard)
+            self.assertEqual(persisted['jobs'][SCOPE]['limit'], 4 * G)
+            self.assertNotIn('pending_limit', persisted['jobs'][SCOPE])
+
+            # Case B: crash happened AFTER kernel applied 6G -> recover_growth commits 6G and applies MemoryHigh!
+            persisted['jobs'][SCOPE]['pending_limit'] = 6 * G
+            persisted['jobs'][SCOPE]['pending_high'] = 5 * G
+            with registry.lock():
+                registry.save(persisted)
+            (cgroup / 'memory.max').write_text(str(6 * G // page * page))
+            with patch.object(guard, 'cgroup_root', return_value=cgroup), \
+                    patch.object(guard, 'verify_caps'):
+                executor.recover_growth(persisted, backend, registry, guard)
+            self.assertEqual(persisted['jobs'][SCOPE]['limit'], 6 * G)
+            self.assertEqual(persisted['jobs'][SCOPE]['memory_high'], 5 * G)
+            self.assertNotIn('pending_limit', persisted['jobs'][SCOPE])
+
+    def test_07_three_warm_noops_after_oom_do_not_reset_oom_floor_or_shrink_dirty_peak(self):
+        import resource_policy as policy
+        profiles = {}
+        key = guard.make_profile_key('/repo/tern', 'tern.test.lib')
+        # Seed a real dirty run at 14 GiB, then an OOM at 14 GiB.
+        policy.record_profile_sample(
+            profiles, key, repo_key='/repo/tern', label='tern.test.lib',
+            peak=14 * G, working_peak=12 * G, charged_peak=14 * G, exit_code=0, now=1.0)
+        policy.record_profile_sample(
+            profiles, key, repo_key='/repo/tern', label='tern.test.lib',
+            peak=14 * G, working_peak=13 * G, charged_peak=14 * G,
+            exit_code=-9, limit=14 * G, oom=True, effective_need=14 * G, now=2.0)
+        oom_floor_after = profiles[key]['oom_floor']
+        self.assertGreater(oom_floor_after, 14 * G)
+        # 5 warm no-op runs (1.2 GiB each) MUST NOT clear oom_floor or evict the dirty 14 GiB peak!
+        for i in range(5):
+            policy.record_profile_sample(
+                profiles, key, repo_key='/repo/tern', label='tern.test.lib',
+                peak=1200 * 1024 ** 2, working_peak=900 * 1024 ** 2, charged_peak=1200 * 1024 ** 2,
+                exit_code=0, effective_need=oom_floor_after, now=10.0 + i)
+        self.assertEqual(profiles[key]['oom_floor'], oom_floor_after)
+        self.assertEqual(profiles[key]['clean_streak'], 0)
+        self.assertEqual(policy.profile_need(profiles[key], 12 * G), oom_floor_after)
+
+    def test_08_job_never_shrinks_explicit_need_and_ceiling_conflict_raises_explicit_error(self):
+        import resource_executor as executor
+        # CLI rejects --need 12G --elastic --ceiling 13G upfront (12G + 2G mandatory = 14G > 13G).
+        with patch.object(sys, 'argv', ['guarded-run', '--need', '12G', '--elastic', '--ceiling', '13G', '--', '/usr/bin/true']), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                guard.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn('profile_conflict', err.getvalue())
+
+        # Runtime profile conflict: learned oom_floor=16G + 2G mandatory = 18G > ceiling=16G -> GuardError (no silent shrink!).
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            registry = guard.Registry(runtime)
+            pkey = guard.make_profile_key('/repo/tern', 'tern.test.lib')
+            registry.profiles.save({'version': 1, 'profiles': {pkey: {
+                'repo': '/repo/tern', 'job': 'tern.test.lib',
+                'samples': [], 'oom_floor': 16 * G, 'clean_streak': 0, 'updated_at': 1.0,
+            }}})
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=True, need=12 * G, ceiling=16 * G, job_id=None,
+                job='tern.test.lib', gpu_key=None, tasks=512, admission_windows=1)
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(guard, 'resolve_repo_key', return_value='/repo/tern'), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(guard, 'mem_available', return_value=24 * G):
+                with self.assertRaisesRegex(guard.GuardError, 'profile_conflict'):
+                    executor.execute(args, ['/usr/bin/true'], '', guard)
+
+    def test_09_pid_exhaustion_is_not_classified_as_oom(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            profiles_path = Path(tmp) / 'state' / 'profiles.json'
+            cgroup = Path(tmp) / 'cgroup'
+            cgroup.mkdir()
+            (cgroup / 'memory.peak').write_text(str(3 * G))
+            (cgroup / 'memory.events').write_text('high 0\nmax 0\noom_kill 0\n')
+            (cgroup / 'pids.peak').write_text('256')
+            (cgroup / 'pids.events').write_text('max 7\n')
+            registry = guard.Registry(runtime, profiles_path=profiles_path)
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=False, need=4 * G, ceiling=None, job_id=None,
+                job='rust.job', gpu_key=None, tasks=256, admission_windows=1)
+            sd_info = {
+                'LoadState': 'loaded', 'ActiveState': 'inactive',
+                'ControlGroup': '/user.slice/omp-heavy.slice/u', 'Result': 'exit-code',
+            }
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(guard, 'resolve_repo_key', return_value='/repo/x'), \
+                    patch.object(guard, 'cgroup_root', return_value=cgroup), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(backend, 'info', return_value=sd_info), \
+                    patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(guard, 'scope_command', return_value=['/usr/bin/false']), \
+                    patch.object(executor, 'cleanup_launcher', return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                rc = executor.execute(args, ['/usr/bin/false'], '', guard)
+            self.assertEqual(rc, 1)
+            comp = [json.loads(line) for line in output.getvalue().splitlines()][-1]
+            self.assertEqual(comp['event'], 'completed')
+            self.assertIs(comp['oom_kill'], False)
+            self.assertIs(comp['pids_exhausted'], True)
+            self.assertEqual(comp['pids_max_events'], 7)
+            self.assertEqual(comp['result'], 'pids-exhausted')
+            # Must NOT raise oom_floor for PID exhaustion!
+            pkey = guard.make_profile_key('/repo/x', 'rust.job')
+            self.assertEqual(registry.profiles.load()['profiles'][pkey]['oom_floor'], 0)
+
+    def test_10_child_exit_75_after_workload_start_is_not_deferred(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            registry = guard.Registry(runtime)
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=False, need=2 * G, ceiling=None, job_id=None,
+                job=None, gpu_key=None, tasks=256, admission_windows=1)
+
+            def fake_scope(unit, limit, command, options, runtime=None, memory_high=None,
+                           tasks=None, started_marker=None):
+                # Simulate --inside writing the started marker and then child exiting 75!
+                return [sys.executable, '-c',
+                        f'from pathlib import Path; Path({str(started_marker)!r}).write_text("1"); raise SystemExit(75)']
+
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(backend, 'info', return_value={'LoadState': 'not-found', 'ActiveState': 'inactive'}), \
+                    patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(guard, 'scope_command', side_effect=fake_scope), \
+                    patch.object(executor, 'cleanup_launcher', return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                rc = executor.execute(args, ['/usr/bin/true'], '', guard)
+            self.assertEqual(rc, 75)
+            receipts = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertFalse(any(r.get('event') == 'deferred' for r in receipts))
+            comp = receipts[-1]
+            self.assertEqual(comp['event'], 'completed')
+            self.assertIs(comp['admitted'], True)
+            self.assertIs(comp['workload_started'], True)
+            self.assertEqual(comp['exit'], 75)
+            self.assertEqual(comp['result'], 'exit-code')
+
+    def test_11_cleanup_error_is_never_masked_as_clean_completion(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            registry = guard.Registry(runtime)
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=False, need=2 * G, ceiling=None, job_id=None,
+                job=None, gpu_key=None, tasks=256, admission_windows=1)
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(backend, 'info', return_value={'LoadState': 'not-found', 'ActiveState': 'inactive'}), \
+                    patch.object(guard, 'mem_available', return_value=16 * G), \
+                    patch.object(guard, 'scope_command', return_value=['/usr/bin/true']), \
+                    patch.object(executor, 'cleanup_launcher', side_effect=guard.GuardError('owned scope still populated')), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(guard.GuardError, 'still populated'):
+                    executor.execute(args, ['/usr/bin/true'], '', guard)
+            receipts = [json.loads(line) for line in output.getvalue().splitlines()]
+            completed = [r for r in receipts if r.get('event') == 'completed']
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(completed[0]['result'], 'cleanup-error')
+            self.assertEqual(completed[0]['exit'], 1)
+            self.assertIn('still populated', completed[0]['cleanup_error'])
+
+    def test_idle_budget_decays_and_stale_failed_scope_is_reset_in_reconcile(self):
+        state = {'budget': 24 * G, 'jobs': {SCOPE: job(start=11)}}
+        backend = unittest.mock.Mock()
+        backend.units.return_value = [SCOPE]
+        backend.alive.return_value = False
+        backend.populated.return_value = False
+        guard.reconcile(state, backend)
+        backend.reset_failed.assert_called_once_with(SCOPE)
+        self.assertEqual(state['jobs'], {})
+        self.assertEqual(state['budget'], 0)
+
+    def test_approved_runtime_flag_resolves_3600_vs_28800_cap(self):
+        with patch.object(sys, 'argv', ['guarded-run', '--runtime', '5400', '--approved-runtime', '--', '/usr/bin/true']), \
+                patch.object(guard, 'current_cgroup', return_value='/foreign'), \
+                patch.object(guard, 'execute', return_value=0) as ex:
+            self.assertEqual(guard.main(), 0)
+        self.assertEqual(ex.call_args.args[0].runtime, 5400)
+        with patch.object(sys, 'argv', ['guarded-run', '--runtime', '28801', '--approved-runtime', '--', '/usr/bin/true']), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                guard.main()
+
+    def test_12_delayed_failed_transition_after_teardown_updates_oom_and_calls_reset_failed(self):
+        import resource_executor as executor
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'run'
+            runtime.mkdir(mode=0o700)
+            profiles_path = Path(tmp) / 'state' / 'profiles.json'
+            registry = guard.Registry(runtime, profiles_path=profiles_path)
+            backend = guard.Systemd()
+            args = guard.argparse.Namespace(
+                exclusive_key=None, wait=0, memory=None, runtime=600,
+                elastic=False, need=10 * G, ceiling=None, job_id=None,
+                job='tern.teardown.race', gpu_key=None, tasks=512, admission_windows=1)
+
+            def fake_start(_reg, _fd, st, unit, _cmd):
+                pid = os.fork()
+                if pid == 0:
+                    os.kill(os.getpid(), guard.signal.SIGKILL)
+                    os._exit(137)
+                st['jobs'][unit]['launcher_pid'] = pid
+                st['jobs'][unit]['launcher_start'] = guard.pid_identity(pid)
+                _reg.save(st)
+                return pid
+
+            # Pre-cleanup: transiently ActiveState=deactivating, Result=success.
+            # Post-cleanup: finalized to ActiveState=failed, Result=oom-kill, MemoryPeak=13 GiB.
+            info_seq = [
+                {'LoadState': 'loaded', 'ActiveState': 'deactivating', 'ControlGroup': '', 'Result': 'success'},
+                {'LoadState': 'loaded', 'ActiveState': 'failed', 'ControlGroup': '',
+                 'Result': 'oom-kill', 'MemoryPeak': str(13 * G)},
+            ]
+            with patch.object(guard, 'Registry', return_value=registry), \
+                    patch.object(guard, 'Systemd', return_value=backend), \
+                    patch.object(guard, 'resolve_repo_key', return_value='/repo/tern'), \
+                    patch.object(backend, 'infrastructure'), \
+                    patch.object(backend, 'configure_slice'), \
+                    patch.object(backend, 'units', return_value=[]), \
+                    patch.object(backend, 'populated', return_value=False), \
+                    patch.object(backend, 'info', side_effect=info_seq), \
+                    patch.object(backend, 'reset_failed') as reset_mock, \
+                    patch.object(guard, 'mem_available', return_value=24 * G), \
+                    patch.object(guard, 'start_launcher', side_effect=fake_start), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                rc = executor.execute(args, ['/usr/bin/false'], '', guard)
+            self.assertEqual(rc, 137)
+            reset_mock.assert_called_once()
+            comp = [json.loads(line) for line in output.getvalue().splitlines()][-1]
+            self.assertEqual(comp['event'], 'completed')
+            self.assertEqual(comp['result'], 'oom-kill')
+            self.assertIs(comp['oom_kill'], True)
+            self.assertEqual(comp['memory_peak_bytes'], 13 * G)
+            pkey = guard.make_profile_key('/repo/tern', 'tern.teardown.race')
+            self.assertGreater(registry.profiles.load()['profiles'][pkey]['oom_floor'], 13 * G)
+
+    def test_13_scope_death_mid_growth_does_not_mask_oom_and_dead_sibling_pending_does_not_crash_monitor(self):
+        import resource_executor as executor
+        # Part A: Scope OOM-dies mid-growth (set-property fails and scope_root becomes None) ->
+        # grow() returns False cleanly (retaining pending_limit for teardown) instead of crashing waitpid!
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir(mode=0o700)
+            registry = guard.Registry(run_dir)
+            state = {
+                'budget': 4 * G, 'policy_version': 2,
+                'jobs': {SCOPE: {
+                    **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                    'memory_high': 3 * G, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                }},
+            }
+            with registry.lock():
+                registry.save(state)
+            backend = unittest.mock.Mock()
+            backend.slice_root.return_value = None
+            backend.command.side_effect = guard.GuardError('unit already stopped/oom-killed')
+            backend.scope_root.return_value = None
+            with patch.object(guard, 'verify_caps'):
+                grew = executor.grow(state, backend, registry, guard, SCOPE, 6 * G, 16 * G, {SCOPE: 3 * G}, 0)
+            self.assertFalse(grew)
+            # pending_limit stays reserved until teardown/reconcile reaps the dead job.
+            self.assertEqual(registry.load()['jobs'][SCOPE]['pending_limit'], 6 * G)
+
+            # Also verify readback disappearance returns False cleanly instead of raising GuardError.
+            backend.command.side_effect = None
+            state2 = {
+                'budget': 4 * G, 'policy_version': 2,
+                'jobs': {SCOPE: {
+                    **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                    'memory_high': 3 * G, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                }},
+            }
+            with registry.lock():
+                registry.save(state2)
+            with patch.object(guard, 'verify_caps'):
+                grew2 = executor.grow(state2, backend, registry, guard, SCOPE, 6 * G, 16 * G, {SCOPE: 3 * G}, 0)
+            self.assertFalse(grew2)
+
+        # Part B: Dead sibling Job B with pending_limit (scope_root -> None) MUST NOT crash healthy Job A's monitor()!
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir(mode=0o700)
+            registry = guard.Registry(run_dir)
+            cg_a = Path(tmp) / 'cg_a'
+            cg_a.mkdir()
+            (cg_a / 'memory.current').write_text(str(2 * G))
+            (cg_a / 'memory.stat').write_text('file 0\nshmem 0\nslab_reclaimable 0\n')
+            (cg_a / 'memory.pressure').write_text('some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n')
+            state = {
+                'budget': 12 * G, 'policy_version': 2,
+                'jobs': {
+                    SCOPE: {
+                        **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                        'memory_high': 3 * G, 'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                    },
+                    OTHER: {
+                        **job(limit=4 * G), 'elastic': True, 'ceiling': 8 * G,
+                        'memory_high': 3 * G, 'pending_limit': 6 * G, 'pending_high': 5 * G,
+                        'runtime': 600, 'policy_version': 2, 'tasks': 256,
+                    },
+                },
+            }
+            with registry.lock():
+                registry.save(state)
+            backend = unittest.mock.Mock()
+            backend.scope_root.side_effect = lambda u: cg_a if u == SCOPE else None
+            backend.memory_usage.side_effect = lambda u: 2 * G if u == SCOPE else 0
+            with patch.object(guard, 'mem_available', return_value=16 * G):
+                interval = executor.monitor(registry, backend, guard, SCOPE, [])
+            self.assertEqual(interval, executor.FAST_POLL_SECONDS)
+            saved = registry.load()
+            self.assertEqual(saved['jobs'][SCOPE]['peak'], 2 * G)
+            # Dead sibling OTHER keeps its pending_limit untouched until reconcile()/finally: reaps it.
+            self.assertEqual(saved['jobs'][OTHER]['pending_limit'], 6 * G)
 
 
 class NativeGuardRuntimeTests(unittest.TestCase):
