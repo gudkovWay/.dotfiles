@@ -1,4 +1,4 @@
-# Web Surfaces, Component Stacks & Taste Bridge
+# Web Surfaces & Component Stacks
 
 Covers dense web applications, brand-bounded landings, editorial/greenfield sites, technical documentation, and AI/agentic web interfaces across AGY and OMP.
 
@@ -47,18 +47,13 @@ Check browser targets before relying on newer features; treat non-Baseline featu
 - Pair `content-visibility: auto` with `contain-intrinsic-size`; avoid conflicting `scrollbar-gutter: stable` with `overflow: hidden`.
 - Translate all colors, borders, and radii into the target repo's semantic dark/light tokens; never paste standalone prototype hexes into production.
 
-## 4. Harness-Neutral Web Craft & Taste Bridge
+## 4. Harness-Neutral Web Craft
 
-Both AGY and OMP share the same core web direction discipline (no OMP toolchain required for AGY):
+Both AGY and OMP share the same core web direction discipline:
 
 1. **Subject / Data Inventory:** List real entities, numbers, media, and actions before sketching layout.
 2. **One Primary Direction:** Commit to a single visual/structural thesis rather than blending conflicting references into an average.
 3. **Competitor / Distinction Test:** Confirm the screen could not be mistaken for a generic unstyled template or an unrelated product class.
 4. **App vs Page Separation:** Never apply marketing landing-page rules (tall hero bands, low density, scroll choreography) to dense operational app screens, or vice versa.
 5. **Truthful Content:** Real API fields and verified copy in production; visibly labeled demo data only in explicitly requested concepts/prototypes.
-6. **Self-Critique & Redesign Evidence:** Check states, keyboard/focus, responsive reflow, and before/after parity (`references/redesign-and-recovery.md`).
-
-**Using Installed Taste (`design-taste-frontend`):**
-- In **OMP**, `omp/rules/frontend-design-flow.md` sequences `skill://ui-craft` → `skill://design-taste-frontend` (`references/app-screens.md` for app screens).
-- In **AGY**, if `~/.omp/agent/skills/design-taste-frontend/` is present on disk, you may read its reference files on demand as an **optional external library** (never required for basic AGY execution; never copy or modify files inside `omp/skills/design-taste-frontend/`).
-- **Precedence:** Under Authority Levels 1–4 (`SKILL.md` §2), product contracts and owner direction override Taste's taste-only bans (such as glass, violet, dark-slate grounds, hairlines, or automatic counts of images/animations/widgets). Never let Taste's sample-data invitation fabricate production facts, and never write `.taste-skill/` into a repository root.
+6. **Self-Critique & Redesign Evidence:** Check states, keyboard/focus, responsive reflow, and before/after parity (`references/redesign-and-recovery.md` and `references/ux-review.md`).

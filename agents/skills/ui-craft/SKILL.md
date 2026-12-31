@@ -1,6 +1,6 @@
 ---
 name: ui-craft
-description: Use for UI/UX design, bounded UI fixes, visual redesigns, web marketing/docs, interactive concept packs, motion & micro-interactions, Linux shells, native desktop/Android, TUI, and AI/agentic interfaces, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы"). Cross-harness protocol for AGY and OMP.
+description: Use for UI/UX design, UX review/audit ("ui-craft review", "UX review", "UX audit", "проверь UX"), bounded UI fixes, visual redesigns, web marketing/docs, interactive concept packs, motion & micro-interactions, Linux shells, native desktop/Android, TUI, and AI/agentic interfaces, or when the owner escalates visual quality ("выглядит хуёво", "переделай красиво", "глянь рефы"). Cross-harness protocol for AGY and OMP.
 ---
 
 # UI Craft · Cross-Harness Design Protocol
@@ -19,7 +19,7 @@ Unified decision sequence for Web, Desktop (`Tern`/`stencil_ui`/WGSL, Qt/QML), L
 Extract from source code, live screens, product passport, and request (do not ask 11 questions; **unknown ≠ permission to invent**):
 `ownership`, `stage`, `product`, `domain`, `audience`, `job`, `risk`, `surface`, `density`, `identity`, `constraints`.
 
-- **Bounded fix fast-path:** `Object → requested delta → visible boundary → preserved behavior → verification state`. Skip Taste pipeline, concept packs, and external network lookups.
+- **Bounded fix fast-path:** `Object → requested delta → visible boundary → preserved behavior → verification state`. Skip UX review subagents, concept packs, and external network lookups.
 - **Exit gate:** Name what the user tries to do, why the visual language fits, what is preserved, what visibly changes, and what observation proves success. "Modern/clean/premium" does not pass.
 
 ## 2. Unified Authority Hierarchy (9 Levels)
@@ -33,7 +33,7 @@ Resolves taste vs system conflicts (design authority only; never overrides harne
 5. **Approved transferable cases:** relevant verified cases from `design/wiki/cases/`.
 6. **Platform conventions:** native input, focus, touch, IME, lifecycle expectations.
 7. **Wiki primitives & research:** mechanics, evidence-tiered observations and ranges.
-8. **External references & Taste:** visual hypotheses and heuristic critiques.
+8. **External references & heuristics:** visual hypotheses and comparative critiques.
 9. **Model preference:** agent's own aesthetic preference.
 
 Newer components are not authoritative merely for being newer.
@@ -52,9 +52,10 @@ Load **only** the reference file(s) required for the active task (`agents/skills
 |---|---|
 | `references/contexts.md` | Filling 11-axis Brief, resolving product/repo mode, or designing AI/Agentic dual state machines |
 | `references/foundations.md` | Checking typography, OKLCH/WCAG/APCA contrast, concentric geometry, states, 12 Motion Laws, Anti-Slop |
-| `references/web.md` | Building Web apps, landings, docs, AI web, Vue/Nuxt/React stacks, 2026 CSS baseline, Taste bridge |
-| `references/native.md` | Building Tern (`stencil_ui`/WGSL), Quickshell/Noctalia, Qt, Android APK, or TUI |
+| `references/web.md` | Building Web apps, landings, docs, AI web, Vue/Nuxt/React stacks, 2026 CSS baseline |
+| `references/native.md` | Building Tern (`stencil_ui`/WGSL), Quickshell/Noctalia (+ personal Linux keyboard/focus), Qt, Android APK, or TUI |
 | `references/native-concepts.md` | Personal native C1/C2 exploration or refinement only (never work-repo web packs) |
+| `references/ux-review.md` | Running `ui-craft review` / `UX review` / `stage: review` (read-only audit, L0 greps, benchmarking, Blind Critic) |
 | `references/redesign-and-recovery.md` | Running bounded fixes, full redesign matrix, dense-ops playbooks, or Visual Recovery Loop |
 | `references/concept-packs.md` | Building C1/C2/C3 interactive concept packs, N-up comparisons, C1 image-heavy art direction (§5), or motion prototypes |
 | `references/knowledge.md` | Querying `ai ask --store design`, `design/wiki/`, `design/web/INDEX.md`, Refero CLI, or recording cases |
@@ -77,6 +78,7 @@ Load **only** the reference file(s) required for the active task (`agents/skills
 ## 6. Verification & Two-Way Cases Loop
 
 - Visually inspect every captured PNG (and GIF/MP4 keyframes) using the available image reader before reporting; deliver images as clickable `[name.png](file:///abs/path)` links (never auto-open via `tern open`).
+- **No mock substitution (fail-closed):** Pre-code concept GIFs or static HTML mockups NEVER count as post-implementation visual proof; always verify actual rendered output after the last code edit.
 - Separate static source analysis, screenshots, and interactive runtime proof — never claim click-through from source or pass from `exit 0`.
 - **Two-Way Cases Loop:** Record **only** `approved + shipped + non-trivial` solutions (never drafts or chosen-but-unshipped concepts). Personal repos: write case via `design/wiki/cases/README.md`, refresh `INDEX.md`, rebuild `design` store, verify retrieval read-back. Work repos: ask explicit permission first and sanitize strictly.
 
@@ -86,4 +88,4 @@ Load **only** the reference file(s) required for the active task (`agents/skills
   - `$HOME/.agents/skills/ui-craft/scripts/ui-check.mjs`: deterministic dark-mode headless Chromium check (`>= 2` viewports) for WCAG contrast (`>= 4.5:1` / `>= 3:1` large), horizontal overflow, clipped/zero-rect interactive elements, and optional `--check-hex` outside CSS custom properties (`--json` supported; exits non-zero on violations). Run before visual inspection on HTML prototypes/pages.
   - `$HOME/.agents/skills/ui-craft/scripts/refero-query.py`: on-demand local-first Refero CLI (`doctor`, `search-screens`, `get-screen --content`, `similar-screens`, `search-flows`, `get-flow`, `search-styles`, `get-style`, `search-site`, `search-app`, `download-screen --output-dir <abs>`, `catalog`). Pinned MIT `348a042`, local SQLite/styles/flows + private Google Drive ZIP64 Range CAS, UUID-first, explicit absolute `--output-dir` required.
   - `$HOME/.agents/skills/ui-craft/scripts/build-design-index.py`: deterministic generator (`--check` / `--write` / `--allow-removals` / stdout) for `~/storage/projects/design/web/INDEX.md`.
-- **Avoid:** running full Taste pipeline on a bounded fix; treating `design-taste-frontend` bans (glass/violet/hairlines) as law over product DNA; editing `omp/skills/design-taste-frontend/`; inventing fake production data; equating timeout with confirmed failure.
+- **Avoid:** running full review/redesign pipelines on a bounded fix; substituting pre-code concept GIFs or HTML mocks for post-implementation renders; inventing fake production data; equating timeout with confirmed failure.

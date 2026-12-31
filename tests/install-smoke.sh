@@ -119,7 +119,7 @@ for rule in rules:
     assert tm and tm.group(1) in valid_triggers, f"{rule.name}: invalid or missing trigger in frontmatter"
     assert re.search(r"^alwaysApply:\s*true\s*$", fm, re.M), f"{rule.name}: missing alwaysApply: true"
 PYEOF
-for ref in contexts.md foundations.md web.md native.md redesign-and-recovery.md concept-packs.md knowledge.md; do
+for ref in contexts.md foundations.md web.md native.md native-concepts.md ux-review.md redesign-and-recovery.md concept-packs.md knowledge.md; do
   test "$TMP/h/.agents/skills/ui-craft/references/$ref" -ef "$REPO/agents/skills/ui-craft/references/$ref"
 done
 test -x "$TMP/h/.agents/skills/ui-craft/scripts/ui-check.mjs"
