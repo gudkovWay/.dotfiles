@@ -59,9 +59,8 @@ local function ensureSplitCommand(r)
         if r.allowHome ~= nil and type(r.allowHome) ~= 'boolean' then
             return nil, 'invalid-allow-home'
         end
-        local parts = { 'exec' }
+        local parts = { 'exec', '/usr/bin/env', 'TERN_PEER_SESSION=1' }
         if offline then
-            table.insert(parts, '/usr/bin/env')
             table.insert(parts, 'OMP_TEST_PEER=offline')
             table.insert(parts, 'HOME=' .. home)
             table.insert(parts, 'PATH=/opt/agent/tests/fixtures/tern-agy:/usr/bin:/bin')
@@ -80,7 +79,7 @@ local function ensureSplitCommand(r)
         end
         if offline then
             return table.concat({
-                '/usr/bin/env', 'OMP_TEST_PEER=offline', 'HOME=' .. home, 'PATH=/usr/bin:/bin',
+                '/usr/bin/env', 'TERN_PEER_SESSION=1', 'OMP_TEST_PEER=offline', 'HOME=' .. home, 'PATH=/usr/bin:/bin',
                 ternExe, 'acp', 'agy', '--model', 'gemini-4-neon', '--effort', 'high',
             }, ' '), nil
         end
@@ -94,6 +93,7 @@ local function ensureSplitCommand(r)
         end
         for _, tok in {
             '/usr/bin/env',
+            'TERN_PEER_SESSION=1',
             'HTTPS_PROXY=' .. proxy,
             'HTTP_PROXY=' .. proxy,
             'https_proxy=' .. proxy,
