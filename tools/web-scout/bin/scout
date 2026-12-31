@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+
+# 1. Fastest offline path: project-local virtualenv
+if [[ -x "$ROOT/.venv/bin/python" ]]; then
+  exec "$ROOT/.venv/bin/python" -m web_scout.cli "$@"
+fi
+
+# 2. Existing uv tool virtualenv (fast, offline; PYTHONPATH prioritizes repo src/)
+UV_TOOL_PY="${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools/web-scout/bin/python"
+if [[ -x "$UV_TOOL_PY" ]]; then
+  exec "$UV_TOOL_PY" -m web_scout.cli "$@"
+fi
+
+# 3. System python3 if runtime dependencies (httpx + PyYAML) are installed
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import httpx, yaml' >/dev/null 2>&1; then
+  exec python3 -m web_scout.cli "$@"
+fi
+
+# 4. Deterministic offline uv run from local wheel cache
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --project "$ROOT" --offline --quiet scout "$@"
+fi
+
+echo "scout: missing runtime dependencies (httpx, PyYAML); install uv or python-httpx + python-yaml" >&2
+exit 127

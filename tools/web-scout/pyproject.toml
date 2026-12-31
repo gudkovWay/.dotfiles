@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "web-scout"
+version = "0.1.0"
+description = "Stateless cross-harness web research, extraction, repo/CVE triage, and Exa 2026 CLI with SQLite WAL cache, budget ledger, and work-repo privacy guards."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "PyYAML>=6.0,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10.0",
+]
+
+[project.scripts]
+scout = "web_scout.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/web_scout"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

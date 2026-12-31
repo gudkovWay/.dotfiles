@@ -294,6 +294,9 @@ prune_retired_omp_assets
 if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
   link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
 fi
+if [[ -f "$REPO/tools/web-scout/bin/scout" ]]; then
+  link "$REPO" "tools/web-scout/bin/scout" "$HOME/.local/bin/scout"
+fi
 for rule in verdict-first.md multipart-answer.md; do
   link "$REPO" "omp/rules/$rule" "$HOME/.gemini/config/rules/$rule"
 done
