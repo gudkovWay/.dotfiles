@@ -38,6 +38,11 @@ PUBLIC_FORGE_HOSTS = frozenset(
 
 EXIT_GUARD_REFUSED = 2
 EXIT_ERROR = 1
+EXIT_DEFERRED = 75
+
+_GUARD_RECEIPT_EVENTS = frozenset(
+    {"queued", "deferred", "admitted", "workload_start", "expanded", "completed"}
+)
 
 
 class GuardRefused(Exception):
@@ -46,6 +51,100 @@ class GuardRefused(Exception):
 
 class ShipError(Exception):
     """Operational ship/verify/deploy error (exit code 1)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: str | None = None,
+        integrated: bool = False,
+        receipts: list[dict[str, Any]] | None = None,
+        returncode: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.phase = phase
+        self.integrated = integrated
+        self.receipts = receipts or []
+        self.returncode = returncode
+
+
+class ShipDeferred(Exception):
+    """True resource-guard admission deferral (exit code 75, admitted=false, workload_started=false)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: str,
+        integrated: bool = False,
+        cmd: str = "",
+        receipt: dict[str, Any] | None = None,
+        receipts: list[dict[str, Any]] | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.phase = phase
+        self.integrated = integrated
+        self.cmd = cmd
+        self.receipt = receipt
+        self.receipts = receipts or []
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def extract_guard_receipts(stdout: str, stderr: str) -> list[dict[str, Any]]:
+    """Extract guarded-run JSON receipt lines from both stdout and stderr."""
+    receipts: list[dict[str, Any]] = []
+    for stream in (stdout or "", stderr or ""):
+        for raw in stream.splitlines():
+            line = raw.strip()
+            if not line.startswith("{") or not line.endswith("}"):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and (
+                obj.get("event") in _GUARD_RECEIPT_EVENTS
+                or ("event" in obj and "job_id" in obj)
+            ):
+                receipts.append(obj)
+    return receipts
+
+
+def find_true_admission_deferral(
+    returncode: int, receipts: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Return the deferred receipt ONLY for true admission deferral (rc=75, admitted=false, workload_started=false)."""
+    if returncode != EXIT_DEFERRED:
+        return None
+    if any(
+        r.get("workload_started") is True or r.get("admitted") is True
+        for r in receipts
+    ):
+        return None
+    for receipt in reversed(receipts):
+        if (
+            receipt.get("event") == "deferred"
+            and receipt.get("admitted") is False
+            and receipt.get("workload_started") is False
+        ):
+            return receipt
+    return None
+
+
+def _format_failure_output(stdout: str, stderr: str, receipts: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    err = (stderr or "").strip()
+    out = (stdout or "").strip()
+    if err:
+        parts.append(f"stderr: {err[-1200:]}")
+    if out:
+        parts.append(f"stdout: {out[-1200:]}")
+    if receipts and not err and not out:
+        parts.append("receipts: " + json.dumps(receipts))
+    return "\n".join(parts)
 
 
 def run(
@@ -869,8 +968,27 @@ def run_verify_stage(
             steps.append(step)
             if res.returncode != 0:
                 prefix = "Post-sync verify" if stage == "post-sync" else "Pre-ship verify"
+                receipts = extract_guard_receipts(res.stdout, res.stderr)
+                deferred = find_true_admission_deferral(res.returncode, receipts)
+                if deferred is not None:
+                    raise ShipDeferred(
+                        f"{prefix} deferred by resource guard (rc=75): {cmd}",
+                        phase="verify",
+                        integrated=False,
+                        cmd=cmd,
+                        receipt=deferred,
+                        receipts=receipts,
+                        stdout=res.stdout.strip()[-1200:],
+                        stderr=res.stderr.strip()[-1200:],
+                    )
+                detail = _format_failure_output(res.stdout, res.stderr, receipts)
                 raise ShipError(
-                    f"{prefix} failed (rc={res.returncode}): {cmd}\n{res.stderr.strip()}"
+                    f"{prefix} failed (rc={res.returncode}): {cmd}"
+                    + (f"\n{detail}" if detail else ""),
+                    phase="verify",
+                    integrated=False,
+                    receipts=receipts,
+                    returncode=res.returncode,
                 )
     if ship_cfg.get("public_audit") is True:
         audit_cmd = str(
@@ -902,6 +1020,8 @@ def run_deploy_stage(
     prev_sha: str,
     new_sha: str,
     dry_run: bool,
+    *,
+    integrated: bool = False,
 ) -> dict[str, Any]:
     deploy_cfg = manifest.get("deploy") if isinstance(manifest.get("deploy"), dict) else {}
     if not deploy_cfg:
@@ -981,10 +1101,28 @@ def run_deploy_stage(
                         msg += f" ({detail[-200:]})"
                     activation_issues.append(msg)
                     continue
+                receipts = extract_guard_receipts(res.stdout, res.stderr)
+                deferred = find_true_admission_deferral(res.returncode, receipts)
+                if deferred is not None:
+                    raise ShipDeferred(
+                        f"Deploy phase '{phase}' deferred by resource guard (rc=75): {cmd}",
+                        phase=f"deploy.{phase}",
+                        integrated=integrated,
+                        cmd=cmd,
+                        receipt=deferred,
+                        receipts=receipts,
+                        stdout=res.stdout.strip()[-1200:],
+                        stderr=res.stderr.strip()[-1200:],
+                    )
+                detail = _format_failure_output(res.stdout, res.stderr, receipts)
                 raise ShipError(
                     f"Deploy phase '{phase}' failed (rc={res.returncode}): {cmd}\n"
-                    f"stderr: {res.stderr.strip()}\n"
-                    f"Rollback hint: {rollback}"
+                    + (f"{detail}\n" if detail else "")
+                    + f"Rollback hint: {rollback}",
+                    phase=f"deploy.{phase}",
+                    integrated=integrated,
+                    receipts=receipts,
+                    returncode=res.returncode,
                 )
 
     drift_issues = [] if dry_run else check_deploy_drift(deploy_cfg)
@@ -1813,7 +1951,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             landed_sha = integrate_info.get("landed_sha", tip_sha)
             deploy_info = run_deploy_stage(
-                primary, manifest, prev_sha, landed_sha, dry_run=args.dry_run
+                primary,
+                manifest,
+                prev_sha,
+                landed_sha,
+                dry_run=args.dry_run,
+                integrated=not args.dry_run,
             )
 
         # Stage 5: Automatic Worktree Cleanup
@@ -1908,6 +2051,26 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"HINT [deploy]: {deploy_info['activation_hint']}", file=sys.stderr)
         return 0
 
+    except ShipDeferred as exc:
+        payload: dict[str, Any] = {
+            "status": "deferred",
+            "phase": exc.phase,
+            "integrated": exc.integrated,
+            "error": str(exc),
+            "cmd": exc.cmd,
+            "receipt": exc.receipt,
+            "receipts": exc.receipts,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"DEFERRED [{exc.phase}] (integrated={str(exc.integrated).lower()}): {exc}",
+                file=sys.stderr,
+            )
+            if exc.receipt:
+                print(json.dumps(exc.receipt), file=sys.stderr)
+        return EXIT_DEFERRED
     except GuardRefused as exc:
         if args.json:
             print(json.dumps({"status": "refused", "error": str(exc)}, indent=2))
@@ -1916,7 +2079,14 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_GUARD_REFUSED
     except ShipError as exc:
         if args.json:
-            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+            err_payload: dict[str, Any] = {"status": "error", "error": str(exc)}
+            if exc.phase:
+                err_payload["phase"] = exc.phase
+            if exc.integrated:
+                err_payload["integrated"] = True
+            if exc.receipts:
+                err_payload["receipts"] = exc.receipts
+            print(json.dumps(err_payload, indent=2))
         else:
             print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_ERROR

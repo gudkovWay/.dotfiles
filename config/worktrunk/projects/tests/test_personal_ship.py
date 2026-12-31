@@ -1431,6 +1431,104 @@ class PersonalShipTests(unittest.TestCase):
         self.assertIn("NOT confirmed", pmc_res.stderr)
         self.assertTrue(wt4.exists())
 
+    def test_guarded_run_deferral_and_receipt_preservation_across_verify_and_deploy_build(self) -> None:
+        bare = self.tmp / "remote-guard-defer.git"
+        run_cmd(["git", "init", "--bare", "-b", "main", str(bare)])
+        repo = self.qol_root / "guard-defer-rice"
+        init_repo(repo, branch="main", remote_url=str(bare))
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo)
+
+        deploy_dir = Path(self.base_env["WT_DEPLOY_DIR"])
+        deploy_dir.mkdir(parents=True, exist_ok=True)
+        wt = repo / ".worktrees" / "feat-guard-defer"
+        run_cmd(["git", "worktree", "add", "-b", "feat-guard-defer", str(wt)], cwd=repo)
+        (wt / "code.txt").write_text("v1\n", encoding="utf-8")
+        run_cmd(["git", "add", "code.txt"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "feat: guard deferral tests"], cwd=wt)
+
+        # 1. Verify true admission deferral (rc=75, admitted=false, workload_started=false) -> rc=75, status="deferred", integrated=false
+        (deploy_dir / "guard-defer-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify = [\n"
+            '  "printf \'{\\"event\\":\\"queued\\",\\"job_id\\":\\"omp-heavy-job-1.scope\\",\\"reason_code\\":\\"ram\\"}\\n{\\"event\\":\\"deferred\\",\\"job_id\\":\\"omp-heavy-job-1.scope\\",\\"phase\\":\\"admission\\",\\"admitted\\":false,\\"workload_started\\":false,\\"reason_code\\":\\"ram\\"}\\n\'; echo \'guarded-run: deferred: ram\' >&2; exit 75",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        res_v_def = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(res_v_def.returncode, 75, res_v_def.stderr + res_v_def.stdout)
+        v_def = json.loads(res_v_def.stdout)
+        self.assertEqual(v_def["status"], "deferred")
+        self.assertEqual(v_def["phase"], "verify")
+        self.assertIs(v_def["integrated"], False)
+        self.assertEqual(v_def["receipt"]["event"], "deferred")
+        self.assertEqual(len(v_def["receipts"]), 2)
+
+        # 2. Verify child exit 75 AFTER workload_started=true -> rc=1 error (NOT deferred!), receipts preserved
+        (deploy_dir / "guard-defer-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify = [\n"
+            '  "printf \'{\\"event\\":\\"admitted\\",\\"job_id\\":\\"omp-heavy-job-2.scope\\"}\\n{\\"event\\":\\"completed\\",\\"job_id\\":\\"omp-heavy-job-2.scope\\",\\"admitted\\":true,\\"workload_started\\":true,\\"exit\\":75,\\"result\\":\\"exit-code\\"}\\n\'; exit 75",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        res_v_75 = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(res_v_75.returncode, 1, res_v_75.stderr + res_v_75.stdout)
+        v_75 = json.loads(res_v_75.stdout)
+        self.assertEqual(v_75["status"], "error")
+        self.assertEqual(v_75["phase"], "verify")
+        self.assertEqual(len(v_75["receipts"]), 2)
+        self.assertEqual(v_75["receipts"][-1]["event"], "completed")
+        self.assertIs(v_75["receipts"][-1]["workload_started"], True)
+
+        # 3. Verify failure with OOM JSON receipt on stdout + text on stderr -> preserves both
+        (deploy_dir / "guard-defer-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            "verify = [\n"
+            '  "printf \'{\\"event\\":\\"completed\\",\\"job_id\\":\\"omp-heavy-job-3.scope\\",\\"admitted\\":true,\\"workload_started\\":true,\\"exit\\":137,\\"result\\":\\"oom-kill\\",\\"oom_kill\\":true}\\n\'; echo \'killed\' >&2; exit 137",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        res_v_oom = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(res_v_oom.returncode, 1, res_v_oom.stderr + res_v_oom.stdout)
+        v_oom = json.loads(res_v_oom.stdout)
+        self.assertEqual(v_oom["receipts"][0]["result"], "oom-kill")
+        self.assertIn("oom-kill", v_oom["error"])
+        self.assertIn("killed", v_oom["error"])
+
+        # 4. Post-merge deploy.build true admission deferral -> rc=75, status="deferred", phase="deploy.build", integrated=true!
+        (deploy_dir / "guard-defer-rice.toml").write_text(
+            "[ship]\n"
+            'default_branch = "main"\n'
+            'verify = ["true"]\n'
+            "\n"
+            "[deploy]\n"
+            "build = [\n"
+            '  "printf \'{\\"event\\":\\"deferred\\",\\"job_id\\":\\"omp-heavy-job-4.scope\\",\\"phase\\":\\"admission\\",\\"admitted\\":false,\\"workload_started\\":false,\\"reason_code\\":\\"ram\\"}\\n\' >&2; exit 75",\n'
+            "]\n",
+            encoding="utf-8",
+        )
+        res_d_def = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(wt), "--json"], env=self.base_env)
+        self.assertEqual(res_d_def.returncode, 75, res_d_def.stderr + res_d_def.stdout)
+        d_def = json.loads(res_d_def.stdout)
+        self.assertEqual(d_def["status"], "deferred")
+        self.assertEqual(d_def["phase"], "deploy.build")
+        self.assertIs(d_def["integrated"], True)
+        self.assertEqual(d_def["receipt"]["reason_code"], "ram")
+
+        # 5. --deploy-only deploy.build deferral -> integrated=false, rc=75
+        res_do_def = run_cmd(
+            [sys.executable, str(SCRIPT), "--cwd", str(repo), "--deploy-only", "--json"],
+            env=self.base_env,
+        )
+        self.assertEqual(res_do_def.returncode, 75, res_do_def.stderr + res_do_def.stdout)
+        do_def = json.loads(res_do_def.stdout)
+        self.assertEqual(do_def["status"], "deferred")
+        self.assertEqual(do_def["phase"], "deploy.build")
+        self.assertIs(do_def["integrated"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
