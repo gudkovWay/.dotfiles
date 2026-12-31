@@ -23,6 +23,8 @@ fi
 bin="${AYUGRAM_BIN:-}"
 if [ -z "$bin" ]; then
     for candidate in \
+        "$HOME/.local/opt/ayugram-obsidian-stealth-current/AyuGram" \
+        "$HOME/.local/opt/ayugram-obsidian-stealth-7.6.0/AyuGram" \
         "$HOME/.local/opt/ayugram-obsidian-stealth-7.2.9/AyuGram" \
         /usr/bin/AyuGram \
         /usr/bin/ayugram-desktop \
