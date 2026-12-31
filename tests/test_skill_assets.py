@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Verify the vendored installed snapshots, without running upstream helpers/models."""
-import hashlib
-import json
+"""Verify skill/rule asset hygiene and retirement invariants without network or models."""
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class SkillSnapshotTests(unittest.TestCase):
-    def test_taste_dependency_closure_matches_pinned_upstream_bytes(self):
-        root = ROOT / 'omp/skills/design-taste-frontend'
-        manifest = json.loads((root / 'INSTALLATION.json').read_text())
-        self.assertEqual(manifest['version'], '2.1.4')
-        self.assertFalse(manifest['local_upstream_modifications'])
-        for name, digest in manifest['upstream_files_sha256'].items():
-            with self.subTest(file=name):
-                self.assertEqual(hashlib.sha256((root / name).read_bytes()).hexdigest(), digest)
-        self.assertEqual(hashlib.sha256((root / 'LICENSE').read_bytes()).hexdigest(), manifest['license_sha256'])
+class SkillAssetTests(unittest.TestCase):
+    def test_retired_taste_and_frontend_flow_assets_are_removed(self):
+        self.assertFalse((ROOT / 'omp/skills/design-taste-frontend').exists())
+        self.assertFalse((ROOT / 'omp/rules/frontend-design-flow.md').exists())
+
+    def test_no_dangling_kisa_mention_in_context_reanchor(self):
+        text = (ROOT / 'omp/hooks/context-reanchor.md').read_text(encoding='utf-8')
+        self.assertNotIn('kisa', text.lower())
+
+    def test_tern_workspace_points_to_tern_fork_canvas_skill(self):
+        text = (ROOT / 'agents/skills/tern-workspace/SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('/home/q/dev/qol/workflow/tern/tools/tern-canvas/SKILL.md', text)
+
+    def test_testing_policy_carries_migrated_browser_and_logic_guards(self):
+        text = (ROOT / 'omp/rules/testing-policy.md').read_text(encoding='utf-8')
+        self.assertIn('help://eval/browser', text)
+        self.assertIn('wt ui', text)
 
 
 if __name__ == '__main__':

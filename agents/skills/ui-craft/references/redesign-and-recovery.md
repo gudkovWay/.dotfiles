@@ -2,7 +2,7 @@
 
 ## 1. Bounded-Fix Invariant (Fast Path)
 
-For small spacing, alignment, styling, or control fixes, do **not** run full Taste pipelines, concept packs, or external reference lookups:
+For small spacing, alignment, styling, or control fixes, do **not** run full redesign matrices, concept packs, or external reference lookups:
 
 1. **State the observable contract before editing:**
    ```text

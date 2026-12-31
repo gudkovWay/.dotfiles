@@ -8,17 +8,23 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMP/no-user-bus"
 export XDG_DATA_HOME="$TMP/data"
 tide="$XDG_DATA_HOME/noctalia-app-picker"
 movie="$TMP/h/Pictures/Wallpapers/Anime/zero-two-water-tide.mp4"
-mkdir -p "$TMP/config/tern/plugins" "$TMP/h/.gemini/config/skills"
+mkdir -p "$TMP/config/tern/plugins" "$TMP/h/.gemini/config/skills" "$TMP/h/.omp/agent/rules" "$TMP/h/.omp/agent/skills/design-taste-frontend/references"
 printf '/tmp/legacy/tern-wt-flow/tern-plugin\n' > "$TMP/config/tern/plugins/wt-flow.path"
 # Legacy duplicate ~/.gemini/config/skills symlinks should be pruned on real install, preserved on --dry-run.
 for dup in tern-peer tern-android-deploy ui-craft; do
   ln -s "$REPO/agents/skills/$dup" "$TMP/h/.gemini/config/skills/$dup"
 done
+# Retired OMP assets should be pruned on real install, preserved on --dry-run.
+ln -s "$REPO/omp/rules/frontend-design-flow.md" "$TMP/h/.omp/agent/rules/frontend-design-flow.md"
+ln -s "$REPO/omp/skills/design-taste-frontend/SKILL.md" "$TMP/h/.omp/agent/skills/design-taste-frontend/SKILL.md"
+ln -s "$REPO/omp/skills/design-taste-frontend/references/app-screens.md" "$TMP/h/.omp/agent/skills/design-taste-frontend/references/app-screens.md"
 HOME="$TMP/h" XDG_CONFIG_HOME="$TMP/config" "$REPO/install.sh" --dry-run --no-private >/dev/null
 test -f "$TMP/config/tern/plugins/wt-flow.path"
 for dup in tern-peer tern-android-deploy ui-craft; do
   test -L "$TMP/h/.gemini/config/skills/$dup"
 done
+test -L "$TMP/h/.omp/agent/rules/frontend-design-flow.md"
+test -L "$TMP/h/.omp/agent/skills/design-taste-frontend/SKILL.md"
 test ! -e "$tide"
 test ! -L "$tide"
 test ! -e "$movie"
@@ -122,7 +128,10 @@ test -x "$TMP/h/.agents/skills/ui-craft/scripts/refero-query.py"
 test "$TMP/h/.agents/skills/ui-craft/scripts/refero-query.py" -ef "$REPO/agents/skills/ui-craft/scripts/refero-query.py"
 test -x "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py"
 test "$TMP/h/.agents/skills/ui-craft/scripts/build-design-index.py" -ef "$REPO/agents/skills/ui-craft/scripts/build-design-index.py"
-test "$agent/rules/frontend-design-flow.md" -ef "$REPO/omp/rules/frontend-design-flow.md"
+test ! -e "$agent/rules/frontend-design-flow.md"
+test ! -L "$agent/rules/frontend-design-flow.md"
+test ! -e "$agent/skills/design-taste-frontend"
+test ! -L "$agent/skills/design-taste-frontend"
 test "$agent/tests/tern-agy.native.test.mjs" -ef "$REPO/omp/tests/tern-agy.native.test.mjs"
 test "$(cat "$TMP/config/tern/plugins/omp-agy-peer.path")/window.luau" -ef "$REPO/omp/skills/tern-agy/bridge/window.luau"
 for cmd in peer peer.list peer.ensure peer.read peer.ask peer.wait peer.context; do

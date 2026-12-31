@@ -77,6 +77,42 @@ prune_dup_gemini_skill() {  # prune_dup_gemini_skill <skill_name>
   fi
 }
 
+prune_retired_omp_assets() {
+  local rule="$HOME/.omp/agent/rules/frontend-design-flow.md"
+  if [[ -L $rule ]] && [[ $(readlink "$rule") == */omp/rules/frontend-design-flow.md ]]; then
+    if $DRY; then
+      echo "rm    $rule (retired)"
+    else
+      rm -f "$rule"
+      echo "rm    $rule"
+    fi
+  fi
+  local skill="$HOME/.omp/agent/skills/design-taste-frontend"
+  if [[ -L $skill ]] && [[ $(readlink "$skill") == */omp/skills/design-taste-frontend ]]; then
+    if $DRY; then
+      echo "rm    $skill (retired)"
+    else
+      rm -f "$skill"
+      echo "rm    $skill"
+    fi
+  elif [[ -d $skill ]]; then
+    local link_path
+    while IFS= read -r -d '' link_path; do
+      if [[ $(readlink "$link_path") == */omp/skills/design-taste-frontend/* ]]; then
+        if $DRY; then
+          echo "rm    $link_path (retired)"
+        else
+          rm -f "$link_path"
+          echo "rm    $link_path"
+        fi
+      fi
+    done < <(find "$skill" -type l -print0)
+    if ! $DRY; then
+      find "$skill" -depth -type d -empty -delete 2>/dev/null || true
+    fi
+  fi
+}
+
 list_repo_files() {
   local base="$1" prefix="$2"
   if git -C "$base" rev-parse --git-dir >/dev/null 2>&1; then
@@ -248,6 +284,7 @@ while IFS= read -r -d '' f; do
 done < <(list_repo_files "$REPO" agents/skills)
 prune_dup_gemini_skill tern-android-deploy
 prune_dup_gemini_skill ui-craft
+prune_retired_omp_assets
 if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
   link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
 fi

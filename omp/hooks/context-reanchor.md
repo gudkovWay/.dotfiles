@@ -5,8 +5,7 @@
   агентов/сервисов из summary и доступного process registry (`proc://`).
   `hub` не shell-команда: не пытаться запускать `hub jobs/list/ps` через bash.
 - Где лежат знания: `skill://storage-map` (структура `~/storage`),
-  `skill://project-ask` (проекты и их решения), `~/.agents/skills/kisa/knowledge/`
-  (снимки каталога KISA). Досье Choirboy читать адресно через AI Memory.
+  `skill://project-ask` (проекты и их решения). Досье Choirboy читать адресно через AI Memory.
 - Действующие правила (читать канон при необходимости, не пересказ): `rule://delegation-pipeline` (соло по умолчанию + узкие штатные исключения), `rule://testing-policy` + `skill://repository-testing`, `rule://atomic-commits`, `rule://heavy-jobs-resource-guard`, `rule://verdict-first`, `rule://multipart-answer`.
 - Не пересобирать контекст с нуля: сначала summary и текущий запрос, потом
   точечный re-read только тех файлов, которые правишь дальше.

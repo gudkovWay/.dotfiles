@@ -34,4 +34,4 @@ When `$TERN_PANE` is set (`TERM_PROGRAM=tern`), use the native `tern` CLI (`tern
 - For «позови / открой / разбери / поспорь с Астрой или Неоном» in Tern, use the unified `tern-peer` skill (`peer ensure/ask/wait`, `~/.agents/skills/tern-peer/SKILL.md`) — do not hand-craft `tern split` / `tern send` for Astra or Neon peer discussions.
 - For low-level / headless / Kitty OMP session control outside the visible Tern peer workflow, use `omp-bridge` (`~/.agents/skills/omp-bridge/SKILL.md`).
 - For the specialized OMP extension adapter (`spawn_agy`/`talk_agy`), see `tern-agy`.
-- For architecture/spec/change boards, route through `presenting` → `tern-canvas`.
+- For architecture/spec/change maps or diagrams, route through `presenting` → `/home/q/dev/qol/workflow/tern/tools/tern-canvas/SKILL.md`.
