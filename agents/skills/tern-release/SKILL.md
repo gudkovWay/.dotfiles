@@ -11,6 +11,8 @@ Driver: `$HOME/.config/worktrunk/projects/tern_release.py`. Use Worktrunk, not a
 
 ## Scripts
 
+Prefix each `wt ship` below with `$HOME/.config/worktrunk/projects/guarded-run --need 14G --elastic --ceiling 22G --tasks 512 --wait 60 --`. Only the outer job may request elasticity. Stop on a guard refusal, OOM or infra failure; never bypass or retry without renewed authorization.
+
 | Action | Command |
 | --- | --- |
 | Plan in the verified, committed linked worktree | `wt ship -- --prod --dry-run` |

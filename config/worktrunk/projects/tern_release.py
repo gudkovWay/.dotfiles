@@ -257,7 +257,9 @@ def build(target, out):
     if target == 'desktop':
         subprocess.run(['tools/tern-cargo.sh', 'build-ship', '--stage', str(out)], check=True)
     elif target == 'android':
-        subprocess.run([GUARD, '--need', '12G', '--elastic', '--ceiling', '22G', '--tasks', '512', '--wait', '60', '--', 'bash', 'tools/android/build.sh'], check=True)
+        # Elasticity belongs to the outer ship job. Nested guarded-run checks
+        # the reservation and reuses its cgroup; it cannot request a ceiling.
+        subprocess.run([GUARD, '--need', '12G', '--tasks', '512', '--wait', '60', '--', 'bash', 'tools/android/build.sh'], check=True)
         apk = ROOT / 'target/android/Tern.apk'
         with ZipFile(apk) as archive:
             if any(n.startswith('assets/g2/') for n in archive.namelist()):

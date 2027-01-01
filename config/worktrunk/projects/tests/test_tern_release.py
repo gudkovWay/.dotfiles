@@ -21,6 +21,18 @@ class ReleaseTests(unittest.TestCase):
         self.enterContext(patch.object(r, 'G2', self.state))
         r.save(self.state / 'app.json', {'version': '0.1.6'})
 
+    def test_android_build_keeps_guard_without_nested_expansion(self):
+        apk = self.state / 'target/android/Tern.apk'
+        apk.parent.mkdir(parents=True)
+        with r.ZipFile(apk, 'w') as out:
+            out.writestr('AndroidManifest.xml', 'fixture')
+        with patch.object(r, 'ROOT', self.state), patch.object(subprocess, 'run') as build:
+            target = self.state / 'release.apk'
+            r.build('android', target)
+            build.assert_called_once_with([r.GUARD, '--need', '12G', '--tasks', '512',
+                                           '--wait', '60', '--', 'bash', 'tools/android/build.sh'], check=True)
+            self.assertEqual(r.digest(target), r.digest(apk))
+
     def test_status_cannot_promote_an_unverified_receipt(self):
         artifact = self.state / 'abc.ehpk'
         artifact.write_bytes(b'new')
