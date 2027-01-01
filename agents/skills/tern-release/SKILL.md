@@ -1,6 +1,6 @@
 ---
 name: tern-release
-description: Use for personal Tern delivery, обнови Тёрн / залей в прод, Tern reload or activation, stale Carly calls, Tern APK on POCO, Even G2B plugins, Dashboard Widget or Beta releases in AGY or OMP.
+description: Use for personal Tern delivery, обнови Тёрн / залей в прод, Tern reload or activation, stale Carly calls, Tern APK on POCO, Even G2B plugins, G2 Replay, new HUD, gesture or Carly features affecting glasses, Dashboard Widget or Beta releases in AGY or OMP.
 ---
 
 ## HARD GATE
@@ -25,6 +25,10 @@ Before delivery run affected native checks under the resource guard. Use `$HOME/
 ## Current state
 
 2027-01-01: Beta channel, one Active tester. The private release receipt is `$HOME/dev/qol/workflow/tern/target/tern-release/release.json`. Check SHA, each artifact hash and target status. Missing targets are outside this release, not verified. Collector and Netcup relay are external; the release checks their health, it does not deploy arbitrary server scripts.
+
+## G2 Replay when changing glasses behavior
+
+Before changing a HUD screen, gesture, notification or Carly interaction on G2, read the **G2 Replay** section in `$HOME/storage/projects/workflow/README.md`. Include recorder, offline player and redacted sharing in the impact check. Verify the affected path with a representative episode (before/after when available). Report fixture playback separately from physical capture. Never execute actions from a replay or send a private clip as a demo.
 
 ## Linux activation: identify the owner before recommending a restart
 
