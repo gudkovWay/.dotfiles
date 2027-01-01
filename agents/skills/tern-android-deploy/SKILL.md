@@ -9,6 +9,10 @@ description: >-
 
 # Tern Android APK · Safe Build, Update & Pairing
 
+For personal Tern prod releases (including Even G2B), use the shared
+`$HOME/.agents/skills/tern-release/SKILL.md` route. This file supplies APK
+invariants, not a second delivery path. Never use QR preview to finish a release.
+
 Prevents accidental app-data wipes (`so.stencil.tern` host keys, pairing state,
 and Accessibility/overlay permissions) when building and updating Tern on
 Android / HyperOS over USB or Wi-Fi ADB.
