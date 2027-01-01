@@ -1447,6 +1447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-verify", action="store_true", help="Skip [ship].verify commands (explicit override)")
     p.add_argument("--no-squash", action="store_true", help="Skip Stage 2 automatic history-hygiene squash on bloat")
     p.add_argument("--no-deploy", action="store_true", help="Skip Stage 4 live deploy hook")
+    p.add_argument("--prod", action="store_true", help="Tern only: deliver affected desktop, Android and Even Beta targets")
     p.add_argument(
         "--allow-contract-change",
         action="store_true",
@@ -1497,6 +1498,22 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         default_branch = resolve_default_branch(primary, manifest, args.target)
+        prod_deploy = None
+        if args.prod:
+            if (primary.resolve() != (Path.home() / "dev/qol/workflow/tern").resolve()
+                    or default_branch != "main" or args.no_deploy or args.local_only or args.no_verify):
+                raise GuardRefused("--prod requires the personal Tern main checkout, verify, push and deploy")
+            # Use the host-owned release driver, not a script chosen by the feature branch.
+            driver = Path(__file__).resolve().with_name("tern_release.py")
+            if not driver.is_file():
+                raise GuardRefused("Tern production driver missing")
+            cmd = f'python3 "{driver}"'
+            prod_deploy = {
+                "install": [cmd],
+                "activation_check": [cmd + " --status"],
+                "activation_hint": "Inspect target/tern-release/release.json; resume: wt ship -- --prod --deploy-only",
+                "rollback_hint": "Preserve pairing; restore the prior compatible build from target/tern-release",
+            }
         branch = current_branch(worktree)
         if not branch:
             raise ShipError(f"HEAD is detached in {worktree}; checkout a branch first")
@@ -1510,6 +1527,8 @@ def main(argv: list[str] | None = None) -> int:
             if dirty_p:
                 raise ShipError(f"Primary checkout is dirty ({len(dirty_p)} entries); commit or clean first")
             sha = git(primary, "rev-parse", "HEAD")
+            if prod_deploy:
+                manifest = {**manifest, "deploy": prod_deploy}
             deploy_res = run_deploy_stage(primary, manifest, sha, sha, dry_run=args.dry_run)
             out = {
                 "mode": "deploy-only",
@@ -1950,6 +1969,8 @@ def main(argv: list[str] | None = None) -> int:
             deploy_info: dict[str, Any] = {"status": "skipped", "reason": "--no-deploy"}
         else:
             landed_sha = integrate_info.get("landed_sha", tip_sha)
+            if prod_deploy:
+                manifest = {**manifest, "deploy": prod_deploy}
             deploy_info = run_deploy_stage(
                 primary,
                 manifest,

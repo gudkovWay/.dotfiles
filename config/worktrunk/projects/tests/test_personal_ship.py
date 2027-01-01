@@ -70,6 +70,23 @@ class PersonalShipTests(unittest.TestCase):
             "WT_DEPLOY_DIR": str(self.fake_home / ".config" / "worktrunk" / "deploy"),
         }
 
+    def test_prod_resolves_host_driver_for_both_install_and_activation(self) -> None:
+        repo = self.fake_home / "dev/qol/workflow/tern"
+        init_repo(repo)
+        result = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo), "--deploy-only", "--prod", "--dry-run", "--json"], env=self.base_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        steps = json.loads(result.stdout)["deploy"]["steps"]
+        self.assertEqual([s["phase"] for s in steps], ["install", "activation_check"])
+        self.assertTrue(all("tern_release.py" in s["cmd"] for s in steps))
+        self.assertTrue(steps[1]["cmd"].endswith("--status"))
+
+    def test_prod_cannot_redirect_unrelated_repositories(self) -> None:
+        repo = self.qol_root / "demo"
+        init_repo(repo)
+        res = run_cmd([sys.executable, str(SCRIPT), "--cwd", str(repo), "--deploy-only", "--prod", "--dry-run"], env=self.base_env)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("--prod requires", res.stderr)
+
     def test_layer1_missing_registry_fails_closed(self) -> None:
         repo = self.qol_root / "demo"
         init_repo(repo)
