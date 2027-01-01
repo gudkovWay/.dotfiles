@@ -18,7 +18,7 @@ class SkillAssetTests(unittest.TestCase):
 
     def test_tern_workspace_points_to_tern_fork_canvas_skill(self):
         text = (ROOT / 'agents/skills/tern-workspace/SKILL.md').read_text(encoding='utf-8')
-        self.assertIn('/home/q/dev/qol/workflow/tern/tools/tern-canvas/SKILL.md', text)
+        self.assertIn('$HOME/dev/qol/workflow/tern/tools/tern-canvas/SKILL.md', text)
 
     def test_testing_policy_carries_migrated_browser_and_logic_guards(self):
         text = (ROOT / 'omp/rules/testing-policy.md').read_text(encoding='utf-8')

@@ -46,7 +46,7 @@ Escalate from cheapest (`$0` local/API) to paid/browser silently without asking 
 1. `scout fetch <url> --json` runs HTTP + local `trafilatura` (`$0`).
 2. If extracted content is a thin `<600ch` JS SPA shell:
    - Non-work profile: automatic fallback to Exa `/contents` (`$0.001`).
-   - Still thin or `work` profile needing JS rendering: re-run with `--js`, which launches headless Chromium inside `/home/q/.config/worktrunk/projects/guarded-run --need 2G --tasks 512 --wait 60`.
+   - Still thin or `work` profile needing JS rendering: re-run with `--js`, which launches headless Chromium inside `$HOME/.config/worktrunk/projects/guarded-run --need 2G --tasks 512 --wait 60`.
 3. **Anchored docs (`.../docs#section`):** verify the returned chunk actually contains the target anchor block (not a page-wide summary). For long docs, continue reading from local SQLite via `scout fetch <url> --cursor <next_cursor> --json` (`0ms`, `$0`) instead of re-fetching.
 
 ## WAF, CAPTCHA & Fail-Closed Gates

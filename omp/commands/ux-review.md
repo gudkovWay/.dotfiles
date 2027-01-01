@@ -2,7 +2,7 @@
 description: Read-only UX review via ui-craft (L0 source greps, hostile fixtures, DS-Strict filter, Dual-Track output, Blind Critic).
 ---
 
-Load `skill://ui-craft` and `references/ux-review.md` (`/home/q/.agents/skills/ui-craft/references/ux-review.md`) and run a strictly read-only UX review (`stage: review`, `authority: false`) for:
+Load `skill://ui-craft` and `references/ux-review.md` (`$HOME/.agents/skills/ui-craft/references/ux-review.md`) and run a strictly read-only UX review (`stage: review`, `authority: false`) for:
 
 $@
 
