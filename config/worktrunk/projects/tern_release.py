@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from zipfile import ZipFile
 
@@ -26,6 +27,10 @@ PKG = 'so.stencil.tern'
 APP = PKG + '.g2'
 CONFIG = HOME / '.config/tern-release.json'
 SECRET = HOME / '.secrets'
+COLLECTOR = HOME / '.local/bin/tern-g2-widget-push'
+WIDGET = Path(__file__).resolve().with_name('tern_widget.py')
+DELIVERY = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / 'tern-widget-delivery.json'
+LEGACY_COLLECTOR = '1b20f92708996881aa221f185b878311b29a3786056b50ca8c4b4d1b5d967a28'
 
 
 def run(*args, cwd=ROOT, data=None, env=None):
@@ -144,7 +149,40 @@ def check_relay():
         raise RuntimeError('collector timer inactive')
     if run('systemctl', '--user', 'show', '--value', '-p', 'Result', 'tern-g2-widget-push.service') != 'success':
         raise RuntimeError('last collector delivery failed')
-    return digest(HOME / '.local/bin/tern-g2-widget-push')
+    return digest(COLLECTOR)
+
+
+def collector_delivery(expected):
+    try:
+        data = json.loads(DELIVERY.read_text())
+        if data['sha256'] == expected and 0 <= time.time() - data['accepted'] < 180:
+            return 'relay accepted current collector'
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return 'pending: fresh collector delivery'
+
+
+def collector_status(state, allow_install):
+    """Migrate only after all running host images speak the new snapshot protocol."""
+    current, wanted = digest(COLLECTOR), digest(WIDGET)
+    if current == wanted:
+        return 'installed'
+    if not allow_install:
+        return 'pending: matching desktop activation'
+    if current not in (LEGACY_COLLECTOR, state.get('installed_collector')):
+        raise RuntimeError('widget collector changed outside release; refusing replacement')
+    with tempfile.NamedTemporaryFile(dir=COLLECTOR.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        shutil.copyfile(WIDGET, staged)
+        staged.chmod(0o700)
+        if digest(staged) != wanted or digest(COLLECTOR) != current:
+            raise RuntimeError('collector changed during staging')
+        staged.replace(COLLECTOR)
+    finally:
+        staged.unlink(missing_ok=True)
+    state['installed_collector'] = wanted
+    return 'installed'
 
 
 def adb_device():
@@ -281,6 +319,10 @@ def release(sha, previous, status_only):
         paths = run('git', 'diff', '--name-only', '-z', base, sha).split('\0') if base and base != sha else []
         selected = targets(filter(None, paths)) if paths else {'desktop', 'android', 'even'}
         carried = {k for k, v in state.get('status', {}).items() if v.startswith('pending:')} - selected
+        if ('desktop' not in selected and 'desktop' in state.get('sources', {})
+                and any(state.get('health', {}).get(key, '').startswith('pending:')
+                        for key in ('collector', 'collector_delivery'))):
+            carried.add('desktop')
         # An Even-only resume still needs its verified Android prerequisite,
         # including after an intervening unrelated release.
         android = state.get('android_baseline')
@@ -291,9 +333,11 @@ def release(sha, previous, status_only):
         sources.update({k: sha for k in selected})
         hashes = {k: state['artifacts'][k] for k in carried if k in state.get('artifacts', {})}
         state = {'sha': sha, 'base': base, 'version': version, 'sources': sources, 'android_baseline': android,
+                 'installed_collector': state.get('installed_collector'),
                  'status': {k: 'pending: build' for k in sorted(sources)}, 'artifacts': hashes}
         save(receipt, state)
     stages = state['status']
+    health = state['health'] = {}
     artifacts = state['artifacts']
     extensions = {'desktop': '.bin', 'android': '.apk', 'even': '.ehpk'}
     paths = {k: STATE / (state['sources'][k] + extensions[k]) for k in stages}
@@ -302,6 +346,8 @@ def release(sha, previous, status_only):
         check_testers()
         state['collector_sha256'] = check_relay()
         state['relay'] = 'HTTPS Widget schema verified'
+        health['widget_schema'] = 'verified'
+        health['collector_delivery'] = 'last service succeeded'
         save(receipt, state)
     for k in stages:
         if not paths[k].exists() or artifacts.get(k) != digest(paths[k]):
@@ -322,6 +368,13 @@ def release(sha, previous, status_only):
         if not BIN.exists() or digest(BIN) != artifacts['desktop']:
             raise RuntimeError('desktop install mismatch')
         stages['desktop'] = 'active' if desktop_active() else 'pending: activate Tern and remote service'
+        if tuple(map(int, version.split('.'))) >= (0, 1, 9):
+            health['collector'] = collector_status(state, not status_only and stages['desktop'] == 'active')
+            health['collector_delivery'] = 'pending: matching collector'
+            if health['collector'] == 'installed':
+                state['collector_sha256'] = digest(COLLECTOR)
+                state['installed_collector'] = state['collector_sha256']
+                health['collector_delivery'] = collector_delivery(state['collector_sha256'])
         save(receipt, state)
     device = adb_device() if stages.keys() & {'android', 'even'} else None
     if 'android' in stages:
@@ -348,15 +401,19 @@ def release(sha, previous, status_only):
                 raise RuntimeError('expected Beta not published; resume with --prod --deploy-only')
             stages['even'] = 'pending: Update / Open Tern in Even App'
             if device:
-                stages['even'] = plugin_status(device, version, not status_only and stages.get('android') == 'running')
+                stages['even'] = plugin_status(device, version, not status_only and stages.get('android') == 'running', health)
         save(receipt, state)
     print(json.dumps(state, ensure_ascii=False))
     if 'android' in stages and stages['android'] not in ('running', 'pending: open Tern on POCO'):
         return 4
-    return 3 if status_only and any(v.startswith('pending:') for v in stages.values()) else 0
+    pending = any(str(v).startswith('pending:') for v in (*stages.values(), *health.values()))
+    return 3 if status_only and pending else 0
 
 
-def plugin_status(device, version, restore):
+def plugin_status(device, version, restore, health=None):
+    if health is None:
+        health = {}
+    health.update(plugin_render='unverified', phone_relay='unverified')
     pending = 'pending: Update / Open Tern in Even App'
     pid = run(*device, 'shell', 'pidof ' + PKG + ' || true')
     if not pid.isdigit():
@@ -364,14 +421,19 @@ def plugin_status(device, version, restore):
     rows = run(*device, 'logcat', '-d', '-v', 'epoch', '--pid', pid, '-s', 'TernRelease:I')
     now = int(run(*device, 'shell', 'date +%s'))
     for line in reversed(rows.splitlines()):
-        match = re.match(r'^\s*(\d+\.\d+)\s+.*TernRelease\s*:\s*g2=(\S+) protocol=1 ready relay=(ok|missing|waiting)$', line)
+        match = re.match(r'^\s*(\d+\.\d+)\s+.*TernRelease\s*:\s*g2=(\S+) protocol=1 ready (?:rendered=(\d+) )?relay=(ok|missing|waiting)$', line)
         if not match:
             continue
         if not 0 <= now - float(match[1]) < 15 or match[2] != version:
             return pending
-        if match[3] == 'ok':
+        health['phone_relay'] = match[4]
+        rendered = int(match[3] or 0)
+        if tuple(map(int, version.split('.'))) >= (0, 1, 9) and not rendered:
+            return 'pending: rendered revision not acknowledged'
+        health['plugin_render'] = rendered or 'legacy acknowledgement'
+        if match[4] == 'ok':
             return 'active'
-        if match[3] == 'missing' and restore:
+        if match[4] == 'missing' and restore:
             # Only on authenticated, recently acknowledged frames on the pinned
             # device with the exact installed APK. Never put credentials in argv.
             path = '/sdcard/Android/data/so.stencil.tern/files/g2-widget-relay.json'

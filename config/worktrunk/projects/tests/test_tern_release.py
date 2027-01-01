@@ -67,7 +67,8 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(r, 'plugin_status', return_value='active') as plugin, patch.object(r, 'build') as build:
             self.assertEqual(r.release('def', 'abc', False), 0)
             install.assert_called_once_with(['adb'], apk, False)
-            plugin.assert_called_once_with(['adb'], '0.1.6', True)
+            plugin.assert_called_once_with(['adb'], '0.1.6', True, {
+                'widget_schema': 'verified', 'collector_delivery': 'last service succeeded'})
             build.assert_not_called()
 
     def test_scope(self):
@@ -105,6 +106,55 @@ class ReleaseTests(unittest.TestCase):
                                            (99, '0.1.6', 'waiting', False), (75, '0.1.6', 'ok', False)]:
             with patch.object(r, 'run', side_effect=['42', f'{ts}.0 42 I TernRelease: g2={version} protocol=1 ready relay={relay}', '100']):
                 self.assertEqual(r.plugin_status(['adb'], '0.1.6', False) == 'active', active)
+
+    def test_pending_collector_delivery_survives_an_unrelated_revision(self):
+        binary = self.state / 'abc.bin'
+        binary.write_bytes(b'desktop')
+        r.save(self.state / 'app.json', {'version': '0.1.9'})
+        r.save(self.state / 'release.json', {
+            'sha': 'abc', 'sources': {'desktop': 'abc'}, 'artifacts': {'desktop': r.digest(binary)},
+            'status': {'desktop': 'active'}, 'health': {'collector_delivery': 'pending: fresh collector delivery'}})
+        delivery = self.state / 'delivery.json'
+        with (patch.object(r, 'run', return_value='docs/note.md'), patch.object(r, 'BIN', binary),
+              patch.object(r, 'desktop_active', return_value=True), patch.object(r, 'COLLECTOR', r.WIDGET),
+              patch.object(r, 'DELIVERY', delivery)):
+            self.assertEqual(r.release('def', 'abc', False), 0)
+            self.assertEqual(r.release('def', 'abc', True), 3)
+            r.save(delivery, {'sha256': r.digest(r.WIDGET), 'accepted': r.time.time()})
+            self.assertEqual(r.release('def', 'abc', True), 0)
+
+    def test_collector_delivery_requires_fresh_matching_bytes(self):
+        path = self.state / 'delivery.json'
+        with patch.object(r, 'DELIVERY', path), patch.object(r.time, 'time', return_value=200):
+            self.assertTrue(r.collector_delivery('abc').startswith('pending:'))
+            for build, timestamp in [('old', 199), ('abc', 201), ('abc', 10)]:
+                r.save(path, {'sha256': build, 'accepted': timestamp})
+                self.assertTrue(r.collector_delivery('abc').startswith('pending:'))
+            r.save(path, {'sha256': 'abc', 'accepted': 199})
+            self.assertEqual(r.collector_delivery('abc'), 'relay accepted current collector')
+
+    def test_render_and_relay_are_independent_observations(self):
+        for rev, relay, active in [(0, 'ok', False), (3, 'waiting', False), (7, 'ok', True)]:
+            evidence = {}
+            row = f'99.0 42 I TernRelease: g2=0.1.9 protocol=1 ready rendered={rev} relay={relay}'
+            with patch.object(r, 'run', side_effect=['42', row, '100']):
+                self.assertEqual(r.plugin_status(['adb'], '0.1.9', False, evidence) == 'active', active)
+            self.assertEqual(evidence['phone_relay'], relay)
+            self.assertEqual(evidence['plugin_render'], rev or 'unverified')
+
+    def test_collector_replacement_requires_activation_and_known_bytes(self):
+        collector = self.state / 'collector'
+        collector.write_bytes(b'original')
+        state = {'installed_collector': r.digest(collector)}
+        with patch.object(r, 'COLLECTOR', collector):
+            self.assertTrue(r.collector_status(state, False).startswith('pending:'))
+            self.assertEqual(collector.read_bytes(), b'original')
+            self.assertEqual(r.collector_status(state, True), 'installed')
+            self.assertEqual(r.digest(collector), r.digest(r.WIDGET))
+            collector.write_bytes(b'owner change')
+            with self.assertRaisesRegex(RuntimeError, 'outside release'):
+                r.collector_status(state, True)
+            self.assertEqual(collector.read_bytes(), b'owner change')
 
     def test_signer_mismatch_stops_before_install(self):
         old = self.state / 'previous'
