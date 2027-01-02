@@ -1,0 +1,9 @@
+{
+  "title":"Release candidate",
+  "members":{
+    "coordinator":{"role":"coordinator"}, "monitor":{},
+    "engine":{"workspace":"/work/team/product/engine"}, "integration-checks":{"workspace":"/work/team/product/tests"}, "policy":{},
+    "packager":{}, "desktop-compat":{}, "mobile-compat":{},
+    "archivist":{"killed":true}, "withdrawn":{"killed":true}
+  }
+}

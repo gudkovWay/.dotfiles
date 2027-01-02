@@ -7,6 +7,8 @@ local ui = tern.ui
 local bees = require("./bees")
 local hive = require("./hive_render")
 local mission_ui = require("./mission")
+local events = require("./board_events")
+local topology = require("./topology")
 
 local HOME = tern.getenv("HOME") or ""
 local BRAIN_DIR = HOME ~= "" and (HOME .. "/.gemini/antigravity-cli/brain") or ""
@@ -24,7 +26,7 @@ local REPLAY_STEP_MS = 1100
 local MAX_FILE_BYTES = 4 * 1024 * 1024
 local MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
 local MAX_IMAGE_BYTES = 8 * 1024 * 1024
-local TAIL_SLICE_BYTES = 128 * 1024
+local TAIL_SLICE_BYTES = 512 * 1024
 local TRANSCRIPT_TAIL_BYTES = 48 * 1024
 local MAX_STORED_MESSAGES = 80
 local TX_CACHE_MAX = 256
@@ -513,18 +515,14 @@ local function parse_message_enrich(seq, agent, text, time_str, member_names)
 		clean_text = screenshots[1].caption
 	end
 
-	local lower = clean_text:lower()
-	local is_stall = lower:find("%[stall%]") ~= nil or lower:find("%[blocked%]") ~= nil
-		or lower:find("needs[_%-%s]you") ~= nil
-	local is_done = lower:match("^%s*@[%w_%-%s]+%[done%]") ~= nil
-		or lower:match("^%s*%*?%*?%[done%]") ~= nil
-		or lower:find("%[done%]") ~= nil
-	local is_brief = agent == "coordinator" and #mentions > 0 and not is_done
-		and (#clean_text >= 80 or lower:find("delegat", 1, true) ~= nil or lower:find("[brief]", 1, true) ~= nil)
-	if agent ~= "coordinator" and not is_done and mention_seen.coordinator and clean_text:find("?", 1, true) then
-		is_stall = true
+	local tag, issue, heading, detail, recipient = events.parse(agent, clean_text, member_names)
+	if issue then
+		issue.seq,issue.heading,issue.detail,issue.summary = seq,heading,detail,one_line(heading,64)
 	end
-
+	local is_done = tag=="done"
+	local is_stall = issue~=nil
+	local is_brief = agent=="coordinator" and #mentions>0 and not is_done
+		and (#clean_text>=80 or tag=="brief" or clean_text:lower():find("delegat",1,true)~=nil)
 	local kind = "post"
 	if is_stall then
 		kind = "needs"
@@ -534,16 +532,15 @@ local function parse_message_enrich(seq, agent, text, time_str, member_names)
 		kind = "brief"
 	end
 
-	-- Keep raw text for expanded signals; never repeat routing tags in cards.
-	local summary = clean_text:gsub("^%s*@[%w_%-]+%s*", ""):gsub("^%s*%*?%*?%[[%w_%-]+%]%*?%*?%s*", "")
-	local heading = summary:match("^[^\n]+") or kind
 	return {
 		seq = seq,
 		agent = agent,
 		text = text,
 		clean_text = clean_text,
 		heading = heading,
-		detail = trim(summary:sub(#heading+1)),
+		detail = trim(detail),
+		recipient = recipient,
+		issue = issue,
 		time = time_str,
 		timestamp = parse_timestamp_epoch(time_str),
 		mentions = mentions,
@@ -835,41 +832,9 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		members_by_name[n] = mem
 	end
 
-	-- Detect live attention / needs_you items:
-	-- 1. Any message with kind=="needs" ([stall]/[blocked]) from a live member without a later coordinator reply.
-	-- 2. Or a recent question directed at @coordinator from a non-killed worker without a later coordinator reply.
-	local last_coord_seq = 0
-	for _, msg in ipairs(messages) do
-		if msg.agent == "coordinator" then
-			last_coord_seq = msg.seq
-		end
-	end
-	local attention = nil
-	for i = #messages, 1, -1 do
-		local msg = messages[i]
-		local mem = members_by_name[msg.agent]
-		if msg.seq > last_coord_seq and msg.agent ~= "coordinator" and mem and mem.state ~= "killed" then
-			local mentions_coord = false
-			for _, mt in ipairs(msg.mentions) do
-				if mt == "coordinator" then mentions_coord = true; break end
-			end
-			local asks_q = mentions_coord and not msg.is_done and msg.clean_text:find("?", 1, true) ~= nil
-			if msg.is_stall or asks_q then
-				msg.kind = "needs"
-				mem.is_needs = true
-				if not attention then
-					attention = {
-						seq = msg.seq,
-						agent = msg.agent,
-						summary = one_line(msg.clean_text, 64),
-						heading = msg.heading,
-						detail = msg.detail,
-					}
-				end
-			end
-		end
-	end
-
+	local pending = {}
+	for _,msg in ipairs(messages) do events.advance(pending,msg) end
+	local attention = events.latest(pending,members_by_name)
 	local plan = parse_plan(plan_doc, messages, earlier)
 
 	-- Map each member & message to its thread_id.
@@ -886,7 +851,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	local joint = {}
 	for _, msg in ipairs(messages) do
 		local lead, helper = msg.clean_text:match("@([%w_%-]+)%s*%+%s*@([%w_%-]+)")
-		if lead and agent_thread[lead] and not agent_thread[helper] and not plan.tasks[helper]
+		if lead and lead~="monitor" and helper~="monitor" and agent_thread[lead] and not agent_thread[helper] and not plan.tasks[helper]
 			and members_by_name[helper] and members_by_name[helper].role ~= "coordinator"
 			and (msg.is_brief or msg.clean_text:lower():find("delegat",1,true)) then
 			agent_thread[helper] = agent_thread[lead]
@@ -933,15 +898,21 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		end
 		th.branch = root
 		th.parent = root ~= th.id and parents[th.id] or nil
+		th.parts = topology.parts(th,joint)
 		branches[th.id], titles[th.id] = root, th.title
 		if root == th.id then
 			hues[root] = hue % 6 + 1
 			hue += 1
 		end
 	end
+	local waves=topology.waves(messages,members_by_name,agent_thread)
 	for _, msg in ipairs(messages) do
-		msg.branch = branches[msg.thread_id]
-		msg.task_title, msg.hue = titles[msg.thread_id], hues[msg.branch]
+		local wave=waves[msg.agent] or (msg.agent=="coordinator" and waves[msg.recipient])
+		msg.branch = wave and wave.id or branches[msg.thread_id]
+		if not msg.branch and (earlier[msg.agent] or (not agent_thread[msg.agent] and msg.is_done and msg.agent~="coordinator")) then
+			msg.branch="history"
+		end
+		msg.task_title, msg.hue = wave and wave.title or titles[msg.thread_id], hues[msg.branch]
 	end
 
 	-- Fallback activity strings when transcript is unavailable.
@@ -984,7 +955,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		title = plan.goal_title
 	end
 	if title == "" then
-		title = "Swarm " .. conv_id:sub(1, 8)
+		title = "Swarm"
 	end
 
 	local sort_time = last_post_time ~= "" and last_post_time or created_at:gsub("T", " "):gsub("Z$", "")
@@ -1025,12 +996,13 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 
 	local data = {
 		id = conv_id,
-		short_id = conv_id:sub(1, 8),
-		board_id = tostring(swarm_meta.swarm_id or conv_id):sub(1,8),
+		number = tostring(swarm_meta.swarm_id or conv_id):match("^%d+$") or title:match("^#(%d+)%s"),
+		board_id = previous and previous.data.board_id,
 		is_full = true,
 		etag = etag,
 		title = title,
-		cwd = str_field(swarm_meta.cwd or members_doc.cwd),
+		cwd = str_field(swarm_meta.cwd or members_doc.cwd or topology.cwd(raw_members,messages)),
+		waves = waves,
 		git_branch = str_field(swarm_meta.git_branch or members_doc.git_branch),
 		created_at = created_at,
 		last_post_time = last_post_time,
@@ -1072,65 +1044,20 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	return data
 end
 
--- Fast reverse-scan of the tail of board.jsonl for lightweight candidate swarms
--- (extracts true head, last_post_time, and unresolved attention without full parse).
-local function peek_board_tail(board_raw, members_by_name)
-	if type(board_raw) ~= "string" or board_raw == "" then
-		return 0, "", nil
+-- Fold only the small picker tail, in the same order as full Live and Replay.
+local function peek_board_tail(raw, members)
+	local pending,head,time = {},0,""
+	for line in raw:sub(-32768):gmatch("[^\r\n]+") do
+		if line:sub(1,1)~="{" then continue end
+		local item = safe_json(line)
+		if not item or not tonumber(item.seq) then continue end
+		head,time = tonumber(item.seq),tostring(item.time or "")
+		local agent = tostring(item.agent or "")
+		local tag,issue,heading = events.parse(agent,tostring(item.text or ""),members)
+		if issue then issue.seq,issue.summary = head,one_line(heading,64) end
+		events.advance(pending,{agent=agent,issue=issue,is_done=tag=="done"})
 	end
-	local slice = board_raw
-	if #slice > 32768 then
-		slice = slice:sub(-32768)
-		local nl = slice:find("\n", 1, true)
-		if nl then slice = slice:sub(nl + 1) end
-	end
-	local lines = {}
-	for line in slice:gmatch("[^\r\n]+") do
-		if line:sub(1, 1) == "{" then
-			lines[#lines + 1] = line
-		end
-	end
-	if #lines == 0 then
-		return 0, "", nil
-	end
-	local head = 0
-	local last_time = ""
-	local attention = nil
-	for i = #lines, 1, -1 do
-		local item = safe_json(lines[i])
-		if item and item.seq ~= nil then
-			local seq = tonumber(item.seq) or 0
-			local agent = tostring(item.agent or "")
-			local tm = tostring(item.time or "")
-			if head == 0 then
-				head = seq
-				last_time = tm
-			end
-			if agent == "coordinator" then
-				break
-			end
-			local mem = members_by_name[agent]
-			if not attention and mem and mem.state ~= "killed" then
-				local text = tostring(item.text or "")
-				local lower = text:lower()
-				local is_stall = lower:find("%[stall%]") ~= nil or lower:find("%[blocked%]") ~= nil
-					or lower:find("needs[_%-%s]you") ~= nil
-				local is_done = lower:match("^%s*@[%w_%-%s]+%[done%]") ~= nil
-					or lower:match("^%s*%*?%*?%[done%]") ~= nil
-					or lower:find("%[done%]") ~= nil
-				local mentions_coord = text:find("@coordinator", 1, true) ~= nil
-				local asks_q = mentions_coord and not is_done and text:find("?", 1, true) ~= nil
-				if is_stall or asks_q then
-					attention = {
-						seq = seq,
-						agent = agent,
-						summary = one_line(text, 64),
-					}
-				end
-			end
-		end
-	end
-	return head, last_time, attention
+	return head,time,events.latest(pending,members)
 end
 
 -- Lightweight metadata-only parse (swarm.json + members.json, plus tail peek when candidate)
@@ -1211,7 +1138,7 @@ local function parse_and_cache_light(conv_id, swarm_meta, members_raw, board_pee
 	end
 
 	local title = trim(tostring(members_doc.title or ""))
-	if title == "" then title = "Swarm " .. conv_id:sub(1, 8) end
+	if title == "" then title = "Swarm" end
 	local sort_time = last_post_time ~= "" and last_post_time or created_at:gsub("T", " "):gsub("Z$", "")
 	local created_ts = parse_timestamp_epoch(created_at) or 0
 	local last_post_ts = parse_timestamp_epoch(last_post_time) or 0
@@ -1219,8 +1146,7 @@ local function parse_and_cache_light(conv_id, swarm_meta, members_raw, board_pee
 
 	local data = {
 		id = conv_id,
-		short_id = conv_id:sub(1, 8),
-		board_id = tostring(swarm_meta.swarm_id or conv_id):sub(1,8),
+		number = tostring(swarm_meta.swarm_id or conv_id):match("^%d+$") or title:match("^#(%d+)%s"),
 		is_full = false,
 		etag = conv_id .. ":light:" .. tostring(head) .. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed) .. ":" .. tostring(needs_you_count),
 		title = title,
@@ -1567,7 +1493,7 @@ local function build_widget_card(now_s)
 	local time_label = short_time(sw.last_post_time)
 	rows[#rows + 1] = {
 		id = "ctrl",
-		label = "Alt+S · " .. (time_label ~= "" and time_label or sw.short_id),
+		label = "Alt+S · " .. (time_label ~= "" and time_label or "#"..sw.board_id),
 		text = "",
 		tone = "muted",
 		actions = {
@@ -1796,6 +1722,29 @@ local function refresh_swarms(force_discovery)
 		end
 	end
 
+	-- Activity reorders the picker, not the short board numbers. Reserve
+	-- real numeric IDs before numbering UUID boards in creation order.
+	if any_changed or need_discovery then
+		local ordered,used={},{}
+		for _,sw in ipairs(list) do
+			if sw.number then
+				sw.board_id=sw.number
+				used[sw.number]=true
+			else
+				table.insert(ordered,sw)
+			end
+		end
+		table.sort(ordered,function(a,b)
+			if a.created_at==b.created_at then return a.id<b.id end
+			return a.created_at<b.created_at
+		end)
+		local n=1
+		for _,sw in ipairs(ordered) do
+			while used[tostring(n)] do n+=1 end
+			sw.board_id=tostring(n)
+			n+=1
+		end
+	end
 	state.swarms = list
 	state.by_id = by_id
 	state.initialized = true
@@ -1978,6 +1927,7 @@ local function build_hive_model(bstate, sw, seq)
 	local mentions = bstate.graph_mode == "mentions"
 	local arrived, done, blocked = table.clone(sw.earlier), table.clone(sw.earlier), {}
 	local active_msg, attention, rescue, retest, verified
+	local pending,assigned = {},{}
 	local post_count = 0
 	local mention_counts = {}
 	local mention_edges_map = {}
@@ -1991,19 +1941,17 @@ local function build_hive_model(bstate, sw, seq)
 			-- and subsequent evidence from the two people on that assignment.
 			local body = msg.clean_text:lower()
 			if msg.agent == "coordinator" then
-				if attention and (body:find("repair") or body:find("fix") or body:find("помо") or body:find("исправ")) then
+				if attention and not attention.ping and (body:find("repair") or body:find("fix") or body:find("помо") or body:find("исправ")) then
 					for _, name in ipairs(msg.mentions) do
 						if name ~= attention.agent and sw.members_by_name[name] then
 							rescue = { target = attention.agent, helper = name, step = 1, message = msg }
+							assigned[name]=true
 							break
 						end
 					end
 				end
-				attention = nil
-				table.clear(blocked)
 			elseif msg.is_stall then
-				attention, rescue, retest, verified = msg, nil, nil, nil
-				blocked[msg.agent] = true
+				rescue, retest, verified = nil, nil, nil
 			elseif rescue then
 				if msg.agent == rescue.helper then
 					if msg.is_done then
@@ -2023,6 +1971,8 @@ local function build_hive_model(bstate, sw, seq)
 					end
 				end
 			end
+			events.advance(pending,msg)
+			attention=events.latest(pending)
 			if msg.is_done then
 				done[msg.agent] = msg.seq
 				if msg.agent==retest then
@@ -2052,8 +2002,10 @@ local function build_hive_model(bstate, sw, seq)
 	end
 
 	if live then attention = sw.attention end
+	for name in pairs(pending) do
+		if not live or sw.members_by_name[name].is_needs then blocked[name]=true end
+	end
 	local function needs(m)
-		if live then return m.is_needs end
 		return blocked[m.name] == true
 	end
 	local function member_art_at(m)
@@ -2063,7 +2015,7 @@ local function build_hive_model(bstate, sw, seq)
 		return done[m.name] and "parked" or "working"
 	end
 
-	local cells, assigned, workers, branches, by_branch = {}, {}, {}, {}, {}
+	local cells, workers, branches, by_branch = {}, {}, {}, {}
 	local function add_cell(id, title, names, finished, total, first, kind, th)
 		local visible, working, warn, fresh, stopped = {}, false, false, false, false
 		for _, name in ipairs(names) do
@@ -2071,17 +2023,14 @@ local function build_hive_model(bstate, sw, seq)
 			local art = member_art_at(m)
 			local active = not done[name] and art == "working"
 			if active then working = true end
-			if done[name] == seq then fresh = true end
+			if done[name]==seq and (not live or bstate.returning==sw.etag) then fresh=true end
 			if live and not done[name] and (m.state == "killed" or m.state == "stopped") then stopped = true end
 			if needs(m) then warn = true end
-			if #visible < 2 then
-				visible[#visible + 1] = {
-					name = name, art_state = art, is_needs = needs(m),
-					active = active, delivered = done[name] ~= nil,
-					file = active and (sw.plan.tasks[name] or ""):match("([%w_%-]+%.[%a][%w]+)") or nil,
-					label = "@" .. truncate(name, #names > 1 and 9 or 14),
-				}
-			end
+			visible[#visible + 1] = {
+				name = name, art_state = art, is_needs = needs(m),
+				active = active, delivered = done[name] ~= nil,
+				label = "@" .. name,
+			}
 		end
 		local sub = string.format("%d/%d", finished, total)
 		if kind == "retired" then
@@ -2097,93 +2046,68 @@ local function build_hive_model(bstate, sw, seq)
 		else
 			kind, sub = "idle", sub .. " waiting"
 		end
-		local branch = th and by_branch[th.branch]
+		local branch = th and (th.history or by_branch[th.branch])
 		local repair = rescue and table.find(names, rescue.target) and rescue or nil
 		if repair then repair.branch = branch and branch.title or title end
 		local focus = bstate.cell_focus == id or (bstate.agent_filter and table.find(names, bstate.agent_filter))
 		local selected = focus or bstate.thread_filter == id or (branch and bstate.branch_filter == branch.id)
 		cells[#cells + 1] = {
-			id = id, title = title, short = truncate(title, 14), sub = sub, kind = kind, fresh = fresh and kind == "done",
+			id = id, title = title, short = topology.short(title), sub = sub, kind = kind, fresh = fresh and kind == "done",
+			worker = th and th.worker, history = th and th.history and th.history.id,
 			prog = total > 0 and finished / total or 0, repair = repair,
 			selected = selected, focus = focus, parent = th and th.parent, hue = branch and branch.hue or 4,
-			bees = visible, overflow = #names - #visible,
-			building = first == seq and kind == "active" and not repair,
+			bees = visible,
+			building = first==seq and kind=="active" and not repair and not live,
 		}
 	end
 
-	local total, finished, started = sw.plan.task_total, 0, 0
+	local total, finished, started, planned = sw.plan.task_total, 0, 0, 0
 	for _, th in ipairs(sw.plan.threads) do
 		if th.id == th.branch then
-			local branch = { id = th.id, title = th.title, done = 0, total = 0, hue = #branches % 6 + 1 }
+			local branch = { id = th.id, title = topology.short(th.title), done = 0, total = 0, hue = #branches % 6 + 1 }
 			by_branch[th.id] = branch
 			table.insert(branches, branch)
 		end
 	end
 	for _, th in ipairs(sw.plan.threads) do
-		local names, first, count = {}, nil, 0
-		for _, name in ipairs(th.tasks) do
-			local m = sw.members_by_name[name]
-			assigned[name] = true
-			if done[name] then count = count + 1 end
-			if arrived[name] then first = math.min(first or seq, arrived[name]) end
-			if m and m.role ~= "coordinator" and (live or arrived[name]) then
-				names[#names + 1] = name
-			end
-			local helper = sw.joint[name]
-			if helper and helper.seq<=seq then
-				assigned[helper.name] = true
-				names[#names+1] = helper.name
-			end
-		end
-		if live then count = th.done end
-		finished += count
 		local branch = by_branch[th.branch]
-		if branch then
-			branch.total += th.total
-			branch.done += count
-		end
-		if first or (live and (#names > 0 or count > 0 or #th.tasks == 0)) then
-			started += 1
-			add_cell(th.id, th.title, names, count, th.total, first, nil, th)
-		end
-	end
-
-	local unassigned, retired = {}, {}
-	for _, m in ipairs(sw.members) do
-		if m.role ~= "coordinator" and (live or arrived[m.name]) then
-			workers[#workers + 1] = m
-			if not assigned[m.name] and not (rescue and rescue.helper == m.name) then
-				local group = live and m.state == "killed" and retired or unassigned
-				group[#group + 1] = m.name
+		for _,part in ipairs(th.parts or {th}) do
+			planned+=1
+			local names,first,count={},nil,0
+			for _,name in ipairs(part.tasks) do
+				assigned[name]=true
+				if done[name] then count+=1 end
+				if arrived[name] then first=math.min(first or seq,arrived[name]) end
+				local mem=sw.members_by_name[name]
+				if mem and mem.role~="coordinator" and (live or arrived[name]) then
+					table.insert(names,name)
+				end
+				local helper=sw.joint[name]
+				if helper and helper.seq<=seq then
+					assigned[helper.name]=true
+					table.insert(names,helper.name)
+				end
+			end
+			if live and th.status=="done" then count=part.total end
+			finished+=count
+			if branch then
+				branch.total+=part.total
+				branch.done+=count
+			end
+			if first or (live and (#names>0 or count>0 or #part.tasks==0)) then
+				started+=1
+				add_cell(part.id,part.title,names,count,part.total,first,nil,part)
 			end
 		end
 	end
-	if #unassigned > 0 then
-		if total == 0 then
-			table.sort(unassigned)
-			for _, name in ipairs(unassigned) do
-				local count = done[name] and 1 or 0
-				add_cell("_worker:" .. name, name, {name}, count, 1, arrived[name])
-				finished += count
-			end
-			total = #unassigned
-		else
-			local count = 0
-			for _, name in ipairs(unassigned) do
-				if done[name] then count += 1 end
-			end
-			if count < #unassigned then add_cell("_active", "Workers", unassigned, count, #unassigned) end
-		end
+	for _,m in ipairs(sw.members) do
+		if m.role~="coordinator" and (live or arrived[m.name]) then table.insert(workers,m) end
 	end
-	if #retired > 0 then add_cell("_retired", "Retired", retired, 0, 0, nil, "retired") end
-
-	local planned = #sw.plan.threads
-	local complete = total > 0 and finished == total and not attention
-	for _, name in ipairs(unassigned) do
-		if not done[name] then complete = false end
-	end
-	for _, cell in ipairs(cells) do
-		if cell.kind ~= "done" and cell.kind ~= "retired" then complete = false end
+	local extra,delivered=topology.history(sw,workers,assigned,done,arrived,live,branches,add_cell)
+	if total==0 then total,finished=extra,delivered end
+	local complete = total>0 and finished==total and not attention
+	for _,cell in ipairs(cells) do
+		if cell.kind~="done" and cell.kind~="retired" then complete=false end
 	end
 	local phase = 1
 	if attention then
@@ -2261,7 +2185,7 @@ local function build_hive_model(bstate, sw, seq)
 		moving = phase ~= 6 and (not live or sw.working > 0),
 		branches = branches, attention = attention, rescue = rescue, stage = stage,
 		active = active, posts = post_count, media_count = media_count,
-		arrived = arrived, delivered = done, blocked = blocked,
+		arrived = arrived, delivered = done, blocked = blocked, pending = pending,
 		clock = elapsed and string.format("%02d:%02d", math.floor(elapsed / 60), elapsed % 60) or nil,
 		center = center,
 		cells = cells,
@@ -2332,7 +2256,7 @@ end
 
 -- ---------- View Builders ----------
 
-local function build_signals_tab(bstate, cx, sw, seq)
+local function build_signals_tab(bstate, cx, sw, seq, mission)
 	local q = trim(bstate.query or ""):lower()
 	local filtered = {}
 	for _, m in ipairs(sw.messages) do
@@ -2425,7 +2349,9 @@ local function build_signals_tab(bstate, cx, sw, seq)
 				detail = sw.plan.tasks[m.agent] or m.task_title or (#m.mentions>0 and ("@"..table.concat(m.mentions,"  @"))) or ""
 			end
 			local card_cls = "sb-sig-card"
-			if m.kind == "needs" then card_cls ..= " blocker" end
+			if m.issue and mission.blocked[m.issue.agent] and mission.pending[m.issue.agent].seq==m.seq then
+				card_cls ..= " blocker"
+			end
 			if m.seq == seq then card_cls ..= " replay-head" end
 			if bstate.jump_seq == m.seq then card_cls ..= " focused-jump" end
 			local tag = m.agent == "coordinator" and "queen" or "tone"..(m.hue or 4)
@@ -2487,12 +2413,10 @@ local function build_signals_tab(bstate, cx, sw, seq)
 			if expanded then
 				table.insert(foot_nodes, btn("Replay #"..m.seq, "jump:"..m.seq, "xs"))
 				if m.thread_id then table.insert(foot_nodes,btn("#"..m.thread_id,"thread:"..m.thread_id,"xs")) end
+				for _,cseq in ipairs(m.cites) do
+					table.insert(foot_nodes,btn("#"..cseq,"jump:"..cseq,"xs quiet","Jump replay to #"..cseq))
+				end
 				table.insert(foot_nodes,btn("Fold","msg:"..m.seq,"xs quiet"))
-			end
-			for _, cseq in ipairs(m.cites) do
-				foot_nodes[#foot_nodes + 1] = btn("#" .. tostring(cseq), "jump:" .. tostring(cseq), "xs quiet", "Jump replay to #" .. tostring(cseq))
-			end
-			if #foot_nodes > 0 then
 				card_children[#card_children + 1] = ui.el("div", { class = "sb-sig-foot" }, foot_nodes)
 			end
 
@@ -2768,6 +2692,7 @@ local function build_board_picker(bstate, current_id, mode, active_list, needs_l
 			rows[#rows + 1] = ui.el("div", {
 				class = cls,
 				key = "pick_" .. s.id,
+				title = s.id,
 				actions = { click = "swarm:select:" .. s.id },
 			}, {
 				ui.el("div", { class = "sb-picker-left" }, {
@@ -2905,7 +2830,7 @@ local function build_board_view(bstate, cx)
 	elseif bstate.tab == "roster" then
 		tab_nodes = build_roster_tab(bstate, cx, sw, mission)
 	else
-		tab_nodes = build_signals_tab(bstate, cx, sw, seq)
+		tab_nodes = build_signals_tab(bstate, cx, sw, seq, mission)
 	end
 	local stage_bee
 	if mission and bstate.tab=="signals" then
@@ -3104,7 +3029,7 @@ local function handle_action(bstate, act, cx)
 		local issue = bstate.hive_cache and bstate.hive_cache.mission.attention
 		if not issue then return false end
 		stop_replay(bstate)
-		bstate.zoom,bstate.fit,bstate.graph_mode = nil,false,"hive"
+		bstate.zoom,bstate.fit,bstate.graph_mode = act=="focus:issue" and 202 or nil,false,"hive"
 		bstate.tab,bstate.agent_filter = "signals",issue.agent
 		bstate.thread_filter,bstate.branch_filter,bstate.cell_focus = nil,nil,nil
 		bstate.query,bstate.kind_filter = "","all"
@@ -3156,7 +3081,7 @@ local function handle_action(bstate, act, cx)
 		bstate.reel_compare = not bstate.reel_compare
 		return true
 	elseif act == "filter:clear" then
-		if bstate.branch_filter then bstate.fit=false end
+		bstate.zoom,bstate.fit=nil,false
 		bstate.cell_focus,bstate.branch_filter = nil,nil
 		bstate.thread_filter = nil
 		bstate.agent_filter = nil
@@ -3219,6 +3144,7 @@ local function handle_action(bstate, act, cx)
 		return true
 	elseif act:sub(1, 5) == "jump:" then
 		local target_seq = tonumber(act:sub(6))
+		bstate.zoom,bstate.fit = nil,false
 		local sw = resolve_swarm(bstate)
 		if target_seq and sw and sw.head > 0 then
 			stop_replay(bstate)
@@ -3231,6 +3157,7 @@ local function handle_action(bstate, act, cx)
 		return true
 	elseif act == "replay:first" then
 		local sw = resolve_swarm(bstate)
+		bstate.zoom,bstate.fit = nil,false
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
 			bstate.replay_seq = first_post(sw)
@@ -3239,6 +3166,7 @@ local function handle_action(bstate, act, cx)
 		return true
 	elseif act == "replay:prev" then
 		local sw = resolve_swarm(bstate)
+		bstate.zoom,bstate.fit = nil,false
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
 			local cur = effective_replay_seq(bstate, sw)
@@ -3248,6 +3176,7 @@ local function handle_action(bstate, act, cx)
 		return true
 	elseif act == "replay:next" then
 		local sw = resolve_swarm(bstate)
+		bstate.zoom,bstate.fit = nil,false
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
 			local cur = effective_replay_seq(bstate, sw)
@@ -3258,6 +3187,7 @@ local function handle_action(bstate, act, cx)
 	elseif act == "replay:live" then
 		local sw = resolve_swarm(bstate)
 		stop_replay(bstate)
+		bstate.zoom,bstate.fit = nil,false
 		bstate.is_live = true
 		if sw then bstate.replay_seq = sw.head end
 		return true
@@ -3274,6 +3204,7 @@ local function handle_action(bstate, act, cx)
 				bstate.replay_seq = cur
 			end
 			bstate.is_live = false
+			bstate.zoom,bstate.fit = nil,false
 			bstate.playing = true
 			schedule_replay_step(bstate)
 		end

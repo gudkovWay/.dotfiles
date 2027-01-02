@@ -16,7 +16,8 @@ plugins expect "1 agent"
 wait 1700
 key p
 plugins expect "Ⅱ"
-record start Tern-Swarm-Lifecycle-r2 fps 25
+plugins expect "164%"
+record start Tern-Swarm-Lifecycle-r3 fps 25
 wait 36960
 record stop
 plugins expect "✓  Mission complete"

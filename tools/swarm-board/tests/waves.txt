@@ -1,0 +1,48 @@
+# Mount waves/ alone, as in mission.txt. No owner messages or paths.
+size 1800 1080 1
+ready
+plugins fixtures
+wait 300
+plugins run plugin.swarm-board.open
+plugins expect "Exercise liveness and prior deliveries"
+plugins expect "●  Live"
+plugins expect "10 agents"
+plugins expect "1/7 done"
+plugins expect "#1"
+plugins expect "/work/team/product"
+plugins expect "Finished the toolchain review."
+hover ".hv-slot-1.done"
+hover ".hv-slot-5"
+hover ".hv-slot-7.retired"
+hover ".hv-slot-8.done"
+click ".hv-slot-2 .sb-hex-head"
+plugins expect "Showing 2 signals · @integration-checks"
+key 0
+click ".at-5"
+plugins expect "Replay #5"
+plugins expect "0/7 done"
+plugins expect "@desktop-compat needs you"
+hover ".sb-sig-card.blocker"
+move 750 65
+plugins expect "1 needs coordinator"
+plugins expect "100%"
+wait 1600
+shot pair-stall
+click ".sb-focus"
+plugins expect "202%"
+wait 1600
+shot pair-focus
+key 0
+click ".at-7"
+plugins expect "@packager needs you"
+plugins expect "2 needs coordinator"
+key ArrowRight
+plugins expect "@desktop-compat needs you"
+plugins expect "1 needs coordinator"
+key ArrowRight
+plugins expect "Replay #9"
+plugins expect "Finished the toolchain review."
+key l
+plugins expect "●  Live"
+plugins expect "100%"
+plugins expect "1/7 done"

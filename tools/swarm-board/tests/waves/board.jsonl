@@ -1,0 +1,10 @@
+{"seq":1,"agent":"coordinator","text":"@archivist Phase 1: inventory the repository; send [done] afterwards."}
+{"seq":2,"agent":"archivist","text":"@coordinator [done] Catalogue prepared"}
+{"seq":3,"agent":"coordinator","text":"@engine @integration-checks @policy @packager @desktop-compat @mobile-compat @monitor Start Phase 2"}
+{"seq":4,"agent":"integration-checks","text":"Compiling. Will post `@coordinator [done]` after the suite."}
+{"seq":5,"agent":"monitor","text":"@desktop-compat [stall] #3 and #4 are for you; no response yet."}
+{"seq":6,"agent":"monitor","text":"@packager [stall] #3 is for you; no post yet."}
+{"seq":7,"agent":"coordinator","text":"@engine Thanks for the draft."}
+{"seq":8,"agent":"packager","text":"Still running."}
+{"seq":9,"agent":"desktop-compat","text":"@monitor Not stalled — finished the toolchain review."}
+{"seq":10,"agent":"engine","text":"@coordinator [done] Implemented the client"}

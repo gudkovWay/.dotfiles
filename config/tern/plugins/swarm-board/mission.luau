@@ -23,7 +23,7 @@ local function nav(b, cx, sw, m, boards)
 	for i,board in ipairs(boards) do
 		local current = board.id==sw.id
 		table.insert(items, ui.el("button", {class="sb-board-row board-"..i..selected(current), key="board_"..board.id,
-			title=board.title, actions={click="swarm:select:"..board.id}}, {
+			title=board.title.." · "..board.id, actions={click="swarm:select:"..board.id}}, {
 			text("sb-title",board.title), row("sb-board-info",{
 				text("sb-mono", "#"..board.board_id),text(board.tone,"•  "..board.status),
 			}),
@@ -55,11 +55,16 @@ end
 local function topbar(b,sw,m,seq)
 	local status = not m and "Loading…" or b.refreshing and "Syncing…" or not b.is_live and ("Replay #"..seq)
 		or m.attention and "Needs you" or m.phase==6 and "Done" or "Live"
-	local left = {button("quiet sb-boards-btn","Boards", "picker:all", "All boards (b)"),text("sb-slash","/"),text("sb-title",sw.title),text("sb-number","#"..sw.board_id)}
+	local left = {button("quiet sb-boards-btn","Boards", "picker:all", "All boards (b)"),text("sb-slash","/"),text("sb-title",sw.title),
+		ui.el("span",{class="sb-number",text="#"..sw.board_id,title=sw.id})}
 	table.insert(left,1,button("quiet sb-nav-toggle","☰", "navigation", "Boards and task branches"))
 	if b.compact then table.insert(left,1,button("quiet sb-expand","›  Sidebar", "compact", "Show sidebar")) end
 	local right = {}
-	if sw.cwd and sw.cwd~="" then table.insert(right,text("sb-path",sw.cwd)) end
+	if sw.cwd and sw.cwd~="" then
+		local path=sw.cwd:gsub("^/home/[^/]+/","~/")
+		if #path>32 then path="…/"..(path:match("([^/]+/[^/]+)$") or path) end
+		table.insert(right,ui.el("span",{class="sb-path",text=path,title=sw.cwd}))
+	end
 	if sw.git_branch and sw.git_branch~="" then table.insert(right,text("sb-path","⑂  "..sw.git_branch)) end
 	table.insert(right,text("sb-pill "..(not b.is_live and "gold" or m and m.attention and "coral" or "mint"),"●  "..status))
 	table.insert(right,button("quiet sb-refresh","↻", "refresh", "Refresh (r)"))
@@ -169,17 +174,15 @@ local function camera(b,slots,m)
 	for _,s in ipairs(slots) do
 		minq,maxq=math.min(minq,s.q),math.max(maxq,s.q)
 		minv,maxv=math.min(minv,s.v),math.max(maxv,s.v)
-		if s.focus or (not focus and (s.repair or s.sub=="needs you")) then focus=s end
+		if b.zoom and s.focus or (b.playing and (s.repair or s.sub=="needs you")) then focus=s end
 	end
 	local q,v = (minq+maxq)/2, (minv+maxv)/2
 	local fit = math.min(1080/((maxq-minq)*165+210),720/((maxv-minv)*95+200))
-	local scale = 100
-	if fit < 1 then
-		for _,z in ipairs(zooms) do if z<=fit*100 then scale=z end end
-	end
+	local scale = zooms[1]
+	for _,z in ipairs(zooms) do if z<=math.min(1,fit)*100 then scale=z end end
 	if not b.fit and focus then
 		q,v,scale = focus.q,focus.v,202
-	elseif not b.fit and #slots<=4 then
+	elseif b.playing and not b.fit and #slots<=4 then
 		q,v,scale = 0,0,#slots==1 and 164 or #slots==2 and 145 or 125
 	end
 	b.auto_zoom=scale
@@ -192,7 +195,8 @@ end
 local function cell(s,mentions)
 	local act = "thread:"..s.id
 	if s.is_queen then act="filter:clear"
-	elseif s.id=="_active" or s.id=="_retired" then act="tab:roster"
+	elseif s.worker then act="bee:"..s.worker
+	elseif s.history then act="branch:"..s.history
 	elseif mentions or s.id:sub(1,8)=="_worker:" then act="bee:"..s.bees[1].name end
 	local bees = {}
 	for _,bee in ipairs(s.bees) do

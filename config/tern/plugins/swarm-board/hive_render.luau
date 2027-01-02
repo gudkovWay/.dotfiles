@@ -45,7 +45,7 @@ end
 M.wallpaper = grid()
 local function label(out, text, y, size, color, x, mono)
 	local escaped = text:gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;")
-	out[#out+1] = fmt('<text x="%d" y="%d" text-anchor="middle" font-family="%s" font-size="%d" font-weight="600" fill="%s">%s</text>',
+	out[#out+1] = fmt('<text x="%d" y="%d" text-anchor="middle" font-family="%s" font-size="%.2f" font-weight="600" fill="%s">%s</text>',
 		x or 0, y, mono and "monospace" or "Geist", size, color or "#f4f5fa", escaped)
 end
 
@@ -74,8 +74,8 @@ local function sprite(out, b, queen, moving, pollen)
 	out[#out + 1] = "</g></g>"
 end
 
-local function at(out, x, y, b, moving, queen)
-	out[#out+1] = fmt('<g transform="translate(%d %d)">',x,y)
+local function at(out, x, y, b, moving, queen, scale)
+	out[#out+1] = fmt('<g transform="translate(%d %d) scale(%.2f)">',x,y,scale or 1)
 	sprite(out,b,queen,moving,false)
 	out[#out+1] = "</g>"
 end
@@ -139,7 +139,7 @@ local function cell_svg(c, model)
 	if model.mode=="mentions" then
 		out[#out+1] = fmt('<circle r="%d" fill="%s" stroke="%s" stroke-width="%d"/>',queen and 82 or 69,color,c.selected and GOLD or edge,c.selected and 4 or 2)
 		at(out,0,-14,c.bees[1],moving,queen)
-		label(out,c.title,23,14)
+		label(out,c.title,23,math.min(14,212/#c.title))
 		label(out,c.sub,43,12,edge)
 		return join(out).."</g></svg>"
 	end
@@ -171,14 +171,23 @@ local function cell_svg(c, model)
 		local chevron = c.fresh and "M3-5L-2 0 3 5" or "M-3-5L2 0 -3 5"
 		out[#out+1] = fmt('<g transform="rotate(%.1f) translate(-95 0)"><circle r="10" fill="#0b0d12"/><path d="%s" fill="none" stroke="%s" stroke-width="2.5"/></g>',angle,chevron,c.fresh and GOLD or edge)
 		if damaged then
-			out[#out+1] = '<path d="'..CRACK..'" stroke="#100e19" stroke-width="8" stroke-linejoin="round" fill="none"/><path d="'..CRACK..'M65-7l-12 5-9-9M60 23l12 4 8-9M61-54l11 6 10-10" stroke="#ff725a" stroke-width="3" fill="none"/>'
+			out[#out+1] = '<path d="'..CRACK..'" stroke="#100e19" stroke-width="8" stroke-linejoin="round" fill="none"/><path d="'..CRACK..'M65-7l-6 5-5-7M60 23l12 4 8-9M61-54l11 6 10-10" stroke="#ff725a" stroke-width="3" fill="none"/>'
+			out[#out+1] = '<circle cx="-8" cy="-68" r="10" fill="#ffc568"/>'
+			label(out,"!",-63,15,"#372321",-8)
 		end
 		if c.building then build(out,c) end
-		label(out,c.short,-42,16,nil,(damaged or restored) and -12 or 0)
+		local inset=damaged or restored
+		local letters=utf8.len(c.short) or #c.short
+		label(out,c.short,-42,math.min(16,(inset and 181 or 224)/math.max(letters,1)),nil,inset and -11 or 0)
 		if sealed then
 			out[#out+1] = '<g class="'..(c.fresh and "hv-stamp" or "hv-rest")..'"><circle r="41" fill="url(#honey)"/><path d="'..HEX..'" transform="scale(.21)" fill="#ffc459" stroke="#ffe095" stroke-width="7"/><path d="M-10 0l7 7 14-15" stroke="#783e15" stroke-width="4" fill="none"/></g>'
 			if c.fresh then out[#out+1]='<g class="hv-arrive">' end
-			label(out,"Sealed",45,14,MINT)
+			label(out,"Sealed",(c.history or c.worker) and 38 or 45,14,MINT)
+			if c.history or c.worker then
+				for j,b in ipairs(c.bees) do
+					label(out,b.label,42+j*12,math.min(10.5,176/#b.label),"#ebd4ab",0,true)
+				end
+			end
 			if c.fresh then
 				out[#out+1]='</g><g class="hv-report">'
 				label(out,"Reporting",45,14,CYAN)
@@ -192,20 +201,20 @@ local function cell_svg(c, model)
 		else
 			local status = repair and ({"Waiting","Sharing","Repairing","Restored"})[repair.step]
 				or damaged and "Needs you" or c.kind=="active" and "Working" or c.sub
-			if damaged and (not repair or repair.step==1) then
-				out[#out+1] = '<circle cx="-45" cy="-9" r="10" fill="#ffc568"/>'
-				label(out,"!",-4,15,"#372321",-45)
-			end
+			local pair = #c.bees==2
+			local stacked = pair and (inset or #c.bees[1].label>10 or #c.bees[2].label>10)
 			for j,b in ipairs(c.bees) do
-				local x = #c.bees == 1 and 0 or j*72-108
-				at(out,x,-6,b,b.active and moving)
+				local x = pair and (inset and (j==1 and -40 or 11) or j*72-108) or (inset and -10 or 0)
+				at(out,x,-6,b,b.active and moving,false,pair and inset and .82 or 1)
 				local color = b.is_needs and CORAL or b.delivered and MINT or b.active and "#e6e8f4" or "#acb5c7"
-				label(out,b.label,31,#c.bees>1 and 10 or 11,color,x-((damaged or restored) and 9 or 0),true)
-				if b.delivered then
+				local size = math.min((pair or #b.label>13) and 10.5 or 11,(inset and 184 or 223)/#b.label)
+				label(out,b.label,stacked and 12+13*j or 31,size,color,stacked and (inset and -12 or 0) or x,true)
+				if b.delivered and not b.is_needs then
 					out[#out+1] = fmt('<path transform="translate(%d 0)" d="M-5 0l4 4 7-8" stroke="%s" stroke-width="2" fill="none"/>',x+23,MINT)
 				end
 			end
-			label(out,status,56,14,restored and MINT or (damaged or c.kind=="warn") and CORAL or CYAN,(damaged or restored) and -16 or 0)
+			if damaged and not repair then status="Needs you" end
+			label(out,status,stacked and 60 or 56,14,restored and MINT or (damaged or c.kind=="warn") and CORAL or CYAN,inset and -16 or 0)
 			if repair then treatment(out,repair,moving) end
 		end
 		if c.building then out[#out+1] = "</g>" end

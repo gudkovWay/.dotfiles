@@ -27,7 +27,7 @@ click ".at-1"
 plugins expect "PLANNING"
 plugins expect "1 agent"
 plugins expect "Roster  1"
-plugins expect "164%"
+plugins expect "100%"
 click ".sb-tab.roster"
 plugins expect "Working (1)"
 click ".sb-tab.signals"
@@ -37,6 +37,8 @@ plugins expect "14 agents"
 plugins expect "Roster  14"
 plugins expect "1 needs coordinator"
 plugins expect "@test-safety needs you"
+plugins expect "100%"
+click ".sb-focus"
 plugins expect "202%"
 wait 1800
 shot needs
@@ -128,6 +130,9 @@ plugins expect "Inspector tabs"
 click ".sb-compact"
 plugins expect "›  Sidebar"
 shot compact
+click ".sb-boards-btn"
+plugins expect "All (2)"
+key Escape
 click ".sb-expand"
 plugins expect "Collapse sidebar"
 key /

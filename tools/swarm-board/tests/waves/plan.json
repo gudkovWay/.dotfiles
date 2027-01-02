@@ -1,0 +1,8 @@
+{
+  "goal": "Exercise liveness and prior deliveries",
+  "threads": [
+    {"id":"work", "title":"Client Wave 2 fixes", "tasks":["engine","integration-checks","policy"]},
+    {"id":"tools", "title":"Build tools", "tasks":["monitor","packager"]},
+    {"id":"pair", "title":"Compatibility", "tasks":["desktop-compat","mobile-compat"]}
+  ]
+}

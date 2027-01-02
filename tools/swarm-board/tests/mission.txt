@@ -26,19 +26,19 @@ plugins expect "PLANNING"
 plugins expect "0/9 done"
 plugins expect "1 agent"
 plugins expect "Roster  1"
-plugins expect "0/6 cells"
+plugins expect "0/7 cells"
 key ArrowRight
 plugins expect "0/9 done"
 plugins expect "2 agents"
-plugins expect "1/6 cells"
+plugins expect "1/7 cells"
 key ArrowRight
 plugins expect "0/9 done"
 plugins expect "4 agents"
-plugins expect "2/6 cells"
+plugins expect "2/7 cells"
 key ArrowRight
 plugins expect "1/9 done"
 plugins expect "4 agents"
-plugins expect "2/6 cells"
+plugins expect "2/7 cells"
 hover ".hv-slot-1.done"
 key h
 plugins expect "MENTIONS    /    3 LINKS"
@@ -59,7 +59,7 @@ key ArrowRight
 key ArrowRight
 plugins expect "4/9 done"
 plugins expect "10 agents"
-plugins expect "6/6 cells"
+plugins expect "7/7 cells"
 key ArrowRight
 plugins expect "@monitor needs you"
 plugins expect "1 needs coordinator"
@@ -79,7 +79,7 @@ key ArrowLeft
 key ArrowLeft
 plugins expect "8/9 done"
 plugins expect "10 agents"
-plugins expect "6/6 cells"
+plugins expect "7/7 cells"
 size 710 920
 wait 300
 shot narrow
