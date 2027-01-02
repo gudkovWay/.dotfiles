@@ -17,8 +17,9 @@ local PRIMARY_BOARD_FALLBACK_MS = 20000
 local DISCOVERY_OPEN_MS = 15000
 local DISCOVERY_IDLE_MS = 30000
 local TRANSCRIPT_POLL_MS = 3000
+local IDLE_TRANSCRIPT_POLL_MS = 12000
 local WING_TICK_MS = 750
-local REPLAY_STEP_MS = 900
+local REPLAY_STEP_MS = 650
 
 local MAX_FILE_BYTES = 4 * 1024 * 1024
 local MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
@@ -30,13 +31,14 @@ local PREVIEW_CHARS = 340
 local PREVIEW_LINES = 6
 local TX_CACHE_MAX = 256
 local FRAME_BLOB_MAX = 48
-local HIVE_CACHE_MAX = 12
+local HIVE_CACHE_MAX = 48
 local ACTIVE_RECENCY_SEC = 6 * 3600
 local COORD_ONLY_RECENCY_SEC = 2 * 3600
 local LIGHT_PEEK_CREATED_SEC = 24 * 3600
 local PICKER_MAX_VISIBLE = 40
 
 local state = {
+	initialized = false,
 	swarms = {},
 	by_id = {},
 	cache = {},
@@ -332,12 +334,13 @@ local STATE_ORDER = {
 
 -- Bounded tail read of a non-killed member's transcript.jsonl to extract live activity,
 -- step count, and elapsed time. Strictly throttled & cached per conversation_id.
-local function read_member_transcript(conv_id, now_t, fallback_start_ts)
+local function read_member_transcript(conv_id, now_t, fallback_start_ts, poll_ms)
 	if type(conv_id) ~= "string" or conv_id == "" or BRAIN_DIR == "" then
 		return nil
 	end
 	local cached = state.tx_cache[conv_id]
-	if cached and (now_t - cached.checked_ms) < TRANSCRIPT_POLL_MS then
+	local ttl = poll_ms or TRANSCRIPT_POLL_MS
+	if cached and (now_t - cached.checked_ms) < ttl then
 		return cached.info
 	end
 	local path = BRAIN_DIR .. "/" .. conv_id .. "/.system_generated/logs/transcript.jsonl"
@@ -778,7 +781,9 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		end
 		local tx = nil
 		if read_tx and st ~= "killed" and m_conv_id ~= "" then
-			tx = read_member_transcript(m_conv_id, t, created_at)
+			local is_hot = (st == "working") or (n == "coordinator")
+			local tx_ttl = is_hot and TRANSCRIPT_POLL_MS or IDLE_TRANSCRIPT_POLL_MS
+			tx = read_member_transcript(m_conv_id, t, created_at, tx_ttl)
 		elseif st ~= "killed" and m_conv_id ~= "" and state.tx_cache[m_conv_id] then
 			tx = state.tx_cache[m_conv_id].info
 		end
@@ -1518,12 +1523,16 @@ local function notify_views(swarms_changed, force)
 	end
 	if force or swarms_changed then
 		for id, block_cx in pairs(state.blocks) do
+			local bstate = state.block_states[id]
 			if block_cx then
-				local ok = pcall(function() block_cx:render() end)
-				if not ok then
-					state.blocks[id] = nil
-					state.block_states[id] = nil
-					state.block_swarms[id] = nil
+				-- Avoid interrupting active replay playback unless forced.
+				if force or not (bstate and bstate.playing) then
+					local ok = pcall(function() block_cx:render() end)
+					if not ok then
+						state.blocks[id] = nil
+						state.block_states[id] = nil
+						state.block_swarms[id] = nil
+					end
 				end
 			else
 				state.blocks[id] = nil
@@ -1587,6 +1596,7 @@ local function refresh_swarms(force_discovery)
 			state.error = nil
 			state.swarms = {}
 			state.by_id = {}
+			state.initialized = true
 			state.last_refresh_ms = t
 			notify_views(had_swarms, force_discovery)
 			return
@@ -1703,6 +1713,7 @@ local function refresh_swarms(force_discovery)
 
 	state.swarms = list
 	state.by_id = by_id
+	state.initialized = true
 	state.error = nil
 	state.last_refresh_ms = t
 	notify_views(any_changed, force_discovery)
@@ -1757,16 +1768,23 @@ local function ensure_swarm_full(conv_id, read_tx)
 	return cur
 end
 
-local function resolve_swarm(bstate)
+local function resolve_swarm(bstate, allow_sync_upgrade)
 	if bstate.swarm_id and state.by_id[bstate.swarm_id] then
 		state.block_swarms[bstate.id] = bstate.swarm_id
-		return ensure_swarm_full(bstate.swarm_id, true)
+		local cur = state.by_id[bstate.swarm_id]
+		if cur.is_full or bstate.loading_swarm_id == bstate.swarm_id or not allow_sync_upgrade then
+			return cur
+		end
+		return ensure_swarm_full(bstate.swarm_id, false)
 	end
 	local sw = state.swarms[1]
 	if sw then
 		bstate.swarm_id = sw.id
 		state.block_swarms[bstate.id] = sw.id
-		return ensure_swarm_full(sw.id, true)
+		if sw.is_full or not allow_sync_upgrade then
+			return sw
+		end
+		return ensure_swarm_full(sw.id, false)
 	end
 	return nil
 end
@@ -2197,8 +2215,8 @@ local function build_hive_model(bstate, sw, seq)
 	}
 end
 
--- Rasterize and cache Hive/Mentions backdrop blobs in a bounded 12-entry cache
--- so toggling Hive<->Mentions and scrubbing Replay back/forth reuses blobs without re-uploading.
+-- Generate and cache Hive/Mentions vector SVG blobs in a bounded 48-entry cache
+-- so switching boards, toggling Hive<->Mentions, and scrubbing Replay stay instant.
 local function get_hive_rendered(bstate, cx, sw, seq)
 	local cache_key = table.concat({
 		sw.etag,
@@ -2220,9 +2238,9 @@ local function get_hive_rendered(bstate, cx, sw, seq)
 	local model = build_hive_model(bstate, sw, seq)
 	local res = hive.render(model)
 	local blob_id = nil
-	if cx and cx.blob then
+	if cx and cx.blob and res.svg then
 		local ok, id = pcall(function()
-			return cx:blob(res.png, "image/png")
+			return cx:blob(res.svg, res.mime or "image/svg+xml")
 		end)
 		if ok and id then
 			blob_id = id
@@ -2652,7 +2670,7 @@ local function status_dot_class(sw, now_s)
 	return "sb-status-dot archived"
 end
 
-local function build_live_strip(active_list, current_id, now_s)
+local function build_live_strip(active_list, current_id, loading_id, now_s)
 	if #active_list < 2 then return nil end
 	local children = {
 		ui.el("span", { class = "sb-strip-kicker", text = "LIVE · " .. tostring(#active_list) }),
@@ -2663,6 +2681,7 @@ local function build_live_strip(active_list, current_id, now_s)
 		local cls = "sb-strip-pill"
 		if is_sel then cls = cls .. " selected" end
 		if is_nds then cls = cls .. " needs" end
+		if loading_id == s.id then cls = cls .. " loading" end
 
 		local pill_children = {
 			ui.el("span", { class = status_dot_class(s, now_s) }),
@@ -2798,10 +2817,33 @@ local function build_board_picker(bstate, current_id, mode, active_list, needs_l
 	})
 end
 
+local function build_loading_feed(title)
+	local cards = {
+		ui.el("div", { class = "sb-loading-banner" }, {
+			ui.el("span", { class = "sb-spinner" }),
+			ui.el("span", { text = "Loading " .. truncate(title or "board", 34) .. "…" }),
+		}),
+	}
+	for i = 1, 4 do
+		cards[#cards + 1] = ui.el("div", { class = "sb-skel-card", key = "skel_" .. tostring(i) }, {
+			ui.el("div", { class = "sb-skel-row" }, {
+				ui.el("span", { class = "sb-skel-bar w30" }),
+				ui.el("span", { class = "sb-skel-bar w18" }),
+			}),
+			ui.el("div", { class = "sb-skel-bar w92" }),
+			ui.el("div", { class = "sb-skel-bar w68" }),
+		})
+	end
+	return {
+		ui.el("div", { class = "sb-feed", key = "feed_loading" }, cards),
+	}
+end
+
 local function build_board_view(bstate, cx)
-	local sw = resolve_swarm(bstate)
+	local sw = resolve_swarm(bstate, false)
 
 	if not sw then
+		local booting = not state.initialized
 		return {
 			main = ui.el("div", { class = "sb-root" }, {
 				ui.el("div", { class = "sb-island" }, {
@@ -2811,11 +2853,15 @@ local function build_board_view(bstate, cx)
 							ui.el("span", { class = "sb-title", text = "Antigravity Swarm Board" }),
 						}),
 						ui.el("div", { class = "sb-top-right" }, {
-							btn("↻ Refresh", "refresh", "xs"),
+							btn(bstate.refreshing and "↻…" or "↻ Refresh", "refresh", "xs" .. (bstate.refreshing and " loading" or "")),
 							btn("×", "close", "xs quiet"),
 						}),
 					}),
-					ui.el("div", { class = "sb-empty" }, {
+					booting and ui.el("div", { class = "sb-empty sb-empty-fill" }, {
+						ui.el("span", { class = "sb-spinner lg" }),
+						ui.el("div", { class = "sb-empty-title", text = "Scanning Antigravity swarms…" }),
+						ui.el("div", { text = "Loading active boards from ~/.gemini/antigravity-cli/brain" }),
+					}) or ui.el("div", { class = "sb-empty sb-empty-fill" }, {
 						ui.el("div", { class = "sb-empty-title", text = "Ожидание /swarm" }),
 						ui.el("div", { text = "Запусти /swarm в AGY — Hive подхватит его автоматически из ~/.gemini/antigravity-cli/brain." }),
 					}),
@@ -2824,6 +2870,7 @@ local function build_board_view(bstate, cx)
 		}
 	end
 
+	local is_loading = (bstate.loading_swarm_id == sw.id) or (not sw.is_full)
 	local now_s = now_epoch_sec()
 	local seq = effective_replay_seq(bstate, sw)
 	local active_list, needs_list = classify_swarms(now_s)
@@ -2863,9 +2910,9 @@ local function build_board_view(bstate, cx)
 		local prev_disabled = (scoped_n == 0) or (scoped_idx ~= nil and scoped_idx <= 1)
 		local next_disabled = (scoped_n == 0) or (scoped_idx ~= nil and scoped_idx >= scoped_n)
 		top_left[#top_left + 1] = ui.el("div", { class = "sb-switcher" }, {
-			btn("◀", "swarm:next", "xs quiet", "Next board in filter ([)", next_disabled),
+			btn("◀", "swarm:prev", "xs quiet", "Previous board in filter ([)", prev_disabled),
 			ui.el("span", { class = "sb-switcher-count", text = count_txt }),
-			btn("▶", "swarm:prev", "xs quiet", "Previous board in filter (])", prev_disabled),
+			btn("▶", "swarm:next", "xs quiet", "Next board in filter (])", next_disabled),
 		})
 	end
 
@@ -2873,13 +2920,19 @@ local function build_board_view(bstate, cx)
 		and string.format("%d/%d done · head #%d", sw.plan.task_done, sw.plan.task_total, sw.head)
 		or string.format("%d run · %d wait · #%d", sw.working, sw.waiting, sw.head)
 
-	local top_right = {
-		ui.el("span", { class = "sb-live-pill" .. (bstate.is_live and "" or " replay") }, {
+	local top_right = {}
+	if is_loading or bstate.refreshing then
+		top_right[#top_right + 1] = ui.el("span", { class = "sb-live-pill loading" }, {
+			ui.el("span", { class = "sb-spinner sm" }),
+			ui.el("span", { text = is_loading and "Loading…" or "Syncing…" }),
+		})
+	else
+		top_right[#top_right + 1] = ui.el("span", { class = "sb-live-pill" .. (bstate.is_live and "" or " replay") }, {
 			ui.el("span", { class = "sb-live-dot" }),
 			ui.el("span", { text = bstate.is_live and "Live" or ("Replay #" .. tostring(seq)) }),
-		}),
-		ui.el("span", { class = "sb-meta-chip", text = done_str }),
-	}
+		})
+	end
+	top_right[#top_right + 1] = ui.el("span", { class = "sb-meta-chip", text = done_str })
 	if sw.attention then
 		top_right[#top_right + 1] = btn(
 			"! @" .. sw.attention.agent .. " #" .. tostring(sw.attention.seq),
@@ -2888,7 +2941,7 @@ local function build_board_view(bstate, cx)
 			"Jump to attention item"
 		)
 	end
-	top_right[#top_right + 1] = btn("↻", "refresh", "xs quiet", "Refresh (r)")
+	top_right[#top_right + 1] = btn("↻", "refresh", "xs quiet" .. (bstate.refreshing and " loading" or ""), "Refresh (r)")
 	top_right[#top_right + 1] = btn("×", "close", "xs quiet", "Close (q / Esc)")
 
 	local topbar = ui.el("header", { class = "sb-topbar" }, {
@@ -2896,7 +2949,7 @@ local function build_board_view(bstate, cx)
 		ui.el("div", { class = "sb-top-right" }, top_right),
 	})
 
-	local live_strip = build_live_strip(active_list, sw.id, now_s)
+	local live_strip = build_live_strip(active_list, sw.id, bstate.loading_swarm_id, now_s)
 	local board_picker = build_board_picker(bstate, sw.id, board_mode, active_list, needs_list, now_s)
 
 	-- 2. LEFT SIDEBAR (~42%): Tabs + Telemetry + Signals/Reel/Roster
@@ -2967,7 +3020,9 @@ local function build_board_view(bstate, cx)
 	if tx_strip then sidebar_children[#sidebar_children + 1] = tx_strip end
 
 	local tab_nodes
-	if bstate.tab == "reel" then
+	if is_loading then
+		tab_nodes = build_loading_feed(sw.title)
+	elseif bstate.tab == "reel" then
 		tab_nodes = build_reel_tab(bstate, cx, sw)
 	elseif bstate.tab == "roster" then
 		tab_nodes = build_roster_tab(bstate, cx, sw)
@@ -3018,88 +3073,96 @@ local function build_board_view(bstate, cx)
 		}),
 	})
 
-	-- Rasterized Hive/Mentions PNG + overlaid interactive hex & pixel-bee buttons
-	local rendered = get_hive_rendered(bstate, cx, sw, seq)
-	local overlay_nodes = {}
-	for _, slot in ipairs(rendered.slots) do
-		local slot_cls = (slot.is_mentions and "sb-ment-slot " or "sb-hex-slot ") .. slot.slot_class
-		local bee_scale = slot.is_queen and 3 or 2
-		-- For 2-bee hexes, keep 2x crisp pixel bees unless narrow; never below 1x.
-		local bees_row = {}
-		for _, b in ipairs(slot.bees) do
-			local click_act = "bee:" .. b.name
-			local hit_cls = "sb-bee-hit" .. (bstate.focused_bee == b.name and " focused" or "")
-			local hit_children = {
-				bee_image_node(bstate, cx, b.name, b.art_state, bee_scale, click_act),
-			}
-			if not slot.is_queen or slot.is_mentions then
-				hit_children[#hit_children + 1] = ui.el("span", {
-					class = "sb-bee-lbl" .. (b.is_needs and " warn" or ""),
-					text = b.label or ("@" .. b.name),
-				})
-			end
-			bees_row[#bees_row + 1] = ui.el("div", {
-				class = hit_cls,
-				title = "@" .. b.name,
-				actions = { click = click_act },
-			}, hit_children)
-		end
-		if (slot.overflow or 0) > 0 then
-			bees_row[#bees_row + 1] = ui.el("span", {
-				class = "sb-bee-more",
-				text = "+" .. tostring(slot.overflow),
-			})
-		end
-
-		local slot_children = {}
-		if slot.is_mentions then
-			-- Mentions orbit: bee + label (plus count subtitle if non-zero)
-			for _, bn in ipairs(bees_row) do slot_children[#slot_children + 1] = bn end
-			if slot.sub and slot.sub ~= "" and not slot.is_queen then
-				slot_children[#slot_children + 1] = ui.el("span", { class = "sb-hex-sub", text = slot.sub })
-			end
-		elseif slot.is_queen then
-			-- Queen center hex: 3x Queen bee on top, Coordinator + progress below
-			slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
-			slot_children[#slot_children + 1] = ui.el("div", {
-				class = "sb-hex-head",
-				actions = { click = "filter:clear" },
-			}, {
-				ui.el("span", { class = "sb-hex-title", text = slot.title }),
-				ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
-			})
-		else
-			-- Worker/Thread hex: Title + status on top, up to 2 crisp 2x bees + +N below
-			local hex_act = (slot.id == "_retired" or slot.id == "_active") and "tab:roster" or ("thread:" .. slot.id)
-			slot_children[#slot_children + 1] = ui.el("div", {
-				class = "sb-hex-head",
-				actions = { click = hex_act },
-			}, {
-				ui.el("span", { class = "sb-hex-title", text = slot.title }),
-				ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
-			})
-			slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
-		end
-
-		overlay_nodes[#overlay_nodes + 1] = ui.el("div", {
-			class = slot_cls,
-			key = "slot_" .. slot.slot_class .. "_" .. tostring(slot.id),
-		}, slot_children)
-	end
-
+	-- Vector SVG Hive/Mentions + overlaid interactive hex & pixel-bee buttons
 	local hive_canvas
-	if rendered.blob then
-		hive_canvas = ui.el("div", { class = "sb-hive-frame" }, {
-			ui.node("image", {
-				blob = rendered.blob,
-				w = rendered.width,
-				h = rendered.height,
-				alt = "Swarm Hive topology",
-				actions = { click = "filter:clear" },
-			}, overlay_nodes),
+	if is_loading then
+		hive_canvas = ui.el("div", { class = "sb-hive-loading" }, {
+			ui.el("span", { class = "sb-spinner lg" }),
+			ui.el("div", { class = "sb-empty-title", text = "Loading Hive topology…" }),
+			ui.el("div", { class = "sb-goal-line", text = truncate(sw.title, 48) }),
 		})
 	else
-		hive_canvas = ui.el("div", { class = "sb-empty", text = "Rendering Hive…" })
+		local rendered = get_hive_rendered(bstate, cx, sw, seq)
+		local overlay_nodes = {}
+		for _, slot in ipairs(rendered.slots) do
+			local slot_cls = (slot.is_mentions and "sb-ment-slot " or "sb-hex-slot ") .. slot.slot_class
+			local bee_scale = slot.is_queen and 3 or 2
+			-- For 2-bee hexes, keep 2x crisp pixel bees unless narrow; never below 1x.
+			local bees_row = {}
+			for _, b in ipairs(slot.bees) do
+				local click_act = "bee:" .. b.name
+				local hit_cls = "sb-bee-hit" .. (bstate.focused_bee == b.name and " focused" or "")
+				local hit_children = {
+					bee_image_node(bstate, cx, b.name, b.art_state, bee_scale, click_act),
+				}
+				if not slot.is_queen or slot.is_mentions then
+					hit_children[#hit_children + 1] = ui.el("span", {
+						class = "sb-bee-lbl" .. (b.is_needs and " warn" or ""),
+						text = b.label or ("@" .. b.name),
+					})
+				end
+				bees_row[#bees_row + 1] = ui.el("div", {
+					class = hit_cls,
+					title = "@" .. b.name,
+					actions = { click = click_act },
+				}, hit_children)
+			end
+			if (slot.overflow or 0) > 0 then
+				bees_row[#bees_row + 1] = ui.el("span", {
+					class = "sb-bee-more",
+					text = "+" .. tostring(slot.overflow),
+				})
+			end
+
+			local slot_children = {}
+			if slot.is_mentions then
+				-- Mentions orbit: bee + label (plus count subtitle if non-zero)
+				for _, bn in ipairs(bees_row) do slot_children[#slot_children + 1] = bn end
+				if slot.sub and slot.sub ~= "" and not slot.is_queen then
+					slot_children[#slot_children + 1] = ui.el("span", { class = "sb-hex-sub", text = slot.sub })
+				end
+			elseif slot.is_queen then
+				-- Queen center hex: 3x Queen bee on top, Coordinator + progress below
+				slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
+				slot_children[#slot_children + 1] = ui.el("div", {
+					class = "sb-hex-head",
+					actions = { click = "filter:clear" },
+				}, {
+					ui.el("span", { class = "sb-hex-title", text = slot.title }),
+					ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
+				})
+			else
+				-- Worker/Thread hex: Title + status on top, up to 2 crisp 2x bees + +N below
+				local hex_act = (slot.id == "_retired" or slot.id == "_active") and "tab:roster" or ("thread:" .. slot.id)
+				slot_children[#slot_children + 1] = ui.el("div", {
+					class = "sb-hex-head",
+					actions = { click = hex_act },
+				}, {
+					ui.el("span", { class = "sb-hex-title", text = slot.title }),
+					ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
+				})
+				slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
+			end
+
+			overlay_nodes[#overlay_nodes + 1] = ui.el("div", {
+				class = slot_cls,
+				key = "slot_" .. slot.slot_class .. "_" .. tostring(slot.id),
+			}, slot_children)
+		end
+
+		if rendered.blob then
+			hive_canvas = ui.el("div", { class = "sb-hive-frame", key = "hive_" .. sw.short_id .. "_" .. bstate.graph_mode }, {
+				ui.node("image", {
+					blob = rendered.blob,
+					w = rendered.width,
+					h = rendered.height,
+					alt = "Swarm Hive topology",
+					actions = { click = "filter:clear" },
+				}, overlay_nodes),
+			})
+		else
+			hive_canvas = ui.el("div", { class = "sb-empty", text = "Rendering Hive…" })
+		end
 	end
 
 	-- Legend Strip
@@ -3120,13 +3183,16 @@ local function build_board_view(bstate, cx)
 	-- Bottom Replay Transport Bar
 	local head = math.max(1, sw.head)
 	local replay_frac = sw.head > 0 and (seq / sw.head) or 1
+	local spd = bstate.replay_speed or 1
+	local spd_lbl = (spd == 0.5) and "0.5×" or (tostring(spd) .. "×")
 	local replay_bar = ui.el("div", { class = "sb-replay-bar" }, {
 		ui.el("div", { class = "sb-tr-group" }, {
-			btn("|◀", "replay:first", "xs", "First post", seq <= 1),
-			btn("◀", "replay:prev", "xs", "Previous post (,)", seq <= 1),
-			btn(bstate.playing and "❚❚" or "▶", "replay:play", "xs" .. (bstate.playing and " active" or ""), "Play / Pause (p)"),
-			btn("▶", "replay:next", "xs", "Next post (.)", seq >= head),
-			btn("▶|", "replay:live", "xs", "Jump to latest (l)", bstate.is_live),
+			btn("|◀", "replay:first", "xs", "First post", is_loading or seq <= 1),
+			btn("◀", "replay:prev", "xs", "Previous post (,)", is_loading or seq <= 1),
+			btn(bstate.playing and "❚❚" or "▶", "replay:play", "xs" .. (bstate.playing and " active" or ""), "Play / Pause (p)", is_loading or sw.head <= 1),
+			btn("▶", "replay:next", "xs", "Next post (.)", is_loading or seq >= head),
+			btn("▶|", "replay:live", "xs", "Jump to latest (l)", is_loading or bstate.is_live),
+			btn(spd_lbl, "replay:speed", "xs quiet", "Replay speed (s)", is_loading),
 		}),
 		ui.el("div", { class = "sb-tr-progress" }, {
 			ui.el("span", { text = "#1" }),
@@ -3134,7 +3200,7 @@ local function build_board_view(bstate, cx)
 			ui.el("span", { text = "#" .. tostring(sw.head) }),
 		}),
 		ui.el("span", { class = "sb-seq-pill", text = string.format("Seq #%d / %d", seq, sw.head) }),
-		btn("● Live", "replay:live", "xs" .. (bstate.is_live and " active" or ""), "Snap to live"),
+		btn("● Live", "replay:live", "xs" .. (bstate.is_live and " active" or ""), "Snap to live", is_loading),
 	})
 
 	local stage = ui.el("section", { class = "sb-stage" }, {
@@ -3172,10 +3238,12 @@ end
 
 local function schedule_replay_step(bstate)
 	if not bstate.playing then return end
-	bstate.play_timer = tern.timer(REPLAY_STEP_MS, function()
+	local speed = bstate.replay_speed or 1
+	local delay = math.max(180, math.floor(REPLAY_STEP_MS / speed + 0.5))
+	bstate.play_timer = tern.timer(delay, function()
 		bstate.play_timer = nil
 		if not bstate.playing or not state.blocks[bstate.id] then return end
-		local sw = resolve_swarm(bstate)
+		local sw = resolve_swarm(bstate, false)
 		if not sw or sw.head <= 0 then
 			stop_replay(bstate)
 			return
@@ -3196,14 +3264,80 @@ local function schedule_replay_step(bstate)
 	end)
 end
 
+local function schedule_deferred_hydrate(bstate, target_id, need_full)
+	bstate.load_seq = (bstate.load_seq or 0) + 1
+	local token = bstate.load_seq
+	local delay = need_full and 16 or 60
+	tern.timer(delay, function()
+		if not state.blocks[bstate.id] or bstate.load_seq ~= token or bstate.swarm_id ~= target_id then
+			return
+		end
+		if need_full then
+			ensure_swarm_full(target_id, false)
+			if bstate.load_seq ~= token or bstate.swarm_id ~= target_id then return end
+			bstate.loading_swarm_id = nil
+			if bstate.cx then
+				pcall(function() bstate.cx:render() end)
+			end
+			-- Hydrate live transcripts asynchronously after the board is already painted.
+			tern.timer(80, function()
+				if not state.blocks[bstate.id] or bstate.load_seq ~= token or bstate.swarm_id ~= target_id or bstate.playing then
+					return
+				end
+				local sw = state.by_id[target_id]
+				if sw and (sw.working > 0 or sw.waiting > 0) then
+					local updated, changed = load_swarm(target_id, {
+						force = false,
+						full = true,
+						is_open = true,
+						any_open = true,
+						now = now_ms(),
+					})
+					if updated and changed then
+						state.by_id[target_id] = updated
+						for i, s in ipairs(state.swarms) do
+							if s.id == target_id then state.swarms[i] = updated; break end
+						end
+						if bstate.cx then
+							pcall(function() bstate.cx:render() end)
+						end
+					end
+				end
+			end)
+		else
+			if bstate.playing then return end
+			local updated, changed = load_swarm(target_id, {
+				force = false,
+				full = true,
+				is_open = true,
+				any_open = true,
+				now = now_ms(),
+			})
+			if updated and changed and bstate.swarm_id == target_id then
+				state.by_id[target_id] = updated
+				for i, s in ipairs(state.swarms) do
+					if s.id == target_id then state.swarms[i] = updated; break end
+				end
+				if bstate.cx then
+					pcall(function() bstate.cx:render() end)
+				end
+			end
+		end
+	end)
+end
+
 local function select_swarm(bstate, target_id, close_picker)
 	if not target_id or not state.by_id[target_id] then return false end
 	local changed = (bstate.swarm_id ~= target_id)
 	if close_picker then
 		bstate.picker_open = false
 	end
+	local cur = state.by_id[target_id]
 	if not changed then
-		ensure_swarm_full(target_id, true)
+		if cur and not cur.is_full then
+			bstate.loading_swarm_id = target_id
+			schedule_deferred_hydrate(bstate, target_id, true)
+		end
 		return true
 	end
 	stop_replay(bstate)
@@ -3219,14 +3353,14 @@ local function select_swarm(bstate, target_id, close_picker)
 	bstate.replay_seq = nil
 	bstate.reel_index = nil
 	bstate.jump_seq = nil
-	bstate.bee_blobs = {}
-	bstate.bee_blobs_count = 0
-	bstate.frame_blobs = {}
-	bstate.frame_blobs_count = 0
-	bstate.hive_cache = nil
-	bstate.hive_cache_map = {}
-	bstate.hive_cache_order = {}
-	ensure_swarm_full(target_id, true)
+	-- Preserve bee_blobs and hive_cache_map across board switches for O(1) instant return.
+	if cur and cur.is_full then
+		bstate.loading_swarm_id = nil
+		schedule_deferred_hydrate(bstate, target_id, false)
+	else
+		bstate.loading_swarm_id = target_id
+		schedule_deferred_hydrate(bstate, target_id, true)
+	end
 	return true
 end
 
@@ -3234,7 +3368,14 @@ local function handle_action(bstate, act, cx)
 	if act == "noop" then
 		return false
 	elseif act == "refresh" then
-		refresh_swarms(true)
+		bstate.refreshing = true
+		tern.timer(16, function()
+			refresh_swarms(true)
+			bstate.refreshing = false
+			if state.blocks[bstate.id] and bstate.cx then
+				pcall(function() bstate.cx:render() end)
+			end
+		end)
 		return true
 	elseif act == "close" then
 		stop_replay(bstate)
@@ -3373,7 +3514,7 @@ local function handle_action(bstate, act, cx)
 		if sw then bstate.replay_seq = sw.head end
 		return true
 	elseif act == "replay:play" then
-		local sw = resolve_swarm(bstate)
+		local sw = resolve_swarm(bstate, false)
 		if not sw or sw.head <= 1 then return false end
 		if bstate.playing then
 			stop_replay(bstate)
@@ -3387,6 +3528,16 @@ local function handle_action(bstate, act, cx)
 			bstate.is_live = false
 			bstate.playing = true
 			schedule_replay_step(bstate)
+		end
+		return true
+	elseif act == "replay:speed" then
+		local cur = bstate.replay_speed or 1
+		if cur == 1 then
+			bstate.replay_speed = 2
+		elseif cur == 2 then
+			bstate.replay_speed = 0.5
+		else
+			bstate.replay_speed = 1
 		end
 		return true
 	elseif act == "picker:toggle" then
@@ -3455,8 +3606,12 @@ tern.block.define("board", {
 			expanded = {},
 			is_live = true,
 			replay_seq = nil,
+			replay_speed = 1,
 			playing = false,
 			play_timer = nil,
+			loading_swarm_id = nil,
+			refreshing = false,
+			load_seq = 0,
 			reel_index = nil,
 			reel_compare = false,
 			jump_seq = nil,
@@ -3472,8 +3627,12 @@ tern.block.define("board", {
 		state.block_states[id] = bstate
 		if bstate.swarm_id then
 			state.block_swarms[id] = bstate.swarm_id
-			ensure_swarm_full(bstate.swarm_id, true)
-		else
+			local sw = state.by_id[bstate.swarm_id]
+			if sw and not sw.is_full then
+				bstate.loading_swarm_id = bstate.swarm_id
+				schedule_deferred_hydrate(bstate, bstate.swarm_id, true)
+			end
+		elseif state.initialized then
 			refresh_swarms(true)
 		end
 		return bstate
@@ -3541,8 +3700,7 @@ tern.block.define("board", {
 		if type(key) ~= "table" or key.ctrl or key.alt or key.meta then return false end
 		local name = key.name
 		if name == "r" then
-			refresh_swarms(true)
-			return true
+			return handle_action(bstate, "refresh", cx or bstate.cx)
 		elseif name == "b" then
 			bstate.picker_open = not bstate.picker_open
 			return true
@@ -3567,15 +3725,17 @@ tern.block.define("board", {
 		elseif name == "0" then
 			return handle_action(bstate, "filter:clear", cx or bstate.cx)
 		elseif name == "[" then
-			return handle_action(bstate, "swarm:next", cx or bstate.cx)
-		elseif name == "]" then
 			return handle_action(bstate, "swarm:prev", cx or bstate.cx)
+		elseif name == "]" then
+			return handle_action(bstate, "swarm:next", cx or bstate.cx)
 		elseif name == "," or name == "left" then
 			return handle_action(bstate, "replay:prev", cx or bstate.cx)
 		elseif name == "." or name == "right" then
 			return handle_action(bstate, "replay:next", cx or bstate.cx)
 		elseif name == "p" or name == "space" then
 			return handle_action(bstate, "replay:play", cx or bstate.cx)
+		elseif name == "s" then
+			return handle_action(bstate, "replay:speed", cx or bstate.cx)
 		elseif name == "l" then
 			return handle_action(bstate, "replay:live", cx or bstate.cx)
 		elseif name == "q" then
@@ -3615,7 +3775,7 @@ local function wing_tick()
 	local any_working = false
 	for id, bstate in pairs(state.block_states) do
 		local block_cx = state.blocks[id]
-		if block_cx and bstate then
+		if block_cx and bstate and not bstate.playing and not bstate.loading_swarm_id then
 			local sw = bstate.swarm_id and state.by_id[bstate.swarm_id] or nil
 			if sw and (sw.working > 0 or sw.attention ~= nil) then
 				any_working = true

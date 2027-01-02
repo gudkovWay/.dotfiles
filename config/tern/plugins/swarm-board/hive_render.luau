@@ -1,14 +1,11 @@
--- Pure-Luau RGBA -> PNG rasterizer for the Dark-Ember Hive Mission Control stage.
--- Draws flat-top hexagonal honeycomb cells (Hive mode) or radial directed graph
--- (Mentions mode), per-hex colored completion perimeter strokes, active Ember beam,
--- and dashed amber waiting_on curved arrows. Returns both PNG bytes and exact slot
--- metadata so host.luau overlays crisp clickable bee buttons cleanly inside bounds.
-
-local bees = require("./bees")
+-- Pure-Luau crisp vector SVG generator for the Dark-Ember Hive Mission Control stage.
+-- Emits a compact (~3-5 KB) theme-aware SVG mounted synchronously by tern-surface's
+-- native SVG renderer (zero rasterization lag, zero async decode flash, razor-sharp
+-- at every DPI). Uses the exact 480x384 coordinate space matching swarm-board.css
+-- `.hv-slot-*` and `.hv-ment-*` overlay positions to 0.01%.
 
 local M = {}
 
-local floor = math.floor
 local ceil = math.ceil
 local sqrt = math.sqrt
 local cos = math.cos
@@ -16,40 +13,41 @@ local sin = math.sin
 local min = math.min
 local max = math.max
 local abs = math.abs
+local fmt = string.format
+local tconcat = table.concat
 local PI = math.pi
 
--- Fixed canvas geometry (exact 5:4 aspect ratio, fast to rasterize & crisp).
+-- Coordinate space (5:4 aspect ratio) and natural display dimensions.
 local W = 480
 local H = 384
+local DISPLAY_W = 560
+local DISPLAY_H = 448
 local K = sqrt(3) * 0.5
 local HEX_R = 62
 local HEX_G = 68
 local OX = 240
 local OY = 192
 
-M.WIDTH = W
-M.HEIGHT = H
+M.WIDTH = DISPLAY_W
+M.HEIGHT = DISPLAY_H
+M.VIEW_W = W
+M.VIEW_H = H
 
--- Strict Tern dark-ember palette.
-local C_BG = { 40, 44, 52, 255 }       -- #282c34 canvas
-local C_GRID = { 171, 178, 191, 13 }   -- subtle background hex grid
-local C_CELL = { 44, 49, 58, 255 }     -- #2c313a elevated hex
-local C_QUEEN = { 42, 37, 48, 255 }    -- #2a2530 agent dark violet
-local C_RET = { 33, 37, 43, 255 }      -- #21252b chrome retired
-local C_BORDER = { 75, 82, 99, 255 }   -- #4b5263 hairline border
-local C_BORDER_DIM = { 75, 82, 99, 150 }
+-- Strict Tern dark-ember hex palette.
+local COL_CELL = "#2c313a"
+local COL_QUEEN = "#2a2530"
+local COL_RET = "#21252b"
+local COL_BORDER = "#4b5263"
+local COL_BORDER_DIM = "#4b5263"
 
-local C_EMBER = { 255, 143, 113, 255 } -- #ff8f71 active beam & selection
-local C_EMBER_GLOW = { 255, 143, 113, 46 }
-local C_OK = { 147, 206, 112, 255 }    -- #93ce70 done
-local C_OK_FILL = { 54, 65, 58, 255 }  -- mix(ok 11%, elevated)
-local C_WARN = { 242, 195, 106, 255 }  -- #f2c36a needs-you / waiting_on
-local C_WARN_FILL = { 66, 63, 56, 255 }-- mix(warn 14%, elevated)
-local C_WARN_RIM = { 242, 195, 106, 140 }
-local C_CYAN = { 75, 200, 215, 255 }   -- #4bc8d7 active/working
-local C_CYAN_FILL = { 47, 62, 71, 255 }-- mix(cyan 10%, elevated)
-local C_CYAN_RIM = { 75, 200, 215, 130 }
-local C_BLUE = { 124, 174, 248, 195 }  -- #7caef8 mentions edge
+local COL_EMBER = "#ff8f71"
+local COL_OK = "#93ce70"
+local COL_OK_FILL = "#36413a"
+local COL_WARN = "#f2c36a"
+local COL_WARN_FILL = "#423f38"
+local COL_CYAN = "#4bc8d7"
+local COL_CYAN_FILL = "#2f3e47"
+local COL_BLUE = "#7caef8"
 
 local function clamp(v, lo, hi)
 	if v < lo then return lo end
@@ -57,121 +55,8 @@ local function clamp(v, lo, hi)
 	return v
 end
 
-local function new_canvas()
-	local total = W * H * 4
-	local buf = {}
-	local r, g, b = C_BG[1], C_BG[2], C_BG[3]
-	for i = 1, total, 4 do
-		buf[i] = r
-		buf[i + 1] = g
-		buf[i + 2] = b
-		buf[i + 3] = 255
-	end
-	return buf
-end
-
-local function blend_px(buf, x, y, r, g, b, a)
-	if x < 0 or y < 0 or x >= W or y >= H or a <= 0 then
-		return
-	end
-	local idx = (y * W + x) * 4
-	if a >= 255 then
-		buf[idx + 1] = r
-		buf[idx + 2] = g
-		buf[idx + 3] = b
-		buf[idx + 4] = 255
-		return
-	end
-	local fa = a / 255
-	local inv = 1 - fa
-	buf[idx + 1] = floor(r * fa + buf[idx + 1] * inv + 0.5)
-	buf[idx + 2] = floor(g * fa + buf[idx + 2] * inv + 0.5)
-	buf[idx + 3] = floor(b * fa + buf[idx + 3] * inv + 0.5)
-end
-
--- Anti-aliased line segment (capsule SDF).
-local function draw_segment(buf, x0, y0, x1, y1, half_w, col)
-	local dx = x1 - x0
-	local dy = y1 - y0
-	local len2 = dx * dx + dy * dy
-	local pad = ceil(half_w + 1.5)
-	local minx = max(0, floor(min(x0, x1)) - pad)
-	local maxx = min(W - 1, ceil(max(x0, x1)) + pad)
-	local miny = max(0, floor(min(y0, y1)) - pad)
-	local maxy = min(H - 1, ceil(max(y0, y1)) + pad)
-	local r, g, b, a = col[1], col[2], col[3], col[4]
-	for y = miny, maxy do
-		local py = y + 0.5
-		for x = minx, maxx do
-			local px = x + 0.5
-			local t = 0
-			if len2 > 0.0001 then
-				t = clamp(((px - x0) * dx + (py - y0) * dy) / len2, 0, 1)
-			end
-			local cx = x0 + dx * t
-			local cy = y0 + dy * t
-			local dist = sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy))
-			local cov = clamp(half_w + 0.65 - dist, 0, 1)
-			if cov > 0 then
-				blend_px(buf, x, y, r, g, b, floor(a * cov + 0.5))
-			end
-		end
-	end
-end
-
-local function draw_dashed_segment(buf, x0, y0, x1, y1, half_w, col, dash_on, dash_off)
-	local dx = x1 - x0
-	local dy = y1 - y0
-	local len = sqrt(dx * dx + dy * dy)
-	if len < 0.5 then return end
-	local ux, uy = dx / len, dy / len
-	local period = dash_on + dash_off
-	local d = 0
-	while d < len do
-		local d2 = min(len, d + dash_on)
-		draw_segment(buf, x0 + ux * d, y0 + uy * d, x0 + ux * d2, y0 + uy * d2, half_w, col)
-		d = d + period
-	end
-end
-
-local function fill_circle(buf, cx, cy, rad, col)
-	local pad = ceil(rad + 1.5)
-	local minx = max(0, floor(cx - pad))
-	local maxx = min(W - 1, ceil(cx + pad))
-	local miny = max(0, floor(cy - pad))
-	local maxy = min(H - 1, ceil(cy + pad))
-	local r, g, b, a = col[1], col[2], col[3], col[4]
-	for y = miny, maxy do
-		local dy = y + 0.5 - cy
-		for x = minx, maxx do
-			local dx = x + 0.5 - cx
-			local dist = sqrt(dx * dx + dy * dy)
-			local cov = clamp(rad + 0.5 - dist, 0, 1)
-			if cov > 0 then
-				blend_px(buf, x, y, r, g, b, floor(a * cov + 0.5))
-			end
-		end
-	end
-end
-
-local function stroke_circle(buf, cx, cy, rad, half_w, col)
-	local pad = ceil(rad + half_w + 1.5)
-	local minx = max(0, floor(cx - pad))
-	local maxx = min(W - 1, ceil(cx + pad))
-	local miny = max(0, floor(cy - pad))
-	local maxy = min(H - 1, ceil(cy + pad))
-	local r, g, b, a = col[1], col[2], col[3], col[4]
-	for y = miny, maxy do
-		local dy = y + 0.5 - cy
-		for x = minx, maxx do
-			local dx = x + 0.5 - cx
-			local dist = abs(sqrt(dx * dx + dy * dy) - rad)
-			local cov = clamp(half_w + 0.65 - dist, 0, 1)
-			if cov > 0 then
-				blend_px(buf, x, y, r, g, b, floor(a * cov + 0.5))
-			end
-		end
-	end
+local function n1(v)
+	return fmt("%.1f", v)
 end
 
 -- Flat-top hex vertices starting at angle a0_deg (default 0 = right vertex).
@@ -185,58 +70,65 @@ local function hex_vertices(cx, cy, r, a0_deg)
 	return verts
 end
 
--- Smooth anti-aliased flat-top hex fill + optional border using exact hex SDF.
-local function draw_hex(buf, cx, cy, r, fill_col, stroke_col, stroke_w, dashed)
-	local apothem = r * K
-	local sw = stroke_w or 1.4
-	local minx = max(0, floor(cx - r - sw - 2))
-	local maxx = min(W - 1, ceil(cx + r + sw + 2))
-	local miny = max(0, floor(cy - apothem - sw - 2))
-	local maxy = min(H - 1, ceil(cy + apothem + sw + 2))
-	local fr, fg, fb, fa = fill_col[1], fill_col[2], fill_col[3], fill_col[4]
-	local sr, sg, sb, sa = stroke_col[1], stroke_col[2], stroke_col[3], stroke_col[4]
-
-	for y = miny, maxy do
-		local dy = abs(y + 0.5 - cy)
-		for x = minx, maxx do
-			local dx = abs(x + 0.5 - cx)
-			local sd = max(dy, dx * K + dy * 0.5) - apothem
-			if sd <= 0.7 then
-				local cov = clamp(0.5 - sd, 0, 1)
-				if cov > 0 then
-					blend_px(buf, x, y, fr, fg, fb, floor(fa * cov + 0.5))
-				end
-			end
-			if not dashed then
-				local bd = abs(sd)
-				if bd <= sw * 0.5 + 0.8 then
-					local bcov = clamp(sw * 0.5 + 0.65 - bd, 0, 1)
-					if bcov > 0 then
-						blend_px(buf, x, y, sr, sg, sb, floor(sa * bcov + 0.5))
-					end
-				end
-			end
-		end
+local function hex_points_str(cx, cy, r, a0_deg)
+	local verts = hex_vertices(cx, cy, r, a0_deg)
+	local parts = {}
+	for i = 1, 6 do
+		parts[i] = n1(verts[i][1]) .. "," .. n1(verts[i][2])
 	end
-
-	if dashed then
-		local verts = hex_vertices(cx, cy, r, 0)
-		for k = 1, 6 do
-			local a = verts[k]
-			local b = verts[(k % 6) + 1]
-			draw_dashed_segment(buf, a[1], a[2], b[1], b[2], sw * 0.5, stroke_col, 6, 4)
-		end
-	end
+	return tconcat(parts, " ")
 end
 
--- Strokes a partial completion perimeter along the 6 hex edges starting at -120 deg (top-left).
-local function draw_hex_progress(buf, cx, cy, r, frac, col)
+-- Precompute the subtle flat-top hex wallpaper once at module load.
+local function build_bg_hex_grid_path()
+	local r = 22
+	local dx = r * 1.5
+	local dy = r * K * 2
+	local segs = {}
+	for col_i = -1, ceil(W / dx) + 1 do
+		local x = col_i * dx
+		local y_off = (col_i % 2 ~= 0) and (dy * 0.5) or 0
+		for row_i = -1, ceil(H / dy) + 1 do
+			local y = row_i * dy + y_off
+			local v = hex_vertices(x, y, r, 0)
+			segs[#segs + 1] = fmt(
+				"M%s %sL%s %sL%s %sL%s %s",
+				n1(v[1][1]), n1(v[1][2]),
+				n1(v[2][1]), n1(v[2][2]),
+				n1(v[3][1]), n1(v[3][2]),
+				n1(v[4][1]), n1(v[4][2])
+			)
+		end
+	end
+	return '<path d="' .. tconcat(segs) .. '" fill="none" stroke="#abb2bf" stroke-opacity="0.065" stroke-width="0.9"/>'
+end
+
+local BG_GRID_SVG = build_bg_hex_grid_path()
+
+local function svg_hex(out, cx, cy, r, fill, stroke, stroke_op, stroke_w, dashed, selected)
+	local pts = hex_points_str(cx, cy, r, 0)
+	if selected then
+		out[#out + 1] = fmt(
+			'<polygon points="%s" fill="none" stroke="%s" stroke-opacity="0.24" stroke-width="6.5" stroke-linejoin="round"/>',
+			pts, COL_EMBER
+		)
+	end
+	local dash_attr = dashed and ' stroke-dasharray="6 4"' or ""
+	local op_attr = (stroke_op and stroke_op < 0.99) and fmt(' stroke-opacity="%.2f"', stroke_op) or ""
+	out[#out + 1] = fmt(
+		'<polygon points="%s" fill="%s" stroke="%s"%s stroke-width="%s" stroke-linejoin="round"%s/>',
+		pts, fill, stroke, op_attr, n1(stroke_w or 1.5), dash_attr
+	)
+end
+
+-- Partial completion perimeter along the 6 hex edges starting at -120 deg (top-left).
+local function svg_hex_progress(out, cx, cy, r, frac, col)
 	local p = clamp(frac or 0, 0, 1)
 	if p <= 0.005 then return end
 	local verts = hex_vertices(cx, cy, r, -120)
 	local edge_len = r
-	local total_len = edge_len * 6
-	local rem = p * total_len
+	local rem = p * edge_len * 6
+	local pts = { n1(verts[1][1]) .. "," .. n1(verts[1][2]) }
 	for k = 1, 6 do
 		if rem <= 0 then break end
 		local a = verts[k]
@@ -244,59 +136,17 @@ local function draw_hex_progress(buf, cx, cy, r, frac, col)
 		local t = min(1, rem / edge_len)
 		local ex = a[1] + (b[1] - a[1]) * t
 		local ey = a[2] + (b[2] - a[2]) * t
-		draw_segment(buf, a[1], a[2], ex, ey, 1.8, col)
+		pts[#pts + 1] = n1(ex) .. "," .. n1(ey)
 		rem = rem - edge_len
 	end
+	out[#out + 1] = fmt(
+		'<polyline points="%s" fill="none" stroke="%s" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>',
+		tconcat(pts, " "), col
+	)
 end
 
--- Subtle flat-top hex wallpaper texture behind the Hive.
-local function draw_bg_hex_grid(buf)
-	local r = 22
-	local dx = r * 1.5
-	local dy = r * K * 2
-	for col_i = -1, ceil(W / dx) + 1 do
-		local x = col_i * dx
-		local y_off = (col_i % 2 ~= 0) and (dy * 0.5) or 0
-		for row_i = -1, ceil(H / dy) + 1 do
-			local y = row_i * dy + y_off
-			local verts = hex_vertices(x, y, r, 0)
-			for k = 1, 3 do
-				local a = verts[k]
-				local b = verts[k + 1]
-				draw_segment(buf, a[1], a[2], b[1], b[2], 0.45, C_GRID)
-			end
-		end
-	end
-end
-
-local function fill_triangle(buf, x1, y1, x2, y2, x3, y3, col)
-	local minx = max(0, floor(min(x1, min(x2, x3))) - 1)
-	local maxx = min(W - 1, ceil(max(x1, max(x2, x3))) + 1)
-	local miny = max(0, floor(min(y1, min(y2, y3))) - 1)
-	local maxy = min(H - 1, ceil(max(y1, max(y2, y3))) + 1)
-	local r, g, b, a = col[1], col[2], col[3], col[4]
-	local function edge(ax, ay, bx, by, px, py)
-		return (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-	end
-	local area = edge(x1, y1, x2, y2, x3, y3)
-	if abs(area) < 0.01 then return end
-	local sign = area > 0 and 1 or -1
-	for y = miny, maxy do
-		local py = y + 0.5
-		for x = minx, maxx do
-			local px = x + 0.5
-			if edge(x1, y1, x2, y2, px, py) * sign >= -0.4
-				and edge(x2, y2, x3, y3, px, py) * sign >= -0.4
-				and edge(x3, y3, x1, y1, px, py) * sign >= -0.4
-			then
-				blend_px(buf, x, y, r, g, b, a)
-			end
-		end
-	end
-end
-
--- Curved quadratic Bezier link with optional dashes, arrowhead, or end dot.
-local function draw_curved_link(buf, ax, ay, bx, by, pad_a, pad_b, bend, col, half_w, dashed, arrow, end_dot)
+-- Curved quadratic Bezier link with optional dashes, glow, arrowhead, or end dot.
+local function svg_curved_link(out, ax, ay, bx, by, pad_a, pad_b, bend, col, stroke_op, stroke_w, dashed, arrow, end_dot, glow)
 	local dx = bx - ax
 	local dy = by - ay
 	local dist = sqrt(dx * dx + dy * dy)
@@ -315,40 +165,43 @@ local function draw_curved_link(buf, ax, ay, bx, by, pad_a, pad_b, bend, col, ha
 
 	local ex = arrow and (x2 - tx * 7.5) or x2
 	local ey = arrow and (y2 - ty * 7.5) or y2
+	local d_attr = fmt("M%s %s Q%s %s %s %s", n1(x1), n1(y1), n1(mx), n1(my), n1(ex), n1(ey))
 
-	local steps = 18
-	local px, py = x1, y1
-	local accum = 0
-	local dash_on, dash_off = 6.5, 4.5
-	local period = dash_on + dash_off
-
-	for i = 1, steps do
-		local t = i / steps
-		local omt = 1 - t
-		local nx = omt * omt * x1 + 2 * omt * t * mx + t * t * ex
-		local ny = omt * omt * y1 + 2 * omt * t * my + t * t * ey
-		local slen = sqrt((nx - px) * (nx - px) + (ny - py) * (ny - py))
-		if not dashed or ((accum % period) < dash_on) then
-			draw_segment(buf, px, py, nx, ny, half_w, col)
-		end
-		accum = accum + slen
-		px, py = nx, ny
+	if glow then
+		out[#out + 1] = fmt(
+			'<path d="%s" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="%s" stroke-linecap="round"/>',
+			d_attr, col, n1((stroke_w or 2.4) * 2.4)
+		)
 	end
+
+	local dash_attr = dashed and ' stroke-dasharray="6.5 4.5"' or ""
+	local op_attr = (stroke_op and stroke_op < 0.99) and fmt(' stroke-opacity="%.2f"', stroke_op) or ""
+	out[#out + 1] = fmt(
+		'<path d="%s" fill="none" stroke="%s"%s stroke-width="%s" stroke-linecap="round"%s/>',
+		d_attr, col, op_attr, n1(stroke_w or 2.2), dash_attr
+	)
 
 	if arrow then
 		local base_x = x2 - tx * 9.5
 		local base_y = y2 - ty * 9.5
-		fill_triangle(
-			buf,
-			x2, y2,
-			base_x - ty * 4.5, base_y + tx * 4.5,
-			base_x + ty * 4.5, base_y - tx * 4.5,
-			col
+		local p1x, p1y = base_x - ty * 4.5, base_y + tx * 4.5
+		local p2x, p2y = base_x + ty * 4.5, base_y - tx * 4.5
+		local fill_op = (stroke_op and stroke_op < 0.99) and fmt(' fill-opacity="%.2f"', stroke_op) or ""
+		out[#out + 1] = fmt(
+			'<polygon points="%s,%s %s,%s %s,%s" fill="%s"%s/>',
+			n1(x2), n1(y2), n1(p1x), n1(p1y), n1(p2x), n1(p2y), col, fill_op
 		)
 	end
+
 	if end_dot then
-		fill_circle(buf, x2, y2, 4.2, C_EMBER_GLOW)
-		fill_circle(buf, x2, y2, 2.8, col)
+		out[#out + 1] = fmt(
+			'<circle cx="%s" cy="%s" r="5.6" fill="%s" fill-opacity="0.24"/>',
+			n1(x2), n1(y2), col
+		)
+		out[#out + 1] = fmt(
+			'<circle cx="%s" cy="%s" r="3.1" fill="%s"/>',
+			n1(x2), n1(y2), col
+		)
 	end
 end
 
@@ -377,17 +230,16 @@ local function ment_xy(idx)
 	return OX + cos(rad) * MENT_RX, OY + sin(rad) * MENT_RY
 end
 
--- Renders either "hive" or "mentions" mode and returns { png, slots, width, height }.
--- `model` is prepared by host.luau:
---   mode: "hive" | "mentions"
---   cells: array of { id, title, sub, sub_tone, prog, kind, selected, bees = { {name, art_state, label, is_needs} }, overflow }
---   center: { id, title, sub, sub_tone, prog, selected, bee = {name, art_state, is_needs} }
---   beams: array of { from_id, to_id, kind = "beam"|"wait"|"mention", weight }
---   mentions_nodes: array of { name, art_state, is_needs, selected, count } (max 8 non-coordinator)
---   mentions_edges: array of { from_name, to_name, kind, weight }
+-- Generates crisp theme-aware SVG for either "hive" or "mentions" mode and returns
+-- { svg, mime, slots, width, height }.
 function M.render(model)
-	local buf = new_canvas()
-	draw_bg_hex_grid(buf)
+	-- Include `var(--sb-canvas, #282c34)` so tern-surface's Plates::follows_theme
+	-- returns true and mounts the SVG synchronously with zero worker measurement.
+	local out = {
+		fmt('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d">', W, H, DISPLAY_W, DISPLAY_H),
+		fmt('<rect x="0" y="0" width="%d" height="%d" rx="10" fill="var(--sb-canvas, #282c34)"/>', W, H),
+		BG_GRID_SVG,
+	}
 
 	local slots = {}
 	local mode = model.mode or "hive"
@@ -401,10 +253,11 @@ function M.render(model)
 		pos_by_id[c.id] = { x = OX, y = OY, pad = 42 }
 		pos_by_agent["coordinator"] = pos_by_id[c.id]
 
-		local c_rim = c.selected and C_EMBER or C_WARN_RIM
-		draw_hex(buf, OX, OY, HEX_R, C_QUEEN, c_rim, c.selected and 2.6 or 1.8, false)
+		local c_stroke = c.selected and COL_EMBER or COL_WARN
+		local c_op = c.selected and 1.0 or 0.55
+		svg_hex(out, OX, OY, HEX_R, COL_QUEEN, c_stroke, c_op, c.selected and 2.6 or 1.8, false, c.selected)
 		if (c.prog or 0) > 0 then
-			draw_hex_progress(buf, OX, OY, HEX_R - 4.2, c.prog, C_OK)
+			svg_hex_progress(out, OX, OY, HEX_R - 4.2, c.prog, COL_OK)
 		end
 		slots[#slots + 1] = {
 			slot_class = "hv-slot-c",
@@ -436,33 +289,39 @@ function M.render(model)
 				end
 			end
 
-			local fill = C_CELL
-			local stroke = C_BORDER
+			local fill = COL_CELL
+			local stroke = COL_BORDER
+			local stroke_op = 1.0
 			local dashed = false
 			if cell.kind == "retired" then
-				fill = C_RET
-				stroke = C_BORDER_DIM
+				fill = COL_RET
+				stroke = COL_BORDER_DIM
+				stroke_op = 0.58
 				dashed = true
 			elseif cell.kind == "warn" then
-				fill = C_WARN_FILL
-				stroke = C_WARN_RIM
+				fill = COL_WARN_FILL
+				stroke = COL_WARN
+				stroke_op = 0.58
 			elseif cell.kind == "done" then
-				fill = C_OK_FILL
-				stroke = C_OK
+				fill = COL_OK_FILL
+				stroke = COL_OK
+				stroke_op = 0.88
 			elseif cell.kind == "active" then
-				fill = C_CYAN_FILL
-				stroke = C_CYAN_RIM
+				fill = COL_CYAN_FILL
+				stroke = COL_CYAN
+				stroke_op = 0.55
 			end
 			local sw = 1.5
 			if cell.selected then
-				stroke = C_EMBER
+				stroke = COL_EMBER
+				stroke_op = 1.0
 				sw = 2.6
 				dashed = false
 			end
 
-			draw_hex(buf, x, y, HEX_R, fill, stroke, sw, dashed)
+			svg_hex(out, x, y, HEX_R, fill, stroke, stroke_op, sw, dashed, cell.selected)
 			if (cell.prog or 0) > 0 and cell.kind ~= "retired" then
-				draw_hex_progress(buf, x, y, HEX_R - 4.2, cell.prog, C_OK)
+				svg_hex_progress(out, x, y, HEX_R - 4.2, cell.prog, COL_OK)
 			end
 
 			slots[#slots + 1] = {
@@ -485,10 +344,10 @@ function M.render(model)
 			local b = pos_by_id[link.to_id] or pos_by_agent[link.to_agent]
 			if a and b and (abs(a.x - b.x) > 1 or abs(a.y - b.y) > 1) then
 				if link.kind == "wait" then
-					draw_curved_link(buf, a.x, a.y, b.x, b.y, 32, 34, -14, C_WARN, 1.45, true, true, false)
+					svg_curved_link(out, a.x, a.y, b.x, b.y, 32, 34, -14, COL_WARN, 0.95, 2.3, true, true, false, false)
 				else
 					local bend = (idx % 2 == 0) and -14 or 14
-					draw_curved_link(buf, a.x, a.y, b.x, b.y, 32, 34, bend, C_EMBER, 1.5, false, false, true)
+					svg_curved_link(out, a.x, a.y, b.x, b.y, 32, 34, bend, COL_EMBER, 0.98, 2.5, false, false, true, true)
 				end
 			end
 		end
@@ -508,7 +367,10 @@ function M.render(model)
 		pos["coordinator"] = { x = OX, y = OY, r = 42 }
 
 		-- Subtle orbit guide ring
-		stroke_circle(buf, OX, OY, 148, 0.55, C_GRID)
+		out[#out + 1] = fmt(
+			'<circle cx="%d" cy="%d" r="148" fill="none" stroke="#abb2bf" stroke-opacity="0.09" stroke-width="1" stroke-dasharray="4 6"/>',
+			OX, OY
+		)
 
 		local ring = model.mentions_nodes or {}
 		local n_ring = min(#ring, 8)
@@ -527,20 +389,28 @@ function M.render(model)
 			if a and b and edge.from_name ~= edge.to_name then
 				local bend = (idx % 2 == 0) and -16 or 16
 				if edge.kind == "wait" then
-					draw_curved_link(buf, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, -18, C_WARN, 1.45, true, true, false)
+					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, -18, COL_WARN, 0.95, 2.3, true, true, false, false)
 				elseif edge.kind == "beam" then
-					draw_curved_link(buf, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, C_EMBER, 1.55, false, false, true)
+					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, COL_EMBER, 0.98, 2.6, false, false, true, true)
 				else
-					local w = min(1.8, 0.8 + (edge.weight or 1) * 0.25)
-					draw_curved_link(buf, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, C_BLUE, w, false, true, false)
+					local w = min(3.0, 1.3 + (edge.weight or 1) * 0.35)
+					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, COL_BLUE, 0.76, w, false, true, false, false)
 				end
 			end
 		end
 
 		-- Center queen circle
 		local c = model.center
-		fill_circle(buf, OX, OY, 42, C_QUEEN)
-		stroke_circle(buf, OX, OY, 42, c.selected and 1.4 or 1.0, c.selected and C_EMBER or C_EMBER_GLOW)
+		if c.selected then
+			out[#out + 1] = fmt(
+				'<circle cx="%d" cy="%d" r="45" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="5"/>',
+				OX, OY, COL_EMBER
+			)
+		end
+		out[#out + 1] = fmt(
+			'<circle cx="%d" cy="%d" r="42" fill="%s" stroke="%s" stroke-opacity="%s" stroke-width="%s"/>',
+			OX, OY, COL_QUEEN, COL_EMBER, c.selected and "1.0" or "0.35", c.selected and "2.4" or "1.6"
+		)
 		slots[#slots + 1] = {
 			slot_class = "hv-ment-c",
 			id = "coordinator",
@@ -558,16 +428,28 @@ function M.render(model)
 		for i = 1, n_ring do
 			local node = ring[i]
 			local p = pos[node.name]
-			local fill = node.is_needs and C_WARN_FILL
-				or (node.art_state == "killed" and C_RET)
-				or (node.art_state == "working" and C_CYAN_FILL)
-				or C_CELL
-			local rim = node.selected and C_EMBER
-				or (node.is_needs and C_WARN)
-				or (node.art_state == "working" and C_CYAN_RIM)
-				or C_BORDER
-			fill_circle(buf, p.x, p.y, p.r, fill)
-			stroke_circle(buf, p.x, p.y, p.r, node.selected and 1.4 or 0.9, rim)
+			local fill = node.is_needs and COL_WARN_FILL
+				or (node.art_state == "killed" and COL_RET)
+				or (node.art_state == "working" and COL_CYAN_FILL)
+				or COL_CELL
+			local rim = node.selected and COL_EMBER
+				or (node.is_needs and COL_WARN)
+				or (node.art_state == "working" and COL_CYAN)
+				or COL_BORDER
+			local rim_op = node.selected and "1.0"
+				or (node.is_needs and "0.90")
+				or (node.art_state == "working" and "0.60")
+				or "0.85"
+			if node.selected then
+				out[#out + 1] = fmt(
+					'<circle cx="%s" cy="%s" r="32" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="5"/>',
+					n1(p.x), n1(p.y), COL_EMBER
+				)
+			end
+			out[#out + 1] = fmt(
+				'<circle cx="%s" cy="%s" r="29" fill="%s" stroke="%s" stroke-opacity="%s" stroke-width="%s"/>',
+				n1(p.x), n1(p.y), fill, rim, rim_op, node.selected and "2.4" or "1.5"
+			)
 			slots[#slots + 1] = {
 				slot_class = "hv-ment-" .. tostring((p.slot_idx or i) - 1),
 				id = node.name,
@@ -588,11 +470,12 @@ function M.render(model)
 		end
 	end
 
-	local png = bees.encode_png(W, H, buf)
+	out[#out + 1] = "</svg>"
 	return {
-		png = png,
-		width = W,
-		height = H,
+		svg = tconcat(out),
+		mime = "image/svg+xml",
+		width = DISPLAY_W,
+		height = DISPLAY_H,
 		slots = slots,
 	}
 end

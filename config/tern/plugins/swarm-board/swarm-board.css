@@ -1,4 +1,4 @@
-/* Swarm Board v0.2.1 — Flipped Variant B: Sidebar Left (42%) + Dark-Ember Hive Mission Control Right (58%).
+/* Swarm Board v0.2.2 — Flipped Variant B: Viewport-locked Sidebar Left (42%) + Dark-Ember Vector Hive Right (58%).
    Inherits Tern semantic tokens with dark-ember fallbacks. Zero external resources. */
 
 .sf-region[data-surface='plugin.swarm-board.board'] {
@@ -35,18 +35,57 @@
 }
 
 .sf-main[data-surface='plugin.swarm-board.board'],
+.tv-cover > .sf-main[data-surface='plugin.swarm-board.board'] {
+	background: var(--sb-chrome);
+	padding: 0;
+	border: 0;
+	gap: 0;
+	flex: 1 1 0;
+	min-height: 0;
+	height: 100%;
+	overflow: hidden;
+}
+
 .sf-dock[data-surface='plugin.swarm-board.board'] {
 	background: var(--sb-chrome);
 	padding: 0;
 	border: 0;
 }
 
+@keyframes sbSpin {
+	from { transform: rotate(0deg); }
+	to { transform: rotate(360deg); }
+}
+
+@keyframes sbPulse {
+	0%, 100% { opacity: 1; }
+	50% { opacity: 0.42; }
+}
+
+@keyframes sbShimmer {
+	0%, 100% { opacity: 0.36; }
+	50% { opacity: 0.72; }
+}
+
+@keyframes sbSlideIn {
+	from { opacity: 0; transform: translateY(-6px); }
+	to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes sbFadeIn {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+
 @scope (.sf-region[data-surface='plugin.swarm-board.board']) {
 	.sb-root {
 		display: flex;
 		flex-direction: column;
-		min-height: 100%;
+		flex: 1 1 0;
+		min-height: 0;
 		height: 100%;
+		max-height: 100%;
+		overflow: hidden;
 		padding: 8px;
 		box-sizing: border-box;
 		background: var(--sb-chrome);
@@ -57,7 +96,7 @@
 	}
 
 	.sb-island {
-		flex: 1;
+		flex: 1 1 0;
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
@@ -179,10 +218,18 @@
 		font: 650 10.5px/1.3 var(--mono, ui-monospace, monospace);
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color 0.16s var(--ease),
+			border-color 0.16s var(--ease),
+			color 0.16s var(--ease),
+			transform 0.16s var(--out);
 	}
 	.sb-boards-btn:hover {
 		background: var(--sb-hover);
 		border-color: var(--sb-border);
+	}
+	.sb-boards-btn:active {
+		transform: scale(0.97);
 	}
 	.sb-boards-btn.active {
 		background: var(--sb-ember-soft);
@@ -198,10 +245,76 @@
 		flex: 0 0 auto;
 		background: var(--sb-dim);
 	}
-	.sb-status-dot.warn { background: var(--sb-warn); }
-	.sb-status-dot.working { background: var(--sb-ok); }
+	.sb-status-dot.warn { background: var(--sb-warn); animation: sbPulse 1.8s var(--ease) infinite; }
+	.sb-status-dot.working { background: var(--sb-ok); animation: sbPulse 1.6s var(--ease) infinite; }
 	.sb-status-dot.active { background: var(--sb-cyan); }
 	.sb-status-dot.archived { background: var(--sb-dim); opacity: 0.65; }
+
+	/* ---------- Loading Spinner & Skeletons ---------- */
+	.sb-spinner {
+		display: inline-block;
+		width: 12px;
+		height: 12px;
+		border-radius: 50%;
+		border: 2px solid var(--sb-hairline);
+		border-top-color: var(--sb-ember);
+		flex: 0 0 auto;
+		animation: sbSpin 0.72s linear infinite;
+	}
+	.sb-spinner.sm { width: 10px; height: 10px; border-width: 1.5px; }
+	.sb-spinner.lg { width: 22px; height: 22px; border-width: 2.5px; }
+
+	.sb-loading-banner {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 8px 10px;
+		background: var(--sb-agent);
+		border: 1px solid var(--sb-ember-line);
+		border-radius: var(--sb-r-inner);
+		font-size: 11px;
+		color: var(--sb-fg);
+		animation: sbFadeIn 0.16s var(--ease);
+	}
+	.sb-skel-card {
+		background: var(--sb-canvas);
+		border: 1px solid var(--sb-hairline);
+		border-radius: var(--sb-r-inner);
+		padding: 9px 10px;
+		display: flex;
+		flex-direction: column;
+		gap: 7px;
+	}
+	.sb-skel-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.sb-skel-bar {
+		display: block;
+		height: 9px;
+		border-radius: 4px;
+		background: var(--sb-elev);
+		animation: sbShimmer 1.2s var(--ease) infinite;
+	}
+	.sb-skel-bar.w18 { width: 18%; }
+	.sb-skel-bar.w30 { width: 32%; }
+	.sb-skel-bar.w68 { width: 68%; }
+	.sb-skel-bar.w92 { width: 92%; }
+
+	.sb-hive-loading {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		padding: 28px 36px;
+		background: var(--sb-elev);
+		border: 1px solid var(--sb-hairline);
+		border-radius: var(--sb-r-outer);
+		animation: sbFadeIn 0.18s var(--ease);
+	}
 
 	/* ---------- Auto-Visible Live Swarm Strip (active_count >= 2) ---------- */
 	.sb-board-strip {
@@ -240,14 +353,26 @@
 		font: 550 11px/1.3 var(--mono, ui-monospace, monospace);
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color 0.16s var(--ease),
+			border-color 0.16s var(--ease),
+			color 0.16s var(--ease),
+			transform 0.16s var(--out),
+			opacity 0.16s var(--ease);
 	}
 	.sb-strip-pill:hover {
 		background: var(--sb-hover);
 		border-color: var(--sb-border);
 	}
+	.sb-strip-pill:active {
+		transform: scale(0.97);
+	}
 	.sb-strip-pill.selected {
 		background: var(--sb-ember-soft);
 		border-color: var(--sb-ember-line);
+	}
+	.sb-strip-pill.loading {
+		animation: sbPulse 1.1s var(--ease) infinite;
 	}
 	.sb-strip-pill.needs {
 		border-color: var(--sb-warn-line);
@@ -291,6 +416,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 7px;
+		animation: sbSlideIn 0.18s var(--out);
 	}
 	.sb-picker-bar {
 		display: flex;
@@ -345,10 +471,18 @@
 		border-radius: var(--sb-r-pill);
 		cursor: pointer;
 		min-width: 0;
+		transition:
+			background-color 0.15s var(--ease),
+			border-color 0.15s var(--ease),
+			opacity 0.15s var(--ease),
+			transform 0.15s var(--out);
 	}
 	.sb-picker-row:hover {
 		background: var(--sb-hover);
 		border-color: var(--sb-border);
+	}
+	.sb-picker-row:active {
+		transform: scale(0.99);
 	}
 	.sb-picker-row.selected {
 		background: var(--sb-ember-soft);
@@ -435,20 +569,31 @@
 		color: var(--sb-ok);
 		background: var(--sb-ok-soft);
 		border: 1px solid var(--sb-ok-line);
+		transition:
+			background-color 0.18s var(--ease),
+			border-color 0.18s var(--ease),
+			color 0.18s var(--ease);
 	}
 	.sb-live-pill.replay {
 		color: var(--sb-ember);
 		background: var(--sb-ember-soft);
 		border-color: var(--sb-ember-line);
 	}
+	.sb-live-pill.loading {
+		color: var(--sb-cyan);
+		background: var(--sb-cyan-soft);
+		border-color: var(--sb-cyan-line);
+	}
 	.sb-live-dot {
 		width: 6px;
 		height: 6px;
 		border-radius: 50%;
 		background: var(--sb-ok);
+		animation: sbPulse 2.2s var(--ease) infinite;
 	}
 	.sb-live-pill.replay .sb-live-dot {
 		background: var(--sb-ember);
+		animation: none;
 	}
 	.sb-meta-chip {
 		font-size: 11px;
@@ -474,8 +619,16 @@
 		font: 550 11px/1.3 var(--mono, ui-monospace, monospace);
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color 0.15s var(--ease),
+			border-color 0.15s var(--ease),
+			color 0.15s var(--ease),
+			transform 0.15s var(--out),
+			opacity 0.15s var(--ease);
 	}
 	.sb-btn:hover { background: var(--sb-hover); border-color: var(--sb-border); }
+	.sb-btn:active { transform: scale(0.96); }
+	.sb-btn.loading { color: var(--sb-cyan); animation: sbPulse 1s var(--ease) infinite; }
 	.sb-btn.active {
 		background: var(--sb-ember-soft);
 		border-color: var(--sb-ember-line);
@@ -527,8 +680,14 @@
 		font: 650 11px/1.3 var(--mono, ui-monospace, monospace);
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color 0.16s var(--ease),
+			border-color 0.16s var(--ease),
+			color 0.16s var(--ease),
+			transform 0.15s var(--out);
 	}
 	.sb-seg-btn:hover { color: var(--sb-fg); }
+	.sb-seg-btn:active { transform: scale(0.97); }
 	.sb-seg-btn.active {
 		background: var(--sb-ember-soft);
 		border-color: var(--sb-ember-line);
@@ -537,17 +696,21 @@
 
 	/* ---------- Flipped Variant B Grid: LEFT Sidebar (42%) | RIGHT Hero Hive (58%) ---------- */
 	.sb-grid {
-		flex: 1;
+		flex: 1 1 0;
 		min-height: 0;
+		overflow: hidden;
 		display: flex;
 		flex-direction: row;
 	}
 
-	/* LEFT SIDEBAR (42%) */
+	/* LEFT SIDEBAR (42%) — strictly viewport-bounded so ONLY inner .sb-feed / .sb-tab-pad scroll */
 	.sb-sidebar {
 		flex: 0 0 42%;
 		width: 42%;
 		min-width: 0;
+		min-height: 0;
+		height: 100%;
+		overflow: hidden;
 		display: flex;
 		flex-direction: column;
 		background: var(--sb-chrome);
@@ -670,9 +833,10 @@
 
 	/* Scrollable Signal Feed */
 	.sb-feed {
-		flex: 1;
+		flex: 1 1 0;
 		min-height: 0;
 		overflow-y: auto;
+		scrollbar-width: thin;
 		padding: 4px 10px 14px;
 		display: flex;
 		flex-direction: column;
@@ -700,6 +864,9 @@
 		display: flex;
 		flex-direction: column;
 		gap: 5px;
+		transition:
+			border-color 0.16s var(--ease),
+			background-color 0.16s var(--ease);
 	}
 	.sb-sig-card.blocker {
 		background: var(--sb-warn-soft);
@@ -832,9 +999,10 @@
 
 	/* Reel Tab */
 	.sb-tab-pad {
-		flex: 1;
+		flex: 1 1 0;
 		min-height: 0;
 		overflow-y: auto;
+		scrollbar-width: thin;
 		padding: 8px 10px 14px;
 		display: flex;
 		flex-direction: column;
@@ -925,8 +1093,13 @@
 		border-radius: var(--sb-r-inner);
 		cursor: pointer;
 		min-width: 0;
+		transition:
+			background-color 0.15s var(--ease),
+			border-color 0.15s var(--ease),
+			transform 0.15s var(--out);
 	}
 	.sb-roster-card:hover { background: var(--sb-elev); border-color: var(--sb-border); }
+	.sb-roster-card:active { transform: scale(0.99); }
 	.sb-roster-card.selected { border-color: var(--sb-ember); box-shadow: inset 0 0 0 1px var(--sb-ember-line); }
 	.sb-roster-card.warn { background: var(--sb-warn-soft); border-color: var(--sb-warn-line); }
 	.sb-roster-card.retired { opacity: 0.76; border-style: dashed; }
@@ -964,10 +1137,13 @@
 		line-height: 1.45;
 	}
 
-	/* ---------- RIGHT HERO STAGE (58%): Dark-Ember Hive Mission Control ---------- */
+	/* ---------- RIGHT HERO STAGE (58%): Viewport-locked Dark-Ember Vector Hive ---------- */
 	.sb-stage {
 		flex: 1 1 58%;
 		min-width: 0;
+		min-height: 0;
+		height: 100%;
+		overflow: hidden;
 		display: flex;
 		flex-direction: column;
 		background: var(--sb-canvas);
@@ -1008,28 +1184,35 @@
 		overflow-wrap: anywhere;
 	}
 
-	/* Hive Canvas + Overlaid Interactive Hex Slots */
+	/* Hive Canvas + Overlaid Interactive Hex Slots (always fits in 1 viewport screen) */
 	.sb-hive-wrap {
-		flex: 1;
-		min-height: 300px;
+		flex: 1 1 0;
+		min-height: 0;
 		padding: 10px 14px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		overflow-y: auto;
+		overflow: hidden;
 	}
 	.sb-hive-frame {
 		position: relative;
-		width: 100%;
-		max-width: 620px;
+		width: min(100%, 560px);
+		max-height: 100%;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		animation: sbFadeIn 0.18s var(--ease);
 	}
 	.sb-hive-frame > .sf-image {
 		width: 100%;
+		max-height: 100%;
 		display: block;
 	}
+	.sb-hive-frame > .sf-image > .sf-img-svg,
 	.sb-hive-frame > .sf-image > .sf-img-frame {
 		width: 100%;
 		height: auto;
+		max-height: 100%;
 		display: block;
 		border-radius: 10px;
 		box-shadow: none;
@@ -1095,8 +1278,12 @@
 		padding: 1px 4px;
 		border-radius: 5px;
 		cursor: pointer;
+		transition:
+			background-color 0.15s var(--ease),
+			transform 0.15s var(--out);
 	}
 	.sb-hex-head:hover { background: color-mix(in srgb, var(--sb-hover) 72%, transparent); }
+	.sb-hex-head:active { transform: scale(0.96); }
 	.sb-hex-title {
 		font-size: 10.5px;
 		font-weight: 700;
@@ -1136,8 +1323,12 @@
 		border-radius: 6px;
 		cursor: pointer;
 		max-width: 68px;
+		transition:
+			background-color 0.15s var(--ease),
+			transform 0.16s var(--out);
 	}
-	.sb-bee-hit:hover { background: color-mix(in srgb, var(--sb-hover) 60%, transparent); }
+	.sb-bee-hit:hover { background: color-mix(in srgb, var(--sb-hover) 60%, transparent); transform: translateY(-1px); }
+	.sb-bee-hit:active { transform: scale(0.95); }
 	.sb-bee-hit.focused .sb-bee-lbl {
 		color: var(--sb-ember);
 		border-color: var(--sb-ember-line);
@@ -1251,7 +1442,12 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
+		justify-content: center;
 		gap: 8px;
+	}
+	.sb-empty-fill {
+		flex: 1 1 0;
+		min-height: 0;
 	}
 	.sb-empty-title { font-size: 13px; font-weight: 700; color: var(--sb-fg); }
 
@@ -1261,12 +1457,16 @@
 		.sb-grid { flex-direction: column-reverse; overflow-y: auto; }
 		.sb-sidebar {
 			width: 100%;
+			height: auto;
 			flex: 0 0 auto;
+			overflow: visible;
 			border-right: none;
 			border-top: 1px solid var(--sb-hairline);
 		}
 		.sb-stage {
+			height: auto;
 			flex: 0 0 auto;
+			overflow: visible;
 		}
 		.sb-hive-wrap {
 			min-height: 250px;
