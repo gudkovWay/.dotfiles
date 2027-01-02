@@ -1,0 +1,19 @@
+{"seq": 1, "agent": "coordinator", "text": "Plan the audit.", "time": "2026-12-29T10:00:01Z"}
+{"seq": 2, "agent": "coordinator", "text": "@cleanlint Start with lint.rs.", "time": "2026-12-29T10:00:02Z"}
+{"seq": 3, "agent": "coordinator", "text": "@app-arch @contract Trace app.rs and api.rs.", "time": "2026-12-29T10:00:03Z"}
+{"seq": 4, "agent": "cleanlint", "text": "[done] Lint reviewed.", "time": "2026-12-29T10:00:04Z"}
+{"seq": 5, "agent": "coordinator", "text": "@runtime @perf-sct Trace task.rs and state.rs.", "time": "2026-12-29T10:00:05Z"}
+{"seq": 6, "agent": "coordinator", "text": "@test-aud @monitor Inspect test.rs.", "time": "2026-12-29T10:00:06Z"}
+{"seq": 7, "agent": "app-arch", "text": "[done] App checked.", "time": "2026-12-29T10:00:07Z"}
+{"seq": 8, "agent": "contract", "text": "[done] Boundaries checked.", "time": "2026-12-29T10:00:08Z"}
+{"seq": 9, "agent": "coordinator", "text": "@lib-arch Review lib.rs.", "time": "2026-12-29T10:00:09Z"}
+{"seq": 10, "agent": "runtime", "text": "[done] Task lifecycle checked.", "time": "2026-12-29T10:00:10Z"}
+{"seq": 11, "agent": "coordinator", "text": "@sec-aud Review auth.rs.", "time": "2026-12-29T10:00:11Z"}
+{"seq": 12, "agent": "monitor", "text": "@coordinator [blocked] Which logs?", "time": "2026-12-29T10:00:12Z"}
+{"seq": 13, "agent": "coordinator", "text": "@monitor Use the test logs.", "time": "2026-12-29T10:00:13Z"}
+{"seq": 14, "agent": "perf-sct", "text": "[done] Review complete.", "time": "2026-12-29T10:00:14Z"}
+{"seq": 15, "agent": "test-aud", "text": "[done] Review complete.", "time": "2026-12-29T10:00:15Z"}
+{"seq": 16, "agent": "monitor", "text": "[done] Review complete.", "time": "2026-12-29T10:00:16Z"}
+{"seq": 17, "agent": "lib-arch", "text": "[done] Review complete.", "time": "2026-12-29T10:00:17Z"}
+{"seq": 18, "agent": "sec-aud", "text": "[done] Review complete.", "time": "2026-12-29T10:00:18Z"}
+{"seq": 19, "agent": "coordinator", "text": "Reports collected.", "time": "2026-12-29T10:00:19Z"}

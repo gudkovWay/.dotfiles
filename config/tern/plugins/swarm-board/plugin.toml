@@ -1,7 +1,7 @@
 schema = 1
 id = "swarm-board"
 name = "Swarm Board"
-version = "0.2.2"
+version = "0.3.0"
 description = "Live Antigravity /swarm Mission Control for Tern (Alt+S): dark-ember honeycomb Hive, pixel bees, replay transport, transcript telemetry, and media reel."
 icon = "layers"
 host = "host.luau"

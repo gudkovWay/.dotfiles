@@ -18,8 +18,7 @@ local DISCOVERY_OPEN_MS = 15000
 local DISCOVERY_IDLE_MS = 30000
 local TRANSCRIPT_POLL_MS = 3000
 local IDLE_TRANSCRIPT_POLL_MS = 12000
-local WING_TICK_MS = 750
-local REPLAY_STEP_MS = 650
+local REPLAY_STEP_MS = 1100
 
 local MAX_FILE_BYTES = 4 * 1024 * 1024
 local MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
@@ -551,7 +550,7 @@ end
 
 local function parse_board_tail(raw, member_names)
 	if type(raw) ~= "string" or raw == "" then
-		return {}, 0, "", {}
+		return {}, 0, "", {}, {}
 	end
 	local slice = raw
 	if #slice > TAIL_SLICE_BYTES then
@@ -576,9 +575,16 @@ local function parse_board_tail(raw, member_names)
 		end
 	end
 
+	-- Preserve evidence preceding the first seekable post in the bounded
+	-- tail. A later message must not make a delivered worker start flying.
+	local earlier = {}
 	if #msgs > MAX_STORED_MESSAGES then
 		local trimmed = {}
 		local start = #msgs - MAX_STORED_MESSAGES + 1
+		for i = 1, start - 1 do
+			local msg = msgs[i]
+			if msg.is_done then earlier[msg.agent] = msg.seq end
+		end
 		for i = start, #msgs do
 			trimmed[#trimmed + 1] = msgs[i]
 		end
@@ -611,12 +617,12 @@ local function parse_board_tail(raw, member_names)
 		head = msgs[#msgs].seq
 		last_time = msgs[#msgs].time
 	end
-	return msgs, head, last_time, frames
+	return msgs, head, last_time, frames, earlier
 end
 
 -- Bug 1 fix: parse BOTH modern { goal: { title, line }, tasks: { [agent]: str }, threads: [...] }
 -- AND legacy { goal: str, groups: [...] } cleanly without ever emitting "table: 0x...".
-local function parse_plan(plan_doc, members_by_name, messages)
+local function parse_plan(plan_doc, messages, earlier)
 	local out = {
 		goal_title = "",
 		goal_line = "",
@@ -638,7 +644,7 @@ local function parse_plan(plan_doc, members_by_name, messages)
 	end
 
 	-- Track agents that have posted [done].
-	local done_agents = {}
+	local done_agents = table.clone(earlier)
 	for _, msg in ipairs(messages) do
 		if msg.is_done then
 			done_agents[msg.agent] = true
@@ -675,8 +681,7 @@ local function parse_plan(plan_doc, members_by_name, messages)
 				end
 				local done_n = 0
 				for _, tn in ipairs(task_list) do
-					local mem = members_by_name[tn]
-					if done_agents[tn] or (mem and mem.state == "killed") then
+					if done_agents[tn] then
 						done_n = done_n + 1
 					end
 				end
@@ -717,8 +722,7 @@ local function parse_plan(plan_doc, members_by_name, messages)
 				local done_n = is_done and total_n or 0
 				if not is_done and #task_list > 0 then
 					for _, tn in ipairs(task_list) do
-						local mem = members_by_name[tn]
-						if done_agents[tn] or (mem and mem.state == "killed") then
+						if done_agents[tn] then
 							done_n = done_n + 1
 						end
 					end
@@ -751,7 +755,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		member_names[tostring(name)] = true
 	end
 
-	local messages, head, last_post_time, frames = parse_board_tail(board_raw, member_names)
+	local messages, head, last_post_time, frames, earlier = parse_board_tail(board_raw, member_names)
 
 	local created_at = tostring(swarm_meta.created_at or "")
 	local members = {}
@@ -841,7 +845,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		end
 	end
 
-	local plan = parse_plan(plan_doc, members_by_name, messages)
+	local plan = parse_plan(plan_doc, messages, earlier)
 
 	-- Map each member & message to its thread_id.
 	local agent_thread = {}
@@ -940,10 +944,12 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 
 	local board_len = #board_raw
 	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
-	local etag = conv_id .. ":" .. tostring(head) .. ":" .. tostring(board_len)
-		.. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed)
-		.. ":" .. tostring(plan.task_done) .. "/" .. tostring(plan.task_total)
-		.. ":" .. (attention and tostring(attention.seq) or "0")
+	-- Equal counters do not imply the same assignments or titles.
+	local previous = state.cache[conv_id]
+	local unchanged = previous and previous.is_full and previous.members_raw == members_raw
+		and previous.plan_raw == plan_raw and previous.board_len == board_len and previous.board_tail == board_tail
+	if not unchanged then state.revision = (state.revision or 0) + 1 end
+	local etag = unchanged and previous.data.etag or conv_id .. ":" .. tostring(state.revision)
 
 	local data = {
 		id = conv_id,
@@ -971,6 +977,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		attention = attention,
 		plan = plan,
 		messages = messages,
+		earlier = earlier,
 		frames = frames,
 	}
 
@@ -1789,12 +1796,26 @@ local function resolve_swarm(bstate, allow_sync_upgrade)
 	return nil
 end
 
+local function first_post(sw)
+	return sw.messages[1] and sw.messages[1].seq or sw.head
+end
+
+-- Sequence numbers can have gaps; step through actual posts, not integers.
+local function step_post(sw, seq, direction)
+	local count = #sw.messages
+	for i = 1, count do
+		local msg = sw.messages[direction > 0 and i or count + 1 - i]
+		if (msg.seq - seq) * direction > 0 then return msg.seq end
+	end
+	return direction > 0 and sw.head or first_post(sw)
+end
+
 local function effective_replay_seq(bstate, sw)
 	if not sw or sw.head <= 0 then return 0 end
 	if bstate.is_live or not bstate.replay_seq then
 		return sw.head
 	end
-	if bstate.replay_seq < 1 then return 1 end
+	if bstate.replay_seq < first_post(sw) then return first_post(sw) end
 	if bstate.replay_seq > sw.head then return sw.head end
 	return bstate.replay_seq
 end
@@ -1856,8 +1877,7 @@ local function get_frame_blob(bstate, cx, frame)
 end
 
 local function bee_image_node(bstate, cx, name, art_state, scale, click_act)
-	local frame = (art_state == "working" or art_state == "needs_you") and (bstate.wing_frame or 0) or 0
-	local blob, w, h = bees.get_bee_blob(bstate, cx, name, art_state, frame, scale)
+	local blob, w, h = bees.get_bee_blob(bstate, cx, name, art_state, scale)
 	if not blob then
 		return ui.el("span", { class = "sb-seq-tag", text = "@" .. tostring(name):sub(1, 3) })
 	end
@@ -1899,22 +1919,32 @@ local function btn(text, act, extra_cls, title, disabled, key)
 	return ui.el("button", props)
 end
 
--- Build Hive / Mentions rasterization model at the active replay_seq.
+-- During replay only events up to the playhead are evidence. In particular
+-- members.json is a live snapshot, not a history of when workers arrived.
 local function build_hive_model(bstate, sw, seq)
-	local done_at_seq = {}
-	local active_msg = nil
-	local wait_links = {}
+	local live = bstate.is_live
+	local mentions = bstate.graph_mode == "mentions"
+	local arrived, done, blocked = table.clone(sw.earlier), table.clone(sw.earlier), {}
+	local active_msg, attention
 	local mention_counts = {}
 	local mention_edges_map = {}
 
 	for _, msg in ipairs(sw.messages) do
 		if msg.seq <= seq then
 			active_msg = msg
-			if msg.is_done then
-				done_at_seq[msg.agent] = true
+			arrived[msg.agent] = arrived[msg.agent] or msg.seq
+			if msg.agent == "coordinator" then
+				attention = nil
+				table.clear(blocked)
+			elseif msg.is_stall or (not msg.is_done and msg.clean_text:find("@coordinator", 1, true) and msg.clean_text:find("?", 1, true)) then
+				attention = msg
+				blocked[msg.agent] = true
 			end
+			if msg.is_done then done[msg.agent] = msg.seq end
 			for _, mt in ipairs(msg.mentions) do
 				if mt ~= "all" and sw.members_by_name[mt] then
+					arrived[mt] = arrived[mt] or msg.seq
+					if not mentions then continue end
 					local key = msg.agent .. "\0" .. mt
 					local e = mention_edges_map[key]
 					if not e then
@@ -1933,259 +1963,161 @@ local function build_hive_model(bstate, sw, seq)
 		end
 	end
 
-	-- Determine member art state at seq.
+	if live then attention = sw.attention end
+	local function needs(m)
+		if live then return m.is_needs end
+		return blocked[m.name] == true
+	end
 	local function member_art_at(m)
-		if bstate.is_live then
-			return bees.art_state(m.name, m.state, m.is_needs)
-		end
+		if live then return bees.art_state(m.name, m.state, m.is_needs) end
+		if needs(m) then return "needs_you" end
 		if m.name == "coordinator" then return "landed" end
-		if m.is_needs and sw.attention and seq >= sw.attention.seq then return "needs_you" end
-		if done_at_seq[m.name] then
-			return m.state == "killed" and "killed" or "parked"
-		end
-		if active_msg and active_msg.agent == m.name then return "working" end
-		return bees.art_state(m.name, m.state, false)
+		return done[m.name] and "parked" or "working"
 	end
 
-	local retired_members = {}
-	local live_workers = {}
+	local cells, assigned, workers = {}, {}, {}
+	local function add_cell(id, title, names, finished, total, first, kind)
+		if #cells >= 6 then return end
+		local visible, working, warn, fresh, stopped = {}, false, false, false, false
+		for _, name in ipairs(names) do
+			local m = sw.members_by_name[name]
+			local art = member_art_at(m)
+			local active = not done[name] and art == "working"
+			if active then working = true end
+			if done[name] == seq then fresh = true end
+			if live and not done[name] and (m.state == "killed" or m.state == "stopped") then stopped = true end
+			if needs(m) then warn = true end
+			if #visible < 2 then
+				visible[#visible + 1] = {
+					name = name, art_state = art, is_needs = needs(m),
+					active = active, delivered = done[name] ~= nil,
+					file = active and (sw.plan.tasks[name] or ""):match("([%w_%-]+%.[%a][%w]+)") or nil,
+					label = "@" .. truncate(name, #names > 1 and 9 or 14),
+				}
+			end
+		end
+		local sub = string.format("%d/%d", finished, total)
+		if kind == "retired" then
+			sub = tostring(#names) .. " retired"
+		elseif warn then
+			kind, sub = "warn", "needs you"
+		elseif finished == total and total > 0 then
+			kind, sub = "done", sub .. " sealed"
+		elseif stopped then
+			kind, sub = "warn", sub .. " stopped"
+		elseif working then
+			kind, sub = "active", sub .. " active"
+		else
+			kind, sub = "idle", sub .. " waiting"
+		end
+		cells[#cells + 1] = {
+			id = id, title = title, sub = sub, kind = kind, fresh = fresh,
+			prog = total > 0 and finished / total or 0,
+			selected = bstate.thread_filter == id,
+			bees = visible, overflow = #names - #visible,
+			building = first == seq and kind == "active",
+		}
+	end
+
+	local total, finished, started = sw.plan.task_total, 0, 0
+	for _, th in ipairs(sw.plan.threads) do
+		local names, first, count = {}, nil, 0
+		for _, name in ipairs(th.tasks) do
+			local m = sw.members_by_name[name]
+			assigned[name] = true
+			if done[name] then count = count + 1 end
+			if arrived[name] then first = math.min(first or seq, arrived[name]) end
+			if m and m.role ~= "coordinator" and (live or arrived[name]) then
+				names[#names + 1] = name
+			end
+		end
+		if live then count = th.done end
+		finished = finished + count
+		if first or (live and (#names > 0 or count > 0 or #th.tasks == 0)) then
+			started = started + 1
+			add_cell(th.id, th.title, names, count, th.total, first)
+		end
+	end
+
+	local unassigned, retired = {}, {}
 	for _, m in ipairs(sw.members) do
-		if m.role ~= "coordinator" then
-			if m.state == "killed" then
-				retired_members[#retired_members + 1] = m
-			else
-				live_workers[#live_workers + 1] = m
+		if m.role ~= "coordinator" and (live or arrived[m.name]) then
+			workers[#workers + 1] = m
+			if not assigned[m.name] then
+				local group = live and m.state == "killed" and retired or unassigned
+				group[#group + 1] = m.name
 			end
 		end
 	end
+	-- Groups outside the six visible slots still contribute to progress.
+	if #unassigned > 0 then
+		local count = 0
+		for _, name in ipairs(unassigned) do
+			if done[name] then count = count + 1 end
+		end
+		add_cell("_active", "Workers", unassigned, count, #unassigned)
+		if total == 0 then total, finished = #unassigned, count end
+	end
+	if #retired > 0 then add_cell("_retired", "Retired", retired, 0, 0, nil, "retired") end
 
-	-- Build cells (up to 5 thread hexes + 1 Retired hex if retired members exist, else up to 6 thread hexes).
-	local cells = {}
-	local assigned = {}
-	local max_threads = (#retired_members > 0) and 5 or 6
-	local total_tasks = 0
-	local total_done = 0
-
-	if #sw.plan.threads > 0 then
-		for i = 1, math.min(#sw.plan.threads, max_threads) do
-			local th = sw.plan.threads[i]
-			local all_names = {}
-			local live_in_th = {}
-			local any_working = false
-			local any_needs = false
-			local th_done = 0
-			for _, tn in ipairs(th.tasks) do
-				local m = sw.members_by_name[tn]
-				if m and m.role ~= "coordinator" then
-					all_names[#all_names + 1] = m.name
-					assigned[m.name] = true
-					if m.state ~= "killed" then
-						live_in_th[#live_in_th + 1] = m
-						if m.state == "working" then any_working = true end
-						if m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)) then
-							any_needs = true
-						end
-					end
-					if done_at_seq[m.name] or (bstate.is_live and m.state == "killed") then
-						th_done = th_done + 1
-					end
-				else
-					if th.status == "done" then th_done = th_done + 1 end
-				end
-			end
-			-- If all task members in this thread were retired, still show up to 2 of them inside the done thread.
-			local display_mems = live_in_th
-			if #display_mems == 0 then
-				display_mems = {}
-				for _, tn in ipairs(th.tasks) do
-					local m = sw.members_by_name[tn]
-					if m and m.role ~= "coordinator" then
-						display_mems[#display_mems + 1] = m
-					end
-				end
-			end
-
-			local th_total = math.max(1, #th.tasks)
-			total_tasks = total_tasks + th_total
-			total_done = total_done + th_done
-			local prog = th_done / th_total
-
-			local visible_bees = {}
-			for j = 1, math.min(2, #display_mems) do
-				local m = display_mems[j]
-				visible_bees[#visible_bees + 1] = {
-					name = m.name,
-					art_state = member_art_at(m),
-					is_needs = m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)),
-					label = "@" .. truncate(m.name, 10),
-				}
-			end
-			local overflow = math.max(0, #display_mems - #visible_bees)
-
-			local kind = "idle"
-			local sub = string.format("%d/%d", th_done, th_total)
-			local sub_tone = "muted"
-			if any_needs then
-				kind = "warn"
-				sub = "needs you"
-				sub_tone = "warn"
-			elseif prog >= 1.0 then
-				kind = "done"
-				sub = sub .. " done"
-				sub_tone = "ok"
-			elseif any_working then
-				kind = "active"
-				sub = sub .. " active"
-				sub_tone = "cyan"
-			end
-
-			cells[#cells + 1] = {
-				id = th.id,
-				title = truncate(th.title, 15),
-				sub = sub,
-				sub_tone = sub_tone,
-				prog = prog,
-				kind = kind,
-				selected = bstate.thread_filter == th.id,
-				bees = visible_bees,
-				all_names = all_names,
-				overflow = overflow,
-			}
+	local planned = #sw.plan.threads
+	local complete = total > 0 and finished == total and not attention
+	for _, name in ipairs(unassigned) do
+		if not done[name] then complete = false end
+	end
+	for _, cell in ipairs(cells) do
+		if cell.kind ~= "done" and cell.kind ~= "retired" then complete = false end
+	end
+	local phase, caption = 1, sw.plan.goal_line
+	if attention then
+		phase, caption = 3, "Waiting on @coordinator · @" .. attention.agent
+	elseif complete then
+		if (not live and active_msg and active_msg.is_done) or (live and bstate.returning == sw.etag) then
+			phase, caption = 5, "Returning to the queen"
+		else
+			phase, caption = 6, string.format("Mission complete · %d/%d done", finished, total)
+		end
+	elseif #cells == 0 then
+		caption = "Coordinator is planning the mission"
+	elseif finished > 0 and started == planned and finished * 2 >= total then
+		phase, caption = 4, "Collecting findings from the last agents"
+	elseif finished == 0 and started < planned and (not active_msg or active_msg.agent == "coordinator") then
+		phase, caption = 2, "Building the hive"
+	else
+		phase, caption = 3, "Collecting findings"
+	end
+	if phase >= 2 and phase <= 4 and not attention and active_msg then
+		local agent = active_msg.agent
+		if agent == "coordinator" and #active_msg.mentions > 0 then
+			caption = "Delegating to @" .. table.concat(active_msg.mentions, ", @")
+		elseif agent ~= "coordinator" then
+			caption = "@" .. agent .. " · " .. one_line(active_msg.clean_text, 64)
 		end
 	end
-
-	-- Put any unassigned live workers into an "Active" hex if space remains.
-	local unassigned = {}
-	for _, m in ipairs(live_workers) do
-		if not assigned[m.name] then
-			unassigned[#unassigned + 1] = m
-		end
-	end
-	if #unassigned > 0 and #cells < max_threads then
-		local visible_bees = {}
-		local all_names = {}
-		local any_working, any_needs = false, false
-		for i, m in ipairs(unassigned) do
-			all_names[#all_names + 1] = m.name
-			if m.state == "working" then any_working = true end
-			if m.is_needs then any_needs = true end
-			if i <= 2 then
-				visible_bees[#visible_bees + 1] = {
-					name = m.name,
-					art_state = member_art_at(m),
-					is_needs = m.is_needs,
-					label = "@" .. truncate(m.name, 10),
-				}
-			end
-		end
-		cells[#cells + 1] = {
-			id = "_active",
-			title = "Workers",
-			sub = tostring(#unassigned) .. " live",
-			sub_tone = any_needs and "warn" or (any_working and "cyan" or "muted"),
-			prog = 0,
-			kind = any_needs and "warn" or (any_working and "active" or "idle"),
-			selected = false,
-			bees = visible_bees,
-			all_names = all_names,
-			overflow = math.max(0, #unassigned - #visible_bees),
-		}
-	end
-
-	-- Add Retired hex if any killed workers exist.
-	if #retired_members > 0 and #cells < 6 then
-		local visible_bees = {}
-		local all_names = {}
-		for i, m in ipairs(retired_members) do
-			all_names[#all_names + 1] = m.name
-			if i <= 2 then
-				visible_bees[#visible_bees + 1] = {
-					name = m.name,
-					art_state = "killed",
-					is_needs = false,
-					label = "@" .. truncate(m.name, 10),
-				}
-			end
-		end
-		cells[#cells + 1] = {
-			id = "_retired",
-			title = "Retired",
-			sub = tostring(#retired_members) .. " retired",
-			sub_tone = "muted",
-			prog = 0,
-			kind = "retired",
-			selected = false,
-			bees = visible_bees,
-			all_names = all_names,
-			overflow = math.max(0, #retired_members - #visible_bees),
-		}
-	end
-
-	-- Center Queen hex
-	local coord = sw.members_by_name["coordinator"]
-	local overall_prog = total_tasks > 0 and (total_done / total_tasks) or (sw.killed > 0 and sw.alive_workers == 0 and 1 or 0)
-	local needs_now = sw.attention ~= nil and (bstate.is_live or seq >= sw.attention.seq)
-	local c_sub = total_tasks > 0
-		and (string.format("%d/%d", total_done, total_tasks) .. (needs_now and " · !" or " done"))
-		or (needs_now and "needs you" or ("#" .. tostring(seq)))
+	local coord = sw.members_by_name.coordinator
 	local center = {
-		id = "all",
-		title = "Coordinator",
-		sub = c_sub,
-		sub_tone = needs_now and "warn" or (overall_prog >= 1 and "ok" or "muted"),
-		prog = overall_prog,
+		id = "all", title = "Coordinator",
+		sub = total > 0 and string.format("%d/%d done", finished, total) or ("#" .. tostring(seq)),
+		sub_tone = attention and "warn" or "muted",
+		prog = total > 0 and finished / total or 0,
 		selected = bstate.agent_filter == "coordinator",
 		bee = {
-			name = "coordinator",
-			art_state = coord and member_art_at(coord) or "landed",
-			is_needs = needs_now,
-			label = "@coordinator",
+			name = "coordinator", art_state = coord and member_art_at(coord) or "landed",
+			is_needs = attention ~= nil, label = "@coordinator",
 		},
 	}
 
-	-- Beams & waiting_on arrows
-	local beams = {}
-	if needs_now and sw.attention then
-		beams[#beams + 1] = {
-			from_agent = sw.attention.agent,
-			to_id = "all",
-			kind = "wait",
-		}
-	end
-	if active_msg then
-		local beam_msg = active_msg
-		-- If the latest message is a wait arrow, also shine the previous Ember beam if available.
-		if needs_now and active_msg.kind == "needs" and #sw.messages >= 2 then
-			for i = #sw.messages, 1, -1 do
-				if sw.messages[i].seq < seq and #sw.messages[i].mentions > 0 then
-					beam_msg = sw.messages[i]
-					break
-				end
-			end
-		end
-		for _, mt in ipairs(beam_msg.mentions) do
-			if mt ~= "all" and sw.members_by_name[mt] then
-				beams[#beams + 1] = {
-					from_agent = beam_msg.agent,
-					to_agent = mt,
-					kind = "beam",
-				}
-			end
-		end
-	end
-
 	-- Mentions graph nodes & edges
 	local mentions_nodes = {}
-	for _, m in ipairs(sw.members) do
-		if m.name ~= "coordinator" then
-			mentions_nodes[#mentions_nodes + 1] = {
-				name = m.name,
-				art_state = member_art_at(m),
-				is_needs = m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)),
-				selected = bstate.agent_filter == m.name,
-				count = mention_counts[m.name] or 0,
-			}
-		end
+	for _, m in ipairs(workers) do
+		if not mentions then break end
+		mentions_nodes[#mentions_nodes + 1] = {
+			name = m.name,
+			art_state = member_art_at(m),
+			is_needs = needs(m),
+			selected = bstate.agent_filter == m.name,
+			count = mention_counts[m.name] or 0,
+		}
 	end
 	local mentions_edges = {}
 	for _, e in pairs(mention_edges_map) do
@@ -2205,11 +2137,23 @@ local function build_hive_model(bstate, sw, seq)
 		return a.to_name < b.to_name
 	end)
 
+	if mentions and not attention then
+		caption = string.format("Mentions · %d %s · %d %s", #mentions_edges, #mentions_edges == 1 and "link" or "links",
+			#workers, #workers == 1 and "agent" or "agents")
+	end
+	local start = sw.messages[1] and parse_timestamp_epoch(sw.messages[1].time)
+	local current = active_msg and parse_timestamp_epoch(active_msg.time)
+	local elapsed = start and current and current >= start and current - start
 	return {
-		mode = bstate.graph_mode,
+		mode = bstate.graph_mode, swarm = sw.id,
+		moving = not live or sw.working > 0,
+		clock = elapsed and string.format("%02d:%02d", math.floor(elapsed / 60), elapsed % 60) or nil,
 		center = center,
 		cells = cells,
-		beams = beams,
+		phase = phase, caption = caption,
+		agents = #workers, started = planned > 0 and started or #cells,
+		planned = planned > 0 and planned or #cells,
+		done = finished, total = total,
 		mentions_nodes = mentions_nodes,
 		mentions_edges = mentions_edges,
 	}
@@ -2218,13 +2162,27 @@ end
 -- Generate and cache Hive/Mentions vector SVG blobs in a bounded 48-entry cache
 -- so switching boards, toggling Hive<->Mentions, and scrubbing Replay stay instant.
 local function get_hive_rendered(bstate, cx, sw, seq)
+	local last = bstate.hive_cache and bstate.hive_cache.mission
+	-- A live board can end on the last worker report, with no subsequent
+	-- coordinator post. Settle once, without polling or replaying on reopen.
+	if bstate.is_live and last and last.swarm == sw.id and last.phase < 5
+		and sw.plan.task_total > 0 and sw.plan.task_done == sw.plan.task_total
+		and not sw.attention and bstate.returning ~= sw.etag then
+		local revision, id = sw.etag, sw.id
+		bstate.returning = revision
+		tern.timer(1050, function()
+			if state.block_states[bstate.id] ~= bstate or bstate.returning ~= revision then return end
+			bstate.returning = nil
+			if bstate.swarm_id == id and bstate.is_live then bstate.cx:render() end
+		end)
+	end
 	local cache_key = table.concat({
 		sw.etag,
 		tostring(seq),
 		bstate.graph_mode,
 		tostring(bstate.thread_filter or ""),
 		tostring(bstate.agent_filter or ""),
-		tostring(bstate.is_live),
+		tostring(bstate.is_live), tostring(bstate.returning == sw.etag),
 	}, "|")
 
 	bstate.hive_cache_map = bstate.hive_cache_map or {}
@@ -2237,21 +2195,19 @@ local function get_hive_rendered(bstate, cx, sw, seq)
 
 	local model = build_hive_model(bstate, sw, seq)
 	local res = hive.render(model)
-	local blob_id = nil
-	if cx and cx.blob and res.svg then
-		local ok, id = pcall(function()
-			return cx:blob(res.svg, res.mime or "image/svg+xml")
-		end)
-		if ok and id then
-			blob_id = id
-		end
+	-- Each flight is its own content-addressed image. Another worker's
+	-- message must not remount this bee and reset its animation to frame 0.
+	for _, layer in ipairs(res.flights or {}) do
+		layer.blob = cx:blob(layer.svg, res.mime)
+		layer.svg = nil
 	end
 	local entry = {
-		key = cache_key,
-		blob = blob_id,
+		blob = cx:blob(res.svg, res.mime),
+		flights = res.flights,
 		width = res.width,
 		height = res.height,
 		slots = res.slots,
+		mission = model,
 	}
 	if #bstate.hive_cache_order >= HIVE_CACHE_MAX then
 		local oldest = table.remove(bstate.hive_cache_order, 1)
@@ -2873,6 +2829,8 @@ local function build_board_view(bstate, cx)
 	local is_loading = (bstate.loading_swarm_id == sw.id) or (not sw.is_full)
 	local now_s = now_epoch_sec()
 	local seq = effective_replay_seq(bstate, sw)
+	local rendered = not is_loading and get_hive_rendered(bstate, cx, sw, seq) or nil
+	local mission = rendered and rendered.mission
 	local active_list, needs_list = classify_swarms(now_s)
 	local active_n = #active_list
 	local total_n = #state.swarms
@@ -2916,8 +2874,8 @@ local function build_board_view(bstate, cx)
 		})
 	end
 
-	local done_str = sw.plan.task_total > 0
-		and string.format("%d/%d done · head #%d", sw.plan.task_done, sw.plan.task_total, sw.head)
+	local done_str = mission and mission.total > 0
+		and string.format("%d/%d done · head #%d", mission.done, mission.total, sw.head)
 		or string.format("%d run · %d wait · #%d", sw.working, sw.waiting, sw.head)
 
 	local top_right = {}
@@ -3035,29 +2993,27 @@ local function build_board_view(bstate, cx)
 
 	local sidebar = ui.el("aside", { class = "sb-sidebar" }, sidebar_children)
 
-	-- 3. RIGHT HERO STAGE (~58%): Goal Strip + Hive Canvas + Legend + Replay Bar
-	local kicker_parts = { "Mission" }
-	if sw.plan.task_total > 0 then
-		kicker_parts[#kicker_parts + 1] = string.format("%d/%d done", sw.plan.task_done, sw.plan.task_total)
-	end
-	kicker_parts[#kicker_parts + 1] = tostring(sw.working) .. " working"
-	kicker_parts[#kicker_parts + 1] = tostring(sw.waiting) .. " waiting"
-	if sw.attention then
-		kicker_parts[#kicker_parts + 1] = "1 needs @coordinator"
-	end
-
+	-- Mission header, cells and phase rail share one playhead snapshot.
+	local phase = mission and mission.phase or 1
+	local summary = mission and string.format("Mission · %s%d %s · %d/%d %s",
+		mission.total > 0 and string.format("%d/%d done · ", mission.done, mission.total) or "",
+		mission.agents, mission.agents == 1 and "agent" or "agents",
+		mission.started, mission.planned, mission.planned == 1 and "cell" or "cells") or "Mission"
 	local goal_left_children = {
-		ui.el("div", { class = "sb-kicker", text = table.concat(kicker_parts, " · ") }),
+		ui.el("div", { class = "sb-kicker", text = summary }),
 		ui.el("div", {
 			class = "sb-goal-title",
 			text = sw.plan.goal_title ~= "" and sw.plan.goal_title or sw.title,
+			title = sw.plan.goal_line,
+		}),
+		ui.el("div", {
+			class = "sb-goal-line",
+			text = mission and mission.caption or sw.plan.goal_line,
+			title = sw.plan.goal_line,
 		}),
 	}
-	if sw.plan.goal_line ~= "" then
-		goal_left_children[#goal_left_children + 1] = ui.el("div", { class = "sb-goal-line", text = sw.plan.goal_line })
-	end
 
-	local goal_strip = ui.el("div", { class = "sb-goal-strip" }, {
+	local goal_strip = ui.el("div", { class = "sb-goal-strip" .. (phase == 6 and " complete" or "") }, {
 		ui.el("div", { class = "sb-goal-left" }, goal_left_children),
 		ui.el("div", { class = "sb-seg" }, {
 			ui.el("button", {
@@ -3082,19 +3038,27 @@ local function build_board_view(bstate, cx)
 			ui.el("div", { class = "sb-goal-line", text = truncate(sw.title, 48) }),
 		})
 	else
-		local rendered = get_hive_rendered(bstate, cx, sw, seq)
 		local overlay_nodes = {}
+		for _, layer in ipairs(rendered.flights or {}) do
+			overlay_nodes[#overlay_nodes + 1] = ui.el("div", {
+				class = layer.building and "sb-route launching" or "sb-route", key = "route_" .. layer.id,
+			}, {
+				ui.node("image", { blob = layer.blob, w = rendered.width, h = rendered.height, alt = "@" .. layer.name }),
+			})
+		end
 		for _, slot in ipairs(rendered.slots) do
 			local slot_cls = (slot.is_mentions and "sb-ment-slot " or "sb-hex-slot ") .. slot.slot_class
 			local bee_scale = slot.is_queen and 3 or 2
-			-- For 2-bee hexes, keep 2x crisp pixel bees unless narrow; never below 1x.
+			if slot.kind then slot_cls = slot_cls .. " " .. slot.kind end
+			if not slot.is_mentions and phase >= 5 then slot_cls = slot_cls .. " returned" end
 			local bees_row = {}
 			for _, b in ipairs(slot.bees) do
 				local click_act = "bee:" .. b.name
 				local hit_cls = "sb-bee-hit" .. (bstate.focused_bee == b.name and " focused" or "")
-				local hit_children = {
-					bee_image_node(bstate, cx, b.name, b.art_state, bee_scale, click_act),
-				}
+				local hit_children = {}
+				if slot.is_mentions then
+					hit_children[1] = bee_image_node(bstate, cx, b.name, b.art_state, bee_scale, click_act)
+				end
 				if not slot.is_queen or slot.is_mentions then
 					hit_children[#hit_children + 1] = ui.el("span", {
 						class = "sb-bee-lbl" .. (b.is_needs and " warn" or ""),
@@ -3122,13 +3086,13 @@ local function build_board_view(bstate, cx)
 					slot_children[#slot_children + 1] = ui.el("span", { class = "sb-hex-sub", text = slot.sub })
 				end
 			elseif slot.is_queen then
-				-- Queen center hex: 3x Queen bee on top, Coordinator + progress below
+				-- Keep hits separate from moving artwork: labels never chase a bee.
 				slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
 				slot_children[#slot_children + 1] = ui.el("div", {
 					class = "sb-hex-head",
 					actions = { click = "filter:clear" },
 				}, {
-					ui.el("span", { class = "sb-hex-title", text = slot.title }),
+					ui.el("span", { class = "sb-hex-title", text = phase == 6 and "COMPLETE" or slot.title }),
 					ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
 				})
 			else
@@ -3136,9 +3100,10 @@ local function build_board_view(bstate, cx)
 				local hex_act = (slot.id == "_retired" or slot.id == "_active") and "tab:roster" or ("thread:" .. slot.id)
 				slot_children[#slot_children + 1] = ui.el("div", {
 					class = "sb-hex-head",
+					title = slot.title,
 					actions = { click = hex_act },
 				}, {
-					ui.el("span", { class = "sb-hex-title", text = slot.title }),
+					ui.el("span", { class = "sb-hex-title", text = truncate(slot.title, 16) }),
 					ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
 				})
 				slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
@@ -3147,11 +3112,14 @@ local function build_board_view(bstate, cx)
 			overlay_nodes[#overlay_nodes + 1] = ui.el("div", {
 				class = slot_cls,
 				key = "slot_" .. slot.slot_class .. "_" .. tostring(slot.id),
+				title = slot.title .. " · " .. slot.sub,
 			}, slot_children)
 		end
 
 		if rendered.blob then
-			hive_canvas = ui.el("div", { class = "sb-hive-frame", key = "hive_" .. sw.short_id .. "_" .. bstate.graph_mode }, {
+			local motion = (not bstate.is_live and not bstate.playing) and " paused" or ""
+			if bstate.playing then motion = bstate.replay_speed == 2 and " fast" or (bstate.replay_speed == 0.5 and " slow" or "") end
+			hive_canvas = ui.el("div", { class = "sb-hive-frame " .. bstate.graph_mode .. motion, key = "hive_" .. sw.short_id .. "_" .. bstate.graph_mode }, {
 				ui.node("image", {
 					blob = rendered.blob,
 					w = rendered.width,
@@ -3165,42 +3133,36 @@ local function build_board_view(bstate, cx)
 		end
 	end
 
-	-- Legend Strip
-	local filter_readout = bstate.thread_filter and ("Filtered: #" .. bstate.thread_filter)
-		or (bstate.agent_filter and ("Filtered: @" .. bstate.agent_filter) or "Click hex or bee to filter")
-
-	local legend_strip = ui.el("div", { class = "sb-legend" }, {
-		ui.el("div", { class = "sb-legend-items" }, {
-			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar ok" }), ui.el("span", { text = "Tasks done" }) }),
-			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar ember" }), ui.el("span", { text = "Active beam" }) }),
-			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar warn" }), ui.el("span", { text = "Waiting on" }) }),
-			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-dot cyan" }), ui.el("span", { text = "Working" }) }),
-			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-dot muted" }), ui.el("span", { text = "Retired" }) }),
-		}),
-		ui.el("span", { text = filter_readout }),
-	})
+	local steps = {}
+	for i, name in ipairs({ "Plan", "Build", "Forage", "Seal", "Return", "Complete" }) do
+		if i > 1 then steps[#steps + 1] = ui.el("span", { class = "sb-phase-link" }) end
+		steps[#steps + 1] = ui.el("span", {
+			class = "sb-phase" .. (i == phase and " current" or (i < phase and " passed" or "")),
+			text = (i <= phase and "⬢ " or "⬡ ") .. name,
+		})
+	end
+	local legend_strip = ui.el("div", { class = "sb-legend" }, steps)
 
 	-- Bottom Replay Transport Bar
-	local head = math.max(1, sw.head)
-	local replay_frac = sw.head > 0 and (seq / sw.head) or 1
+	local first, head = first_post(sw), sw.head
+	local replay_frac = head > first and (seq - first) / (head - first) or 1
 	local spd = bstate.replay_speed or 1
 	local spd_lbl = (spd == 0.5) and "0.5×" or (tostring(spd) .. "×")
 	local replay_bar = ui.el("div", { class = "sb-replay-bar" }, {
 		ui.el("div", { class = "sb-tr-group" }, {
-			btn("|◀", "replay:first", "xs", "First post", is_loading or seq <= 1),
-			btn("◀", "replay:prev", "xs", "Previous post (,)", is_loading or seq <= 1),
-			btn(bstate.playing and "❚❚" or "▶", "replay:play", "xs" .. (bstate.playing and " active" or ""), "Play / Pause (p)", is_loading or sw.head <= 1),
+			btn("|◀", "replay:first", "xs", "First available post", is_loading or seq <= first),
+			btn("◀", "replay:prev", "xs", "Previous post (,)", is_loading or seq <= first),
+			btn(bstate.playing and "❚❚" or "▶", "replay:play", "xs" .. (bstate.playing and " active" or ""), "Play / Pause (p)", is_loading or head <= first),
 			btn("▶", "replay:next", "xs", "Next post (.)", is_loading or seq >= head),
-			btn("▶|", "replay:live", "xs", "Jump to latest (l)", is_loading or bstate.is_live),
 			btn(spd_lbl, "replay:speed", "xs quiet", "Replay speed (s)", is_loading),
 		}),
 		ui.el("div", { class = "sb-tr-progress" }, {
-			ui.el("span", { text = "#1" }),
+			ui.el("span", { text = "#" .. tostring(seq) }),
 			ui.el("div", { class = "sb-tr-meter" }, { ui.progress(replay_frac, "") }),
-			ui.el("span", { text = "#" .. tostring(sw.head) }),
+			ui.el("span", { text = mission and mission.clock or ("/" .. tostring(sw.head)), title = "#" .. tostring(sw.head) }),
 		}),
-		ui.el("span", { class = "sb-seq-pill", text = string.format("Seq #%d / %d", seq, sw.head) }),
-		btn("● Live", "replay:live", "xs" .. (bstate.is_live and " active" or ""), "Snap to live", is_loading),
+		btn(phase == 6 and bstate.is_live and "● Done" or "● Live", "replay:live",
+			"xs" .. (bstate.is_live and (phase == 6 and " complete" or " active") or ""), "Jump to latest (l)", is_loading),
 	})
 
 	local stage = ui.el("section", { class = "sb-stage" }, {
@@ -3215,8 +3177,8 @@ local function build_board_view(bstate, cx)
 	if live_strip then island_children[#island_children + 1] = live_strip end
 	if board_picker then island_children[#island_children + 1] = board_picker end
 	island_children[#island_children + 1] = ui.el("div", { class = "sb-grid", key = "grid" }, {
-		sidebar,
 		stage,
+		sidebar,
 	})
 
 	return {
@@ -3248,7 +3210,7 @@ local function schedule_replay_step(bstate)
 			stop_replay(bstate)
 			return
 		end
-		local nxt = (bstate.replay_seq or 1) + 1
+		local nxt = step_post(sw, bstate.replay_seq or 0, 1)
 		if nxt >= sw.head then
 			bstate.replay_seq = sw.head
 			bstate.is_live = true
@@ -3342,6 +3304,7 @@ local function select_swarm(bstate, target_id, close_picker)
 	end
 	stop_replay(bstate)
 	bstate.swarm_id = target_id
+	bstate.returning = nil
 	state.block_swarms[bstate.id] = target_id
 	bstate.thread_filter = nil
 	bstate.agent_filter = nil
@@ -3474,7 +3437,7 @@ local function handle_action(bstate, act, cx)
 		local sw = resolve_swarm(bstate)
 		if target_seq and sw and sw.head > 0 then
 			stop_replay(bstate)
-			bstate.replay_seq = math.max(1, math.min(sw.head, target_seq))
+			bstate.replay_seq = step_post(sw, target_seq - 1, 1)
 			bstate.is_live = (bstate.replay_seq >= sw.head)
 			bstate.jump_seq = bstate.replay_seq
 			bstate.expanded[bstate.replay_seq] = true
@@ -3485,8 +3448,8 @@ local function handle_action(bstate, act, cx)
 		local sw = resolve_swarm(bstate)
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
-			bstate.replay_seq = 1
-			bstate.is_live = (sw.head <= 1)
+			bstate.replay_seq = first_post(sw)
+			bstate.is_live = (sw.head <= bstate.replay_seq)
 		end
 		return true
 	elseif act == "replay:prev" then
@@ -3494,7 +3457,7 @@ local function handle_action(bstate, act, cx)
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
 			local cur = effective_replay_seq(bstate, sw)
-			bstate.replay_seq = math.max(1, cur - 1)
+			bstate.replay_seq = step_post(sw, cur, -1)
 			bstate.is_live = (bstate.replay_seq >= sw.head)
 		end
 		return true
@@ -3503,7 +3466,7 @@ local function handle_action(bstate, act, cx)
 		if sw and sw.head > 0 then
 			stop_replay(bstate)
 			local cur = effective_replay_seq(bstate, sw)
-			bstate.replay_seq = math.min(sw.head, cur + 1)
+			bstate.replay_seq = step_post(sw, cur, 1)
 			bstate.is_live = (bstate.replay_seq >= sw.head)
 		end
 		return true
@@ -3515,13 +3478,13 @@ local function handle_action(bstate, act, cx)
 		return true
 	elseif act == "replay:play" then
 		local sw = resolve_swarm(bstate, false)
-		if not sw or sw.head <= 1 then return false end
+		if not sw or sw.head <= first_post(sw) then return false end
 		if bstate.playing then
 			stop_replay(bstate)
 		else
 			local cur = effective_replay_seq(bstate, sw)
 			if cur >= sw.head then
-				bstate.replay_seq = 1
+				bstate.replay_seq = first_post(sw)
 			else
 				bstate.replay_seq = cur
 			end
@@ -3615,7 +3578,6 @@ tern.block.define("board", {
 			reel_index = nil,
 			reel_compare = false,
 			jump_seq = nil,
-			wing_frame = 0,
 			bee_blobs = {},
 			bee_blobs_count = 0,
 			frame_blobs = {},
@@ -3770,23 +3732,6 @@ local function tick()
 	tern.timer(interval, tick)
 end
 
--- Gentle wing-flap toggle for open panes with active working bees (O(1) cached blobs).
-local function wing_tick()
-	local any_working = false
-	for id, bstate in pairs(state.block_states) do
-		local block_cx = state.blocks[id]
-		if block_cx and bstate and not bstate.playing and not bstate.loading_swarm_id then
-			local sw = bstate.swarm_id and state.by_id[bstate.swarm_id] or nil
-			if sw and (sw.working > 0 or sw.attention ~= nil) then
-				any_working = true
-				bstate.wing_frame = 1 - (bstate.wing_frame or 0)
-				pcall(function() block_cx:render() end)
-			end
-		end
-	end
-	tern.timer(any_working and WING_TICK_MS or IDLE_POLL_MS, wing_tick)
-end
-
 -- Defer initial discovery off module load so `tern plugin check` (<250ms) and `load` (<2000ms)
 -- finish in < 5 ms with zero synchronous disk I/O.
 local function initial_tick()
@@ -3796,4 +3741,3 @@ local function initial_tick()
 end
 
 tern.timer(50, initial_tick)
-tern.timer(IDLE_POLL_MS, wing_tick)

@@ -1,0 +1,64 @@
+{
+  "goal": {
+    "title": "Tern Full Deep Architectural Audit",
+    "line": "Trace the full path from app to engine."
+  },
+  "threads": [
+    {
+      "id": "cleanlint",
+      "title": "Code Hygiene",
+      "tasks": [
+        "cleanlint"
+      ]
+    },
+    {
+      "id": "app-arch",
+      "title": "Tern App & API",
+      "tasks": [
+        "app-arch",
+        "contract"
+      ]
+    },
+    {
+      "id": "runtime",
+      "title": "Runtime State",
+      "tasks": [
+        "runtime",
+        "perf-sct"
+      ]
+    },
+    {
+      "id": "test-aud",
+      "title": "Test Signal",
+      "tasks": [
+        "test-aud",
+        "monitor"
+      ]
+    },
+    {
+      "id": "lib-arch",
+      "title": "Stencil Stack",
+      "tasks": [
+        "lib-arch"
+      ]
+    },
+    {
+      "id": "sec-aud",
+      "title": "Security",
+      "tasks": [
+        "sec-aud"
+      ]
+    }
+  ],
+  "tasks": {
+    "cleanlint": "Check lint.rs and report findings",
+    "app-arch": "Check app.rs and report findings",
+    "contract": "Check api.rs and report findings",
+    "runtime": "Check task.rs and report findings",
+    "perf-sct": "Check state.rs and report findings",
+    "test-aud": "Check test.rs and report findings",
+    "monitor": "Check logs.rs and report findings",
+    "lib-arch": "Check lib.rs and report findings",
+    "sec-aud": "Check auth.rs and report findings"
+  }
+}

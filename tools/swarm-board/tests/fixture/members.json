@@ -1,0 +1,54 @@
+{
+  "members": {
+    "coordinator": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "coordinator"
+    },
+    "cleanlint": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "app-arch": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "contract": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "runtime": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "perf-sct": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "test-aud": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "monitor": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "lib-arch": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    },
+    "sec-aud": {
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "role": "worker"
+    }
+  }
+}

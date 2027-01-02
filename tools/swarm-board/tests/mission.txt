@@ -1,0 +1,66 @@
+# Native tern shot scenario. Use an isolated HOME with fixture/ mounted
+# as .gemini/antigravity-cli/brain/mission/.system_generated/swarm and
+# STENCIL_FIXTURE_ROOT/../tern-plugins/fixtures/swarm-board pointing to the package.
+size 1780 1110
+ready
+theme dark "ember"
+ui-font-size 19
+ui-font "JetBrainsMono Nerd Font Mono"
+plugins fixtures
+wait 250
+plugins run plugin.swarm-board.open
+plugins expect "Mission complete · 9/9 done"
+wait 550
+shot complete
+# Sealing must not remove the thread and agent filters.
+hover ".hv-slot-1"
+click ".hv-slot-1 .sb-hex-head"
+plugins expect "Showing 2 signals · #cleanlint"
+click ".hv-slot-1 .sb-bee-hit"
+plugins expect "Showing 2 signals · @cleanlint"
+key 0
+click ".sb-tr-group .sb-btn"
+plugins expect "Coordinator is planning the mission"
+plugins expect "0/9 done · 0 agents · 0/6 cells"
+key ArrowRight
+plugins expect "0/9 done · 1 agent · 1/6 cells"
+key ArrowRight
+plugins expect "0/9 done · 3 agents · 2/6 cells"
+key ArrowRight
+plugins expect "1/9 done · 3 agents · 2/6 cells"
+plugins expect "1/1 sealed"
+key h
+plugins expect "Mentions · 3 links · 3 agents"
+shot orbit
+click ".hv-ment-c .sb-bee-hit"
+plugins expect "Showing 3 signals · @coordinator"
+key 0
+key h
+plugins expect "1/1 sealed"
+key ArrowRight
+key ArrowRight
+key ArrowRight
+key ArrowRight
+key ArrowRight
+key ArrowRight
+key ArrowRight
+plugins expect "4/9 done · 9 agents · 6/6 cells"
+key ArrowRight
+plugins expect "Waiting on @coordinator · @monitor"
+key ArrowRight
+plugins expect "Delegating to @monitor"
+key s
+plugins expect "2×"
+key p
+plugins expect "Returning to the queen"
+plugins expect "Mission complete · 9/9 done"
+key ArrowLeft
+key ArrowLeft
+plugins expect "8/9 done · 9 agents · 6/6 cells"
+size 710 920
+wait 300
+shot narrow
+click ".hv-slot-1 .sb-hex-head"
+plugins expect "Showing 2 signals · #cleanlint"
+key l
+plugins expect "Mission complete · 9/9 done"

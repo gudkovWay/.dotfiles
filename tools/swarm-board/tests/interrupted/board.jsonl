@@ -1,0 +1,3 @@
+{"seq": 101, "agent": "coordinator", "text": "@read inventory"}
+{"seq": 104, "agent": "read", "text": "[done] No duplicates."}
+{"seq": 109, "agent": "coordinator", "text": "@write check permissions"}

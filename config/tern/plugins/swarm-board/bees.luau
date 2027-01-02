@@ -230,6 +230,11 @@ local function make_ramp(name)
 	}
 end
 
+function M.color(name)
+	local rgb = hsl_rgb(M.hue_of(name), 84, 65)
+	return string.format("#%02x%02x%02x", rgb[1], rgb[2], rgb[3])
+end
+
 local W = 22
 local H = 18
 local CX = 11.0
@@ -271,8 +276,6 @@ end
 local WING_LANDED_FRONT = expand_rows({ { 5, 14, 17 }, { 6, 13, 18 } })
 local WING_F0_BACK = expand_rows({ { 1, 16, 17 }, { 2, 16, 18 }, { 3, 15, 18 }, { 4, 15, 17 }, { 5, 15, 16 } })
 local WING_F0_FRONT = expand_rows({ { 0, 13, 14 }, { 1, 12, 15 }, { 2, 11, 15 }, { 3, 11, 14 }, { 4, 11, 13 }, { 5, 11, 12 } })
-local WING_F1_BACK = expand_rows({ { 3, 16, 18 }, { 4, 15, 19 }, { 5, 16, 18 } })
-local WING_F1_FRONT = expand_rows({ { 3, 13, 16 }, { 4, 12, 17 }, { 5, 12, 17 }, { 6, 13, 15 } })
 
 local COL_WING_EDGE = { 140, 160, 192, 235 }
 local COL_WING_FILL = { 255, 255, 255, 199 }
@@ -364,11 +367,10 @@ function M.art_state(name, state, is_needs)
 end
 
 -- Renders raw PNG binary string for a bee at integer scale (1, 2, or 3).
-function M.render_bee_png(name, art_state, frame, scale)
+function M.render_bee_png(name, art_state, scale)
 	local s = floor(tonumber(scale) or 1)
 	if s < 1 then s = 1 end
 	if s > 3 then s = 3 end
-	local f = (tonumber(frame) or 0) % 2
 	local n = tostring(name or "worker")
 	local queen = (n == "coordinator")
 	local retired = (art_state == "killed" or art_state == "retired")
@@ -385,12 +387,9 @@ function M.render_bee_png(name, art_state, frame, scale)
 	local back, front
 	if landed then
 		front = WING_LANDED_FRONT
-	elseif f == 0 then
+	else
 		back = WING_F0_BACK
 		front = WING_F0_FRONT
-	else
-		back = WING_F1_BACK
-		front = WING_F1_FRONT
 	end
 
 	if back then
@@ -562,12 +561,11 @@ local png_cache = {}
 local png_cache_count = 0
 local PNG_CACHE_MAX = 512
 
-function M.get_bee_png(name, art_state, frame, scale)
+function M.get_bee_png(name, art_state, scale)
 	local s = floor(tonumber(scale) or 1)
 	if s < 1 then s = 1 end
 	if s > 3 then s = 3 end
-	local f = (art_state == "working" or art_state == "needs_you") and ((tonumber(frame) or 0) % 2) or 0
-	local key = tostring(name) .. "\0" .. tostring(art_state) .. "\0" .. tostring(f) .. "\0" .. tostring(s)
+	local key = tostring(name) .. "\0" .. tostring(art_state) .. "\0" .. tostring(s)
 	local hit = png_cache[key]
 	if hit then
 		return hit, W * s, H * s
@@ -576,7 +574,7 @@ function M.get_bee_png(name, art_state, frame, scale)
 		png_cache = {}
 		png_cache_count = 0
 	end
-	local bytes = M.render_bee_png(name, art_state, f, s)
+	local bytes = M.render_bee_png(name, art_state, s)
 	png_cache[key] = bytes
 	png_cache_count = png_cache_count + 1
 	return bytes, W * s, H * s
@@ -585,15 +583,14 @@ end
 -- Returns cached cx:blob id in O(1) for the given block state (bounded to prevent blob accumulation).
 local BEE_BLOB_MAX = 192
 
-function M.get_bee_blob(bstate, cx, name, art_state, frame, scale)
+function M.get_bee_blob(bstate, cx, name, art_state, scale)
 	if not cx or not cx.blob then
 		return nil, W, H
 	end
 	local s = floor(tonumber(scale) or 1)
 	if s < 1 then s = 1 end
 	if s > 3 then s = 3 end
-	local f = (art_state == "working" or art_state == "needs_you") and ((tonumber(frame) or 0) % 2) or 0
-	local key = tostring(name) .. "\0" .. tostring(art_state) .. "\0" .. tostring(f) .. "\0" .. tostring(s)
+	local key = tostring(name) .. "\0" .. tostring(art_state) .. "\0" .. tostring(s)
 	bstate.bee_blobs = bstate.bee_blobs or {}
 	local blob = bstate.bee_blobs[key]
 	if blob then
@@ -603,7 +600,7 @@ function M.get_bee_blob(bstate, cx, name, art_state, frame, scale)
 		bstate.bee_blobs = {}
 		bstate.bee_blobs_count = 0
 	end
-	local bytes = M.get_bee_png(name, art_state, f, s)
+	local bytes = M.get_bee_png(name, art_state, s)
 	local ok, id = pcall(function()
 		return cx:blob(bytes, "image/png")
 	end)
