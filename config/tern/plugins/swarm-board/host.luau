@@ -31,6 +31,10 @@ local PREVIEW_LINES = 6
 local TX_CACHE_MAX = 256
 local FRAME_BLOB_MAX = 48
 local HIVE_CACHE_MAX = 12
+local ACTIVE_RECENCY_SEC = 6 * 3600
+local COORD_ONLY_RECENCY_SEC = 2 * 3600
+local LIGHT_PEEK_CREATED_SEC = 24 * 3600
+local PICKER_MAX_VISIBLE = 40
 
 local state = {
 	swarms = {},
@@ -45,6 +49,7 @@ local state = {
 	block_states = {},
 	block_swarms = {},
 	widget_swarm_ref = false,
+	widget_sig = "",
 	widget_view = nil,
 }
 
@@ -164,6 +169,97 @@ local function parse_iso_seconds(ts)
 	-- Approximate monotonic epoch in seconds (sufficient for relative elapsed diffs).
 	local days = (tonumber(y) - 2020) * 365 + (tonumber(mo) - 1) * 30 + (tonumber(d) - 1)
 	return ((days * 24 + tonumber(h)) * 60 + tonumber(mi)) * 60 + tonumber(se)
+end
+
+local function now_epoch_sec()
+	if os and os.time then
+		local ok, t = pcall(os.time)
+		if ok and type(t) == "number" then return t end
+	end
+	return 0
+end
+
+local function compute_tz_offset_sec()
+	if not (os and os.time and os.date) then return 0 end
+	local ok, off = pcall(function()
+		local now_s = os.time()
+		local utc = os.date("!*t", now_s)
+		if type(utc) ~= "table" then return 0 end
+		local as_local = os.time({
+			year = utc.year,
+			month = utc.month,
+			day = utc.day,
+			hour = utc.hour,
+			min = utc.min,
+			sec = utc.sec,
+		})
+		if type(as_local) ~= "number" then return 0 end
+		return now_s - as_local
+	end)
+	return (ok and type(off) == "number") and off or 0
+end
+
+local TZ_OFFSET_SEC = compute_tz_offset_sec()
+
+-- Parse either UTC ISO-8601 ("2027-01-02T00:20:08Z") or local board.jsonl time
+-- ("2027-01-02 04:30:58") into Unix epoch seconds.
+local function parse_timestamp_epoch(ts)
+	if type(ts) ~= "string" or ts == "" then return nil end
+	local y, mo, d, h, mi, se = ts:match("(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+	if not y then return nil end
+	local is_utc = ts:sub(-1) == "Z" or ts:find("+00:00", 1, true) ~= nil
+	if os and os.time then
+		local ok, t = pcall(os.time, {
+			year = tonumber(y),
+			month = tonumber(mo),
+			day = tonumber(d),
+			hour = tonumber(h),
+			min = tonumber(mi),
+			sec = tonumber(se),
+		})
+		if ok and type(t) == "number" then
+			return is_utc and (t + TZ_OFFSET_SEC) or t
+		end
+	end
+	return parse_iso_seconds(ts)
+end
+
+local function format_relative_age(age_sec)
+	if type(age_sec) ~= "number" or age_sec < 0 or age_sec > 365 * 10 * 86400 then
+		return "—"
+	end
+	if age_sec < 60 then return "now" end
+	if age_sec < 3600 then return tostring(math.floor(age_sec / 60)) .. "m" end
+	if age_sec < 86400 then return tostring(math.floor(age_sec / 3600)) .. "h" end
+	return tostring(math.floor(age_sec / 86400)) .. "d"
+end
+
+local function swarm_age_sec(sw, now_s)
+	if not sw or not sw.last_activity_ts or sw.last_activity_ts <= 0 then
+		return 99999999
+	end
+	local diff = now_s - sw.last_activity_ts
+	return diff < 0 and 0 or diff
+end
+
+local function is_swarm_needs_you(sw, now_s)
+	if not sw then return false end
+	local age = swarm_age_sec(sw, now_s)
+	if age > ACTIVE_RECENCY_SEC then return false end
+	return (sw.needs_you_count or 0) > 0 or sw.attention ~= nil
+end
+
+local function is_swarm_active(sw, now_s)
+	if not sw then return false end
+	local age = swarm_age_sec(sw, now_s)
+	if age > ACTIVE_RECENCY_SEC then return false end
+	if is_swarm_needs_you(sw, now_s) then return true end
+	if (sw.working or 0) > 0 then return true end
+	if (sw.live_workers or 0) > 0 then return true end
+	if age <= COORD_ONLY_RECENCY_SEC and (sw.non_killed_all or 0) > 0 then
+		return true
+	end
+	return false
 end
 
 local function format_elapsed(sec)
@@ -811,11 +907,30 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	end
 
 	local sort_time = last_post_time ~= "" and last_post_time or created_at:gsub("T", " "):gsub("Z$", "")
+	local created_ts = parse_timestamp_epoch(created_at) or 0
+	local last_post_ts = parse_timestamp_epoch(last_post_time) or 0
+	local last_activity_ts = math.max(created_ts, last_post_ts)
+
 	local alive_workers = 0
+	local live_workers = 0
+	local non_killed_all = 0
+	local needs_you_count = 0
 	for _, m in ipairs(members) do
-		if m.role ~= "coordinator" and m.state ~= "killed" then
-			alive_workers = alive_workers + 1
+		if m.state ~= "killed" then
+			non_killed_all = non_killed_all + 1
+			if m.role ~= "coordinator" then
+				alive_workers = alive_workers + 1
+				if m.name ~= "monitor" then
+					live_workers = live_workers + 1
+				end
+			end
+			if m.is_needs then
+				needs_you_count = needs_you_count + 1
+			end
 		end
+	end
+	if needs_you_count == 0 and attention ~= nil then
+		needs_you_count = 1
 	end
 
 	local board_len = #board_raw
@@ -833,6 +948,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		title = title,
 		created_at = created_at,
 		last_post_time = last_post_time,
+		last_activity_ts = last_activity_ts,
 		sort_time = sort_time,
 		head = head,
 		coord_last_read = coord_last_read,
@@ -844,6 +960,9 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		stopped = stopped,
 		killed = killed,
 		alive_workers = alive_workers,
+		live_workers = live_workers,
+		non_killed_all = non_killed_all,
+		needs_you_count = needs_you_count,
 		attention = attention,
 		plan = plan,
 		messages = messages,
@@ -865,9 +984,70 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	return data
 end
 
--- Lightweight metadata-only parse (swarm.json + members.json) for non-open historical swarms.
--- Avoids reading/parsing 60+ dead board.jsonl files during discovery so ticks stay < 50 ms.
-local function parse_and_cache_light(conv_id, swarm_meta, members_raw, t)
+-- Fast reverse-scan of the tail of board.jsonl for lightweight candidate swarms
+-- (extracts true head, last_post_time, and unresolved attention without full parse).
+local function peek_board_tail(board_raw, members_by_name)
+	if type(board_raw) ~= "string" or board_raw == "" then
+		return 0, "", nil
+	end
+	local slice = board_raw
+	if #slice > 32768 then
+		slice = slice:sub(-32768)
+		local nl = slice:find("\n", 1, true)
+		if nl then slice = slice:sub(nl + 1) end
+	end
+	local lines = {}
+	for line in slice:gmatch("[^\r\n]+") do
+		if line:sub(1, 1) == "{" then
+			lines[#lines + 1] = line
+		end
+	end
+	if #lines == 0 then
+		return 0, "", nil
+	end
+	local head = 0
+	local last_time = ""
+	local attention = nil
+	for i = #lines, 1, -1 do
+		local item = safe_json(lines[i])
+		if item and item.seq ~= nil then
+			local seq = tonumber(item.seq) or 0
+			local agent = tostring(item.agent or "")
+			local tm = tostring(item.time or "")
+			if head == 0 then
+				head = seq
+				last_time = tm
+			end
+			if agent == "coordinator" then
+				break
+			end
+			local mem = members_by_name[agent]
+			if not attention and mem and mem.state ~= "killed" then
+				local text = tostring(item.text or "")
+				local lower = text:lower()
+				local is_stall = lower:find("%[stall%]") ~= nil or lower:find("%[blocked%]") ~= nil
+					or lower:find("needs[_%-%s]you") ~= nil
+				local is_done = lower:match("^%s*@[%w_%-%s]+%[done%]") ~= nil
+					or lower:match("^%s*%*?%*?%[done%]") ~= nil
+					or lower:find("%[done%]") ~= nil
+				local mentions_coord = text:find("@coordinator", 1, true) ~= nil
+				local asks_q = mentions_coord and not is_done and text:find("?", 1, true) ~= nil
+				if is_stall or asks_q then
+					attention = {
+						seq = seq,
+						agent = agent,
+						summary = one_line(text, 64),
+					}
+				end
+			end
+		end
+	end
+	return head, last_time, attention
+end
+
+-- Lightweight metadata-only parse (swarm.json + members.json, plus tail peek when candidate)
+-- for non-open historical swarms. Avoids full-parsing 60+ dead boards so ticks stay < 50 ms.
+local function parse_and_cache_light(conv_id, swarm_meta, members_raw, board_peek_fn, t)
 	local members_doc = safe_json(members_raw) or {}
 	local raw_members = type(members_doc.members) == "table" and members_doc.members or {}
 	local created_at = tostring(swarm_meta.created_at or "")
@@ -917,28 +1097,51 @@ local function parse_and_cache_light(conv_id, swarm_meta, members_raw, t)
 	end
 
 	local alive_workers = 0
+	local live_workers = 0
+	local non_killed_all = 0
 	for _, m in ipairs(members) do
-		if m.role ~= "coordinator" and m.state ~= "killed" then
-			alive_workers = alive_workers + 1
+		if m.state ~= "killed" then
+			non_killed_all = non_killed_all + 1
+			if m.role ~= "coordinator" then
+				alive_workers = alive_workers + 1
+				if m.name ~= "monitor" then
+					live_workers = live_workers + 1
+				end
+			end
 		end
+	end
+
+	local peek_head, last_post_time, attention = 0, "", nil
+	local board_raw = board_peek_fn and board_peek_fn(working, live_workers) or nil
+	if type(board_raw) == "string" and board_raw ~= "" then
+		peek_head, last_post_time, attention = peek_board_tail(board_raw, members_by_name)
+	end
+	local head = math.max(head_hint, peek_head)
+	local needs_you_count = attention and 1 or 0
+	if attention and members_by_name[attention.agent] then
+		members_by_name[attention.agent].is_needs = true
 	end
 
 	local title = trim(tostring(members_doc.title or ""))
 	if title == "" then title = "Swarm " .. conv_id:sub(1, 8) end
-	local sort_time = created_at:gsub("T", " "):gsub("Z$", "")
+	local sort_time = last_post_time ~= "" and last_post_time or created_at:gsub("T", " "):gsub("Z$", "")
+	local created_ts = parse_timestamp_epoch(created_at) or 0
+	local last_post_ts = parse_timestamp_epoch(last_post_time) or 0
+	local last_activity_ts = math.max(created_ts, last_post_ts)
 
 	local data = {
 		id = conv_id,
 		short_id = conv_id:sub(1, 8),
 		is_full = false,
-		etag = conv_id .. ":light:" .. tostring(head_hint) .. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed),
+		etag = conv_id .. ":light:" .. tostring(head) .. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed) .. ":" .. tostring(needs_you_count),
 		title = title,
 		created_at = created_at,
-		last_post_time = "",
+		last_post_time = last_post_time,
+		last_activity_ts = last_activity_ts,
 		sort_time = sort_time,
-		head = head_hint,
+		head = head,
 		coord_last_read = coord_last_read,
-		coord_unread = math.max(0, head_hint - coord_last_read),
+		coord_unread = math.max(0, head - coord_last_read),
 		members = members,
 		members_by_name = members_by_name,
 		working = working,
@@ -946,7 +1149,10 @@ local function parse_and_cache_light(conv_id, swarm_meta, members_raw, t)
 		stopped = stopped,
 		killed = killed,
 		alive_workers = alive_workers,
-		attention = nil,
+		live_workers = live_workers,
+		non_killed_all = non_killed_all,
+		needs_you_count = needs_you_count,
+		attention = attention,
 		plan = { goal_title = "", goal_line = "", tasks = {}, threads = {}, task_total = 0, task_done = 0 },
 		messages = {},
 		frames = {},
@@ -975,9 +1181,11 @@ local function load_swarm(conv_id, opts)
 	local is_primary = opts and opts.is_primary == true
 	local want_full = (opts and opts.full == true) or is_open or is_primary
 	local t = (opts and opts.now) or now_ms()
+	local now_s = (opts and opts.now_s) or now_epoch_sec()
 	local read_tx = is_open or (is_primary and opts and opts.any_open)
 
-	-- Fast path for non-full historical swarms: only check swarm.json + members.json.
+	-- Fast path for non-full historical swarms: only check swarm.json + members.json,
+	-- and peek board.jsonl tail ONLY when recently created, members changed, or live/working workers exist.
 	if not want_full then
 		if cached and not force and (t - cached.last_checked_ms) < BACKGROUND_POLL_MS then
 			return cached.data, false
@@ -993,7 +1201,16 @@ local function load_swarm(conv_id, opts)
 			cached.last_checked_ms = t
 			return cached.data, false
 		end
-		return parse_and_cache_light(conv_id, swarm_meta, members_raw, t), true
+		local created_ts = parse_timestamp_epoch(tostring(swarm_meta.created_at or "")) or 0
+		local recently_created = (created_ts > 0 and (now_s - created_ts) <= LIGHT_PEEK_CREATED_SEC)
+		local members_changed = (cached ~= nil and cached.members_raw ~= members_raw)
+		local function maybe_peek_board(working_n, live_workers_n)
+			if recently_created or members_changed or working_n > 0 or live_workers_n > 0 then
+				return safe_read(dir .. "/board.jsonl")
+			end
+			return nil
+		end
+		return parse_and_cache_light(conv_id, swarm_meta, members_raw, maybe_peek_board, t), true
 	end
 
 	-- Full path for active / primary / open swarms.
@@ -1074,24 +1291,84 @@ local function primary_swarm()
 	return state.swarms[1]
 end
 
-local function widget_summary()
+local function classify_swarms(now_s)
+	local active_list = {}
+	local needs_list = {}
+	for _, s in ipairs(state.swarms) do
+		if is_swarm_active(s, now_s) then
+			active_list[#active_list + 1] = s
+		end
+		if is_swarm_needs_you(s, now_s) then
+			needs_list[#needs_list + 1] = s
+		end
+	end
+	return active_list, needs_list
+end
+
+local function effective_board_filter(bstate, active_count)
+	if bstate.board_filter == "active" or bstate.board_filter == "needs_you" or bstate.board_filter == "all" then
+		return bstate.board_filter
+	end
+	return active_count > 0 and "active" or "all"
+end
+
+local function filter_boards(filter_mode, search_query, now_s)
+	local active_list, needs_list = classify_swarms(now_s)
+	local base_list
+	if filter_mode == "active" then
+		base_list = active_list
+	elseif filter_mode == "needs_you" then
+		base_list = needs_list
+	else
+		base_list = state.swarms
+	end
+	local q = trim(search_query or ""):lower()
+	if q == "" then
+		return base_list, active_list, needs_list
+	end
+	local out = {}
+	for _, s in ipairs(base_list) do
+		local hay = (s.title .. " " .. s.id .. " " .. s.short_id):lower()
+		if hay:find(q, 1, true) then
+			out[#out + 1] = s
+		end
+	end
+	return out, active_list, needs_list
+end
+
+local function widget_summary(now_s)
 	local sw = primary_swarm()
 	if not sw then
 		return "Swarm · —", "muted", 0
 	end
-	if sw.attention then
+	local active_list, needs_list = classify_swarms(now_s)
+	local active_n = #active_list
+	if active_n >= 2 then
+		local total_w = 0
+		for _, s in ipairs(active_list) do
+			total_w = total_w + (s.working or 0)
+		end
+		if #needs_list > 0 then
+			return string.format("Swarm · %d active · !%d", active_n, #needs_list), "warn", 1
+		end
+		if total_w > 0 then
+			return string.format("Swarm · %d swarms · %dw", active_n, total_w), "accent", 1
+		end
+		return string.format("Swarm · %d active · #%d", active_n, sw.head), "muted", 0.5
+	end
+	if is_swarm_needs_you(sw, now_s) and sw.attention then
 		return string.format("Swarm · !@%s · #%d", sw.attention.agent, sw.head), "warn", 1
 	end
-	if sw.working > 0 then
+	if is_swarm_active(sw, now_s) and sw.working > 0 then
 		return string.format("Swarm · %d run · #%d", sw.working, sw.head), "accent", 1
 	end
-	if sw.alive_workers > 0 then
-		return string.format("Swarm · %d wait · #%d", sw.alive_workers, sw.head), "muted", 0.5
+	if is_swarm_active(sw, now_s) and sw.live_workers > 0 then
+		return string.format("Swarm · %d wait · #%d", sw.live_workers, sw.head), "muted", 0.5
 	end
 	return string.format("Swarm · #%d", sw.head), "muted", 0
 end
 
-local function build_widget_card()
+local function build_widget_card(now_s)
 	local rows = {}
 	local sw = primary_swarm()
 	if not sw then
@@ -1109,11 +1386,40 @@ local function build_widget_card()
 		return rows
 	end
 
+	local active_list, needs_list = classify_swarms(now_s)
+	local hdr_lbl = "#" .. tostring(sw.head)
+	if #active_list >= 2 then
+		hdr_lbl = "+" .. tostring(#active_list - 1) .. " active · " .. hdr_lbl
+	end
 	rows[#rows + 1] = {
 		heading = true,
 		text = truncate(sw.title, 42),
-		label = "#" .. tostring(sw.head),
+		label = hdr_lbl,
 	}
+
+	if #active_list >= 2 then
+		local sum_w = 0
+		for _, s in ipairs(active_list) do
+			sum_w = sum_w + (s.working or 0)
+		end
+		rows[#rows + 1] = {
+			label = "Активные рои",
+			text = string.format("%d active · %d run%s", #active_list, sum_w, #needs_list > 0 and (" · !" .. tostring(#needs_list)) or ""),
+			tone = #needs_list > 0 and "warn" or (sum_w > 0 and "accent" or "muted"),
+		}
+		for i = 1, math.min(4, #active_list) do
+			local s = active_list[i]
+			local nds = is_swarm_needs_you(s, now_s)
+			local age_s = format_relative_age(swarm_age_sec(s, now_s))
+			local meta = string.format("%dw/%dwt · #%d · %s", s.working, s.waiting, s.head, age_s)
+			if nds then meta = "! · " .. meta end
+			rows[#rows + 1] = {
+				label = truncate(s.title, 38),
+				text = meta,
+				tone = nds and "warn" or (s.working > 0 and "accent" or "muted"),
+			}
+		end
+	end
 
 	local status_str = string.format("%d run · %d wait · %d retired", sw.working, sw.waiting, sw.killed)
 	rows[#rows + 1] = {
@@ -1182,23 +1488,32 @@ local function build_widget_card()
 	return rows
 end
 
-local function build_widget_view()
-	local text, tone, val = widget_summary()
+local function build_widget_view(now_s)
+	local t_s = now_s or now_epoch_sec()
+	local text, tone, val = widget_summary(t_s)
 	return {
 		text = text,
 		tone = tone,
 		value = val,
 		command = "plugin.swarm-board.open",
-		card = build_widget_card(),
+		card = build_widget_card(t_s),
 	}
 end
 
 local function notify_views(swarms_changed, force)
+	local now_s = now_epoch_sec()
 	local new_primary = primary_swarm()
 	local primary_ref = new_primary or false
-	if force or state.widget_view == nil or primary_ref ~= state.widget_swarm_ref then
+	local active_list, needs_list = classify_swarms(now_s)
+	local active_parts = { tostring(#active_list), tostring(#needs_list) }
+	for i = 1, math.min(4, #active_list) do
+		active_parts[#active_parts + 1] = active_list[i].etag
+	end
+	local sig = table.concat(active_parts, "|")
+	if force or state.widget_view == nil or primary_ref ~= state.widget_swarm_ref or sig ~= state.widget_sig then
 		state.widget_swarm_ref = primary_ref
-		state.widget_view = build_widget_view()
+		state.widget_sig = sig
+		state.widget_view = build_widget_view(now_s)
 		tern.chrome.refresh()
 	end
 	if force or swarms_changed then
@@ -1219,17 +1534,26 @@ local function notify_views(swarms_changed, force)
 	end
 end
 
-local function sort_swarms(list)
+local function swarm_sort_rank(sw, now_s)
+	if not is_swarm_active(sw, now_s) then return 5 end
+	local w = (sw.working or 0) > 0
+	local nds = is_swarm_needs_you(sw, now_s)
+	if w and nds then return 0 end
+	if w then return 1 end
+	if nds then return 2 end
+	if (sw.live_workers or 0) > 0 then return 3 end
+	return 4
+end
+
+local function sort_swarms(list, now_s)
+	local t_s = now_s or now_epoch_sec()
 	table.sort(list, function(a, b)
-		local a_run = a.working > 0
-		local b_run = b.working > 0
-		if a_run ~= b_run then return a_run end
-		local a_live = a.alive_workers > 0
-		local b_live = b.alive_workers > 0
-		if a_live ~= b_live then return a_live end
-		if a.sort_time ~= b.sort_time then
-			return a.sort_time > b.sort_time
-		end
+		local ra = swarm_sort_rank(a, t_s)
+		local rb = swarm_sort_rank(b, t_s)
+		if ra ~= rb then return ra < rb end
+		local ta = a.last_activity_ts or 0
+		local tb = b.last_activity_ts or 0
+		if ta ~= tb then return ta > tb end
 		return a.id > b.id
 	end)
 end
@@ -1240,6 +1564,7 @@ local function refresh_swarms(force_discovery)
 		return
 	end
 	local t = now_ms()
+	local now_s = now_epoch_sec()
 	local open_swarm_ids = {}
 	local any_open = false
 	for id, sid in pairs(state.block_swarms) do
@@ -1280,12 +1605,13 @@ local function refresh_swarms(force_discovery)
 	local list = {}
 	local by_id = {}
 	local any_changed = false
-	-- Pass 1: fast lightweight metadata for all swarms (< 20 ms across 60+ swarms).
+	-- Pass 1: fast lightweight metadata for all swarms (< 20 ms steady-state across 60+ swarms).
 	for _, conv_id in ipairs(ids) do
 		local sw, changed = load_swarm(conv_id, {
 			force = force_discovery,
 			full = false,
 			now = t,
+			now_s = now_s,
 		})
 		if sw then
 			list[#list + 1] = sw
@@ -1293,21 +1619,21 @@ local function refresh_swarms(force_discovery)
 			if changed then any_changed = true end
 		end
 	end
-	sort_swarms(list)
+	sort_swarms(list, now_s)
 
 	-- Pass 2: full parse (plan.json + 128 KiB board.jsonl + transcripts) ONLY for
-	-- the primary swarm, any open pane's swarm, and up to 2 active working swarms.
+	-- the primary swarm, any open pane's swarm, and up to 6 active swarms.
 	local hot_ids = {}
 	if list[1] then hot_ids[list[1].id] = true end
 	for sid in pairs(open_swarm_ids) do
 		if by_id[sid] then hot_ids[sid] = true end
 	end
-	local extra_working = 0
+	local extra_active = 0
 	for _, sw in ipairs(list) do
-		if sw.working > 0 and not hot_ids[sw.id] then
+		if is_swarm_active(sw, now_s) and not hot_ids[sw.id] then
 			hot_ids[sw.id] = true
-			extra_working = extra_working + 1
-			if extra_working >= 2 then break end
+			extra_active = extra_active + 1
+			if extra_active >= 6 then break end
 		end
 	end
 	local upgraded = false
@@ -1320,6 +1646,7 @@ local function refresh_swarms(force_discovery)
 				is_primary = (i == 1),
 				any_open = any_open,
 				now = t,
+				now_s = now_s,
 			})
 			if full_sw then
 				list[i] = full_sw
@@ -1332,7 +1659,7 @@ local function refresh_swarms(force_discovery)
 		end
 	end
 	if upgraded then
-		sort_swarms(list)
+		sort_swarms(list, now_s)
 	end
 
 	if need_discovery then
@@ -1442,13 +1769,6 @@ local function resolve_swarm(bstate)
 		return ensure_swarm_full(sw.id, true)
 	end
 	return nil
-end
-
-local function swarm_index(id)
-	for i, s in ipairs(state.swarms) do
-		if s.id == id then return i end
-	end
-	return 1
 end
 
 local function effective_replay_seq(bstate, sw)
@@ -2323,6 +2643,161 @@ local function build_roster_tab(bstate, cx, sw)
 	return { ui.el("div", { class = "sb-tab-pad" }, nodes) }
 end
 
+local function status_dot_class(sw, now_s)
+	if is_swarm_needs_you(sw, now_s) then return "sb-status-dot warn" end
+	if is_swarm_active(sw, now_s) then
+		if (sw.working or 0) > 0 then return "sb-status-dot working" end
+		return "sb-status-dot active"
+	end
+	return "sb-status-dot archived"
+end
+
+local function build_live_strip(active_list, current_id, now_s)
+	if #active_list < 2 then return nil end
+	local children = {
+		ui.el("span", { class = "sb-strip-kicker", text = "LIVE · " .. tostring(#active_list) }),
+	}
+	for _, s in ipairs(active_list) do
+		local is_sel = (s.id == current_id)
+		local is_nds = is_swarm_needs_you(s, now_s)
+		local cls = "sb-strip-pill"
+		if is_sel then cls = cls .. " selected" end
+		if is_nds then cls = cls .. " needs" end
+
+		local pill_children = {
+			ui.el("span", { class = status_dot_class(s, now_s) }),
+			ui.el("span", { class = "sb-strip-title", text = truncate(s.title, 26) }),
+		}
+		if (s.working or 0) > 0 then
+			pill_children[#pill_children + 1] = ui.el("span", {
+				class = "sb-strip-meta working",
+				text = tostring(s.working) .. "w",
+			})
+		end
+		if is_nds then
+			pill_children[#pill_children + 1] = ui.el("span", {
+				class = "sb-strip-bang",
+				text = "!",
+			})
+		end
+		pill_children[#pill_children + 1] = ui.el("span", {
+			class = "sb-strip-meta",
+			text = "#" .. tostring(s.head),
+		})
+
+		children[#children + 1] = ui.el("button", {
+			class = cls,
+			key = "strip_" .. s.short_id,
+			title = s.title .. " (" .. s.short_id .. ")",
+			actions = { click = "swarm:select:" .. s.id },
+		}, pill_children)
+	end
+	return ui.el("div", { class = "sb-board-strip", key = "board_strip" }, children)
+end
+
+local function build_board_picker(bstate, current_id, mode, active_list, needs_list, now_s)
+	if not bstate.picker_open then return nil end
+	local matched = filter_boards(mode, bstate.board_search, now_s)
+	local total_n = #state.swarms
+	local active_n = #active_list
+	local needs_n = #needs_list
+
+	local filter_btns = {
+		btn("Active (" .. tostring(active_n) .. ")", "picker:filter:active", "xs" .. (mode == "active" and " active" or "")),
+		btn("Needs You (" .. tostring(needs_n) .. ")", "picker:filter:needs_you", "xs" .. (mode == "needs_you" and " warn" or "")),
+		btn("All (" .. tostring(total_n) .. ")", "picker:filter:all", "xs" .. (mode == "all" and " active" or "")),
+	}
+
+	local search_wrap = {
+		ui.el("input", {
+			type = "search",
+			key = "board_search",
+			class = "sb-picker-input",
+			value = bstate.board_search or "",
+			placeholder = "Filter boards by title or id…",
+		}),
+	}
+	if trim(bstate.board_search or "") ~= "" then
+		search_wrap[#search_wrap + 1] = btn("×", "picker:clear_search", "xs quiet", "Clear search")
+	end
+	search_wrap[#search_wrap + 1] = btn("Close", "picker:close", "xs quiet", "Close picker (Esc / b)")
+
+	local rows = {}
+	if #matched == 0 then
+		local empty_children = {
+			ui.el("span", { text = "No matching boards" }),
+		}
+		if trim(bstate.board_search or "") ~= "" then
+			empty_children[#empty_children + 1] = btn("Clear search", "picker:clear_search", "xs")
+		end
+		if mode ~= "all" and total_n > 0 then
+			empty_children[#empty_children + 1] = btn("Show All (" .. tostring(total_n) .. ")", "picker:filter:all", "xs")
+		end
+		rows[#rows + 1] = ui.el("div", { class = "sb-picker-empty" }, empty_children)
+	else
+		local cap = math.min(#matched, PICKER_MAX_VISIBLE)
+		for i = 1, cap do
+			local s = matched[i]
+			local is_sel = (s.id == current_id)
+			local is_act = is_swarm_active(s, now_s)
+			local is_nds = is_swarm_needs_you(s, now_s)
+			local cls = "sb-picker-row"
+			if is_sel then cls = cls .. " selected" end
+			if is_nds then cls = cls .. " needs" end
+			if not is_act then cls = cls .. " archived" end
+
+			local right_nodes = {}
+			if is_nds then
+				local nds_txt = (s.attention and s.attention.agent) and ("! @" .. truncate(s.attention.agent, 12)) or "! needs you"
+				right_nodes[#right_nodes + 1] = ui.el("span", { class = "sb-strip-bang", text = nds_txt })
+			end
+			local stat_txt = string.format("%dw/%dwt/%dd", s.working or 0, s.waiting or 0, s.killed or 0)
+			right_nodes[#right_nodes + 1] = ui.el("span", {
+				class = "sb-picker-stat" .. ((s.working or 0) > 0 and is_act and " working" or ""),
+				text = stat_txt,
+			})
+			right_nodes[#right_nodes + 1] = ui.el("span", {
+				class = "sb-picker-stat",
+				text = "#" .. tostring(s.head or 0),
+			})
+			right_nodes[#right_nodes + 1] = ui.el("span", {
+				class = "sb-picker-age",
+				text = format_relative_age(swarm_age_sec(s, now_s)),
+			})
+			right_nodes[#right_nodes + 1] = ui.el("span", {
+				class = "sb-picker-id",
+				text = s.short_id,
+			})
+
+			rows[#rows + 1] = ui.el("div", {
+				class = cls,
+				key = "pick_" .. s.short_id,
+				actions = { click = "swarm:select:" .. s.id },
+			}, {
+				ui.el("div", { class = "sb-picker-left" }, {
+					ui.el("span", { class = status_dot_class(s, now_s) }),
+					ui.el("span", { class = "sb-picker-title", text = s.title }),
+				}),
+				ui.el("div", { class = "sb-picker-right" }, right_nodes),
+			})
+		end
+		if #matched > cap then
+			rows[#rows + 1] = ui.el("div", {
+				class = "sb-picker-empty",
+				text = string.format("Showing %d of %d — type to narrow results", cap, #matched),
+			})
+		end
+	end
+
+	return ui.el("div", { class = "sb-picker", key = "board_picker" }, {
+		ui.el("div", { class = "sb-picker-bar" }, {
+			ui.el("div", { class = "sb-picker-filters" }, filter_btns),
+			ui.el("div", { class = "sb-picker-search-wrap" }, search_wrap),
+		}),
+		ui.el("div", { class = "sb-picker-list", key = "picker_list" }, rows),
+	})
+end
+
 local function build_board_view(bstate, cx)
 	local sw = resolve_swarm(bstate)
 
@@ -2349,8 +2824,17 @@ local function build_board_view(bstate, cx)
 		}
 	end
 
+	local now_s = now_epoch_sec()
 	local seq = effective_replay_seq(bstate, sw)
-	local idx = swarm_index(sw.id)
+	local active_list, needs_list = classify_swarms(now_s)
+	local active_n = #active_list
+	local total_n = #state.swarms
+	local board_mode = effective_board_filter(bstate, active_n)
+	local scoped_boards = filter_boards(board_mode, "", now_s)
+	local scoped_idx = nil
+	for i, s in ipairs(scoped_boards) do
+		if s.id == sw.id then scoped_idx = i; break end
+	end
 
 	-- 1. Top Bar
 	local top_left = {
@@ -2359,11 +2843,29 @@ local function build_board_view(bstate, cx)
 			ui.el("span", { class = "sb-title", text = sw.title }),
 		}),
 	}
-	if #state.swarms > 1 then
+	if total_n > 0 then
+		local boards_lbl
+		if active_n > 0 then
+			boards_lbl = string.format("Boards · %d active / %d %s", active_n, total_n, bstate.picker_open and "▴" or "▾")
+		else
+			boards_lbl = string.format("Boards · %d %s", total_n, bstate.picker_open and "▴" or "▾")
+		end
+		top_left[#top_left + 1] = ui.el("button", {
+			class = "sb-boards-btn" .. (bstate.picker_open and " active" or ""),
+			text = boards_lbl,
+			title = "Open board picker (b)",
+			actions = { click = "picker:toggle" },
+		})
+	end
+	if total_n > 1 then
+		local scoped_n = #scoped_boards
+		local count_txt = scoped_idx and (tostring(scoped_idx) .. "/" .. tostring(scoped_n)) or ("—/" .. tostring(scoped_n))
+		local prev_disabled = (scoped_n == 0) or (scoped_idx ~= nil and scoped_idx <= 1)
+		local next_disabled = (scoped_n == 0) or (scoped_idx ~= nil and scoped_idx >= scoped_n)
 		top_left[#top_left + 1] = ui.el("div", { class = "sb-switcher" }, {
-			btn("◀", "swarm:next", "xs quiet", "Older swarm ([)", idx >= #state.swarms),
-			ui.el("span", { class = "sb-switcher-count", text = tostring(idx) .. "/" .. tostring(#state.swarms) }),
-			btn("▶", "swarm:prev", "xs quiet", "Newer swarm (])", idx <= 1),
+			btn("◀", "swarm:next", "xs quiet", "Next board in filter ([)", next_disabled),
+			ui.el("span", { class = "sb-switcher-count", text = count_txt }),
+			btn("▶", "swarm:prev", "xs quiet", "Previous board in filter (])", prev_disabled),
 		})
 	end
 
@@ -2393,6 +2895,9 @@ local function build_board_view(bstate, cx)
 		ui.el("div", { class = "sb-top-left" }, top_left),
 		ui.el("div", { class = "sb-top-right" }, top_right),
 	})
+
+	local live_strip = build_live_strip(active_list, sw.id, now_s)
+	local board_picker = build_board_picker(bstate, sw.id, board_mode, active_list, needs_list, now_s)
 
 	-- 2. LEFT SIDEBAR (~42%): Tabs + Telemetry + Signals/Reel/Roster
 	local tabs_bar = ui.el("div", { class = "sb-tabs-bar" }, {
@@ -2640,15 +3145,17 @@ local function build_board_view(bstate, cx)
 	})
 
 	-- Flipped Variant B order: LEFT Sidebar (~42%) + RIGHT Hero Hive (~58%)
+	local island_children = { topbar }
+	if live_strip then island_children[#island_children + 1] = live_strip end
+	if board_picker then island_children[#island_children + 1] = board_picker end
+	island_children[#island_children + 1] = ui.el("div", { class = "sb-grid", key = "grid" }, {
+		sidebar,
+		stage,
+	})
+
 	return {
 		main = ui.el("div", { class = "sb-root" }, {
-			ui.el("div", { class = "sb-island" }, {
-				topbar,
-				ui.el("div", { class = "sb-grid" }, {
-					sidebar,
-					stage,
-				}),
-			}),
+			ui.el("div", { class = "sb-island" }, island_children),
 		}),
 	}
 end
@@ -2687,6 +3194,40 @@ local function schedule_replay_step(bstate)
 			pcall(function() bstate.cx:render() end)
 		end
 	end)
+end
+
+local function select_swarm(bstate, target_id, close_picker)
+	if not target_id or not state.by_id[target_id] then return false end
+	local changed = (bstate.swarm_id ~= target_id)
+	if close_picker then
+		bstate.picker_open = false
+	end
+	if not changed then
+		ensure_swarm_full(target_id, true)
+		return true
+	end
+	stop_replay(bstate)
+	bstate.swarm_id = target_id
+	state.block_swarms[bstate.id] = target_id
+	bstate.thread_filter = nil
+	bstate.agent_filter = nil
+	bstate.kind_filter = "all"
+	bstate.query = ""
+	bstate.focused_bee = nil
+	bstate.expanded = {}
+	bstate.is_live = true
+	bstate.replay_seq = nil
+	bstate.reel_index = nil
+	bstate.jump_seq = nil
+	bstate.bee_blobs = {}
+	bstate.bee_blobs_count = 0
+	bstate.frame_blobs = {}
+	bstate.frame_blobs_count = 0
+	bstate.hive_cache = nil
+	bstate.hive_cache_map = {}
+	bstate.hive_cache_order = {}
+	ensure_swarm_full(target_id, true)
+	return true
 end
 
 local function handle_action(bstate, act, cx)
@@ -2848,32 +3389,44 @@ local function handle_action(bstate, act, cx)
 			schedule_replay_step(bstate)
 		end
 		return true
-	elseif act == "swarm:next" or act == "swarm:prev" then
-		if #state.swarms > 1 then
-			stop_replay(bstate)
-			local idx = swarm_index(bstate.swarm_id)
-			local nxt = act == "swarm:next" and math.min(#state.swarms, idx + 1) or math.max(1, idx - 1)
-			bstate.swarm_id = state.swarms[nxt].id
-			state.block_swarms[bstate.id] = bstate.swarm_id
-			bstate.thread_filter = nil
-			bstate.agent_filter = nil
-			bstate.kind_filter = "all"
-			bstate.query = ""
-			bstate.focused_bee = nil
-			bstate.expanded = {}
-			bstate.is_live = true
-			bstate.replay_seq = nil
-			bstate.reel_index = nil
-			bstate.jump_seq = nil
-			bstate.bee_blobs = {}
-			bstate.bee_blobs_count = 0
-			bstate.frame_blobs = {}
-			bstate.frame_blobs_count = 0
-			bstate.hive_cache = nil
-			bstate.hive_cache_map = {}
-			bstate.hive_cache_order = {}
-		end
+	elseif act == "picker:toggle" then
+		bstate.picker_open = not bstate.picker_open
 		return true
+	elseif act == "picker:close" then
+		bstate.picker_open = false
+		return true
+	elseif act == "picker:clear_search" then
+		bstate.board_search = ""
+		return true
+	elseif act:sub(1, 14) == "picker:filter:" then
+		local mode = act:sub(15)
+		if mode == "active" or mode == "needs_you" or mode == "all" then
+			bstate.board_filter = mode
+			return true
+		end
+		return false
+	elseif act:sub(1, 13) == "swarm:select:" then
+		local target_id = act:sub(14)
+		return select_swarm(bstate, target_id, true)
+	elseif act == "swarm:next" or act == "swarm:prev" then
+		local now_s = now_epoch_sec()
+		local active_list = classify_swarms(now_s)
+		local mode = effective_board_filter(bstate, #active_list)
+		local scoped = filter_boards(mode, "", now_s)
+		if #scoped == 0 then return false end
+		local cur_i = nil
+		for i, s in ipairs(scoped) do
+			if s.id == bstate.swarm_id then cur_i = i; break end
+		end
+		local target_i
+		if not cur_i then
+			target_i = 1
+		elseif act == "swarm:next" then
+			target_i = math.min(#scoped, cur_i + 1)
+		else
+			target_i = math.max(1, cur_i - 1)
+		end
+		return select_swarm(bstate, scoped[target_i].id, false)
 	end
 	return false
 end
@@ -2886,6 +3439,9 @@ tern.block.define("board", {
 			id = id,
 			cx = cx,
 			swarm_id = state.swarms[1] and state.swarms[1].id or nil,
+			picker_open = false,
+			board_filter = nil,
+			board_search = "",
 			tab = "signals",
 			graph_mode = "hive",
 			show_killed = false,
@@ -2947,7 +3503,20 @@ tern.block.define("board", {
 		if type(ev) ~= "table" then return false end
 		if ev.ev == "action" and type(ev.act) == "string" then
 			if ev.act == "escape" or ev.act == "submit" then
-				if ev.act == "escape" then
+				local is_board_search = type(ev.id) == "string" and ev.id:find("board_search", 1, true) ~= nil
+				if is_board_search then
+					if ev.act == "escape" then
+						bstate.picker_open = false
+					elseif ev.act == "submit" and trim(bstate.board_search or "") ~= "" then
+						local now_s = now_epoch_sec()
+						local active_list = classify_swarms(now_s)
+						local mode = effective_board_filter(bstate, #active_list)
+						local matched = filter_boards(mode, bstate.board_search, now_s)
+						if matched[1] then
+							select_swarm(bstate, matched[1].id, true)
+						end
+					end
+				elseif ev.act == "escape" then
 					bstate.query = ""
 				end
 				if cx and cx.frame then
@@ -2956,9 +3525,14 @@ tern.block.define("board", {
 				return true
 			end
 			return handle_action(bstate, ev.act, cx or bstate.cx)
-		elseif ev.ev == "change" and type(ev.id) == "string" and ev.id:find("wire_search", 1, true) then
-			bstate.query = tostring(ev.value or "")
-			return true
+		elseif ev.ev == "change" and type(ev.id) == "string" then
+			if ev.id:find("board_search", 1, true) then
+				bstate.board_search = tostring(ev.value or "")
+				return true
+			elseif ev.id:find("wire_search", 1, true) then
+				bstate.query = tostring(ev.value or "")
+				return true
+			end
 		end
 		return false
 	end,
@@ -2968,6 +3542,9 @@ tern.block.define("board", {
 		local name = key.name
 		if name == "r" then
 			refresh_swarms(true)
+			return true
+		elseif name == "b" then
+			bstate.picker_open = not bstate.picker_open
 			return true
 		elseif name == "1" then
 			bstate.tab = "signals"
@@ -3004,6 +3581,10 @@ tern.block.define("board", {
 		elseif name == "q" then
 			return handle_action(bstate, "close", cx or bstate.cx)
 		elseif name == "escape" then
+			if bstate.picker_open then
+				bstate.picker_open = false
+				return true
+			end
 			if bstate.thread_filter or bstate.agent_filter or bstate.kind_filter ~= "all" or (bstate.query and bstate.query ~= "") then
 				return handle_action(bstate, "filter:clear", cx or bstate.cx)
 			end
