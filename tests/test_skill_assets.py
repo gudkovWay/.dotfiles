@@ -12,6 +12,15 @@ class SkillAssetTests(unittest.TestCase):
         self.assertFalse((ROOT / 'omp/skills/design-taste-frontend').exists())
         self.assertFalse((ROOT / 'omp/rules/frontend-design-flow.md').exists())
 
+    def test_retired_repo_deep_audit_skill_is_removed(self):
+        self.assertFalse((ROOT / 'agents/skills/repo-deep-audit').exists())
+        install_sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        self.assertIn('prune_retired_agents_skill repo-deep-audit', install_sh)
+        m = re.search(r'prune_retired_agents_skill\(\)\s*\{.*?\n\}', install_sh, re.S)
+        self.assertIsNotNone(m, 'missing prune_retired_agents_skill helper in install.sh')
+        self.assertNotIn('rm -rf', m.group(0))
+        self.assertIn('rmdir', m.group(0))
+
     def test_no_dangling_kisa_mention_in_context_reanchor(self):
         text = (ROOT / 'omp/hooks/context-reanchor.md').read_text(encoding='utf-8')
         self.assertNotIn('kisa', text.lower())

@@ -116,6 +116,66 @@ prune_retired_omp_assets() {
   fi
 }
 
+is_managed_retired_skill_target() {  # is_managed_retired_skill_target <target> <skill_name>
+  local target="$1" name="$2" root real_root
+  case "$target" in
+    ""|*/../*|*/..) return 1 ;;
+  esac
+  for root in "$REPO" "$PRIVATE_DIR"; do
+    root="${root%/}"
+    [[ -n $root ]] || continue
+    if [[ $target == "$root/agents/skills/$name" || $target == "$root/agents/skills/$name/"* ]]; then
+      return 0
+    fi
+    if [[ -d $root ]]; then
+      real_root="$(cd "$root" && pwd -P)"
+      real_root="${real_root%/}"
+      [[ -n $real_root ]] || continue
+      if [[ $target == "$real_root/agents/skills/$name" || $target == "$real_root/agents/skills/$name/"* ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+prune_retired_agents_skill() {  # prune_retired_agents_skill <skill_name>
+  local name="${1:-}"
+  [[ -n $name && $name != */* && $name != "." && $name != ".." ]] || return 1
+  local skill="$HOME/.agents/skills/$name"
+  local target link_path dir_path
+  if [[ -L $skill ]]; then
+    target="$(readlink "$skill" 2>/dev/null || true)"
+    if is_managed_retired_skill_target "$target" "$name"; then
+      if $DRY; then
+        echo "rm    $skill (retired)"
+      else
+        rm -f "$skill"
+        echo "rm    $skill"
+      fi
+    fi
+  elif [[ -d $skill ]]; then
+    while IFS= read -r -d '' link_path; do
+      target="$(readlink "$link_path" 2>/dev/null || true)"
+      if is_managed_retired_skill_target "$target" "$name"; then
+        if $DRY; then
+          echo "rm    $link_path (retired)"
+        else
+          rm -f "$link_path"
+          echo "rm    $link_path"
+        fi
+      fi
+    done < <(find "$skill" -type l -print0)
+    if ! $DRY; then
+      while IFS= read -r -d '' dir_path; do
+        if rmdir "$dir_path" 2>/dev/null; then
+          echo "rmdir $dir_path"
+        fi
+      done < <(find "$skill" -depth -type d -print0)
+    fi
+  fi
+}
+
 list_repo_files() {
   local base="$1" prefix="$2"
   if git -C "$base" rev-parse --git-dir >/dev/null 2>&1; then
@@ -291,6 +351,7 @@ done < <(list_repo_files "$REPO" agents/skills)
 prune_dup_gemini_skill tern-android-deploy
 prune_dup_gemini_skill ui-craft
 prune_retired_omp_assets
+prune_retired_agents_skill repo-deep-audit
 if [[ -f "$REPO/tools/omp-lab/lab" ]]; then
   link "$REPO" "tools/omp-lab/lab" "$HOME/.local/bin/lab"
 fi
