@@ -1,11 +1,12 @@
 schema = 1
 id = "swarm-board"
 name = "Swarm Board"
-version = "0.1.0"
-description = "Live Antigravity /swarm board viewer for Tern (Alt+S): roster, plan groups, and real-time message feed on desktop and mobile."
+version = "0.2.0"
+description = "Live Antigravity /swarm Mission Control for Tern (Alt+S): dark-ember honeycomb Hive, pixel bees, replay transport, transcript telemetry, and media reel."
 icon = "layers"
 host = "host.luau"
 window = "window.luau"
+styles = ["swarm-board.css"]
 
 [[blocks]]
 id = "board"

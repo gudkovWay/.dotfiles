@@ -1,8 +1,11 @@
--- Live Antigravity /swarm board host plugin for Tern (Desktop + Android).
--- Reads ~/.gemini/antigravity-cli/brain/<id>/.system_generated/swarm/{swarm,plan,members}.json
--- and board.jsonl directly via tern.fs without spawning external processes.
+-- Live Antigravity /swarm Mission Control host plugin for Tern (Desktop + Android).
+-- Flipped Variant B: Sidebar Left (~42%) + Dark-Ember Hive Mission Control Right (~58%).
+-- Reads ~/.gemini/antigravity-cli/brain/<id>/.system_generated/swarm/{swarm,plan,members}.json,
+-- board.jsonl, and bounded member transcript.jsonl directly via tern.fs without external processes.
 
 local ui = tern.ui
+local bees = require("./bees")
+local hive = require("./hive_render")
 
 local HOME = tern.getenv("HOME") or ""
 local BRAIN_DIR = HOME ~= "" and (HOME .. "/.gemini/antigravity-cli/brain") or ""
@@ -13,20 +16,33 @@ local BACKGROUND_POLL_MS = 15000
 local PRIMARY_BOARD_FALLBACK_MS = 20000
 local DISCOVERY_OPEN_MS = 15000
 local DISCOVERY_IDLE_MS = 30000
+local TRANSCRIPT_POLL_MS = 3000
+local WING_TICK_MS = 750
+local REPLAY_STEP_MS = 900
+
 local MAX_FILE_BYTES = 4 * 1024 * 1024
-local TAIL_SLICE_BYTES = 256 * 1024
-local MAX_STORED_MESSAGES = 80
-local PREVIEW_CHARS = 420
-local PREVIEW_LINES = 8
+local MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+local MAX_IMAGE_BYTES = 8 * 1024 * 1024
+local TAIL_SLICE_BYTES = 384 * 1024
+local TRANSCRIPT_TAIL_BYTES = 48 * 1024
+local MAX_STORED_MESSAGES = 120
+local PREVIEW_CHARS = 340
+local PREVIEW_LINES = 6
+local TX_CACHE_MAX = 256
+local FRAME_BLOB_MAX = 48
+local HIVE_CACHE_MAX = 12
 
 local state = {
 	swarms = {},
 	by_id = {},
 	cache = {},
+	tx_cache = {},
+	tx_cache_count = 0,
 	last_discovery_ms = 0,
 	last_refresh_ms = 0,
 	error = nil,
 	blocks = {},
+	block_states = {},
 	block_swarms = {},
 	widget_swarm_ref = false,
 	widget_view = nil,
@@ -46,9 +62,15 @@ local function trim(s)
 		if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then
 			break
 		end
-		last -= 1
+		last = last - 1
 	end
 	return s:sub(first, last)
+end
+
+local function str_field(v)
+	if type(v) == "string" then return trim(v) end
+	if type(v) == "number" or type(v) == "boolean" then return tostring(v) end
+	return ""
 end
 
 local function utf8_prefix_bytes(s, max_chars)
@@ -67,10 +89,10 @@ local function utf8_prefix_bytes(s, max_chars)
 		if b < 0x80 then
 			break
 		elseif b >= 0xC0 then
-			n -= 1
+			n = n - 1
 			break
 		end
-		n -= 1
+		n = n - 1
 	end
 	return s:sub(1, n)
 end
@@ -96,7 +118,6 @@ local function one_line(s, max_chars)
 	if type(s) ~= "string" or s == "" or max_chars <= 0 then return "" end
 	local first = s:find("%S")
 	if not first then return "" end
-	-- Bound slice before whitespace collapsing so multi-KB messages stay O(max_chars).
 	local head_limit = math.min(#s, first + max_chars * 6 + 64)
 	local head = s:sub(first, head_limit)
 	if head_limit < #s then
@@ -106,23 +127,14 @@ local function one_line(s, max_chars)
 			if b < 0x80 then
 				break
 			elseif b >= 0xC0 then
-				len -= 1
+				len = len - 1
 				break
 			end
-			len -= 1
+			len = len - 1
 		end
 		head = head:sub(1, len)
 	end
 	local flat = trim(head:gsub("[\r\n\t]+", " "):gsub("  +", " "))
-	if head_limit < #s and utf8 and utf8.len then
-		local ok, nchars = pcall(utf8.len, flat)
-		if ok and nchars and nchars <= max_chars then
-			if nchars == max_chars then
-				return truncate(flat, max_chars)
-			end
-			return flat .. "…"
-		end
-	end
 	return truncate(flat, max_chars)
 end
 
@@ -139,14 +151,33 @@ end
 local function short_time(t)
 	if type(t) ~= "string" or t == "" then return "" end
 	local hms = t:match("(%d%d:%d%d:%d%d)")
-	if hms then return hms end
-	local iso = t:match("T(%d%d:%d%d:%d%d)")
-	if iso then return iso end
-	return truncate(t, 19)
+	if hms then return hms:sub(1, 5) end
+	local hm = t:match("(%d%d:%d%d)")
+	if hm then return hm end
+	return truncate(t, 16)
 end
 
-local function safe_read(path)
-	local ok, content = pcall(tern.fs.read, path, MAX_FILE_BYTES)
+local function parse_iso_seconds(ts)
+	if type(ts) ~= "string" or ts == "" then return nil end
+	local y, mo, d, h, mi, se = ts:match("(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+	if not y then return nil end
+	-- Approximate monotonic epoch in seconds (sufficient for relative elapsed diffs).
+	local days = (tonumber(y) - 2020) * 365 + (tonumber(mo) - 1) * 30 + (tonumber(d) - 1)
+	return ((days * 24 + tonumber(h)) * 60 + tonumber(mi)) * 60 + tonumber(se)
+end
+
+local function format_elapsed(sec)
+	if not sec or sec < 0 then return "" end
+	if sec < 60 then return string.format("%ds", math.floor(sec)) end
+	local m = math.floor(sec / 60)
+	local s = math.floor(sec % 60)
+	if m < 60 then return string.format("%dm %02ds", m, s) end
+	local h = math.floor(m / 60)
+	return string.format("%dh %02dm", h, m % 60)
+end
+
+local function safe_read(path, limit)
+	local ok, content = pcall(tern.fs.read, path, limit or MAX_FILE_BYTES)
 	if not ok or type(content) ~= "string" then
 		return nil
 	end
@@ -162,60 +193,266 @@ local function safe_json(text)
 	return nil
 end
 
+local function image_mime_for_path(path)
+	if type(path) ~= "string" or path == "" then return nil end
+	if BRAIN_DIR == "" then return nil end
+	if path:sub(1, #BRAIN_DIR + 1) ~= (BRAIN_DIR .. "/") then return nil end
+	if path:find("..", 1, true) then return nil end
+	local lower = path:lower()
+	if lower:sub(-4) == ".png" then return "image/png" end
+	if lower:sub(-4) == ".jpg" or lower:sub(-5) == ".jpeg" then return "image/jpeg" end
+	if lower:sub(-5) == ".webp" then return "image/webp" end
+	return nil
+end
+
+-- Bug 2 fix: derive working vs waiting accurately from phase + wake_mode.
 local function normalize_member_state(m)
 	if type(m) ~= "table" then return "waiting" end
 	if m.killed == true then return "killed" end
 	local phase = string.upper(tostring(m.phase or ""))
 	local desired = string.upper(tostring(m.desired_state or ""))
 	if phase == "KILLED" or desired == "KILLED" then return "killed" end
-	if phase == "WORKING" or phase == "RUNNING" or m.wake_mode == "working" and phase ~= "WAITING" and phase ~= "STOPPED" then
-		if phase == "WORKING" or phase == "RUNNING" then
+	if phase == "STOPPED" then return "stopped" end
+	local wake = string.lower(tostring(m.wake_mode or ""))
+	if phase == "WORKING" then
+		return "working"
+	end
+	if phase == "RUNNING" then
+		if wake == "working" then
 			return "working"
 		end
+		return "waiting"
 	end
-	if phase == "STOPPED" then return "stopped" end
 	return "waiting"
 end
 
 local STATE_ORDER = {
+	needs_you = 0,
 	working = 1,
 	waiting = 2,
 	stopped = 3,
 	killed = 4,
 }
 
-local function state_tone(st)
-	if st == "working" then return "accent" end
-	if st == "waiting" then return "info" end
-	if st == "stopped" then return "warning" end
-	return "muted"
+-- Bounded tail read of a non-killed member's transcript.jsonl to extract live activity,
+-- step count, and elapsed time. Strictly throttled & cached per conversation_id.
+local function read_member_transcript(conv_id, now_t, fallback_start_ts)
+	if type(conv_id) ~= "string" or conv_id == "" or BRAIN_DIR == "" then
+		return nil
+	end
+	local cached = state.tx_cache[conv_id]
+	if cached and (now_t - cached.checked_ms) < TRANSCRIPT_POLL_MS then
+		return cached.info
+	end
+	local path = BRAIN_DIR .. "/" .. conv_id .. "/.system_generated/logs/transcript.jsonl"
+	local raw = safe_read(path, MAX_TRANSCRIPT_BYTES)
+	if not raw or raw == "" then
+		if not state.tx_cache[conv_id] then
+			if state.tx_cache_count >= TX_CACHE_MAX then
+				state.tx_cache = {}
+				state.tx_cache_count = 0
+			end
+			state.tx_cache_count = state.tx_cache_count + 1
+		end
+		state.tx_cache[conv_id] = { checked_ms = now_t, len = 0, tail = "", info = nil }
+		return nil
+	end
+	local len = #raw
+	local tail_sig = len > 96 and raw:sub(-96) or raw
+	if cached and cached.len == len and cached.tail == tail_sig then
+		cached.checked_ms = now_t
+		return cached.info
+	end
+
+	-- Grab first timestamp from head line for elapsed calculation.
+	local first_nl = raw:find("\n", 1, true)
+	local first_line = first_nl and raw:sub(1, first_nl - 1) or raw
+	local first_ts = first_line:match('"created_at"%s*:%s*"([^"]+)"') or fallback_start_ts
+
+	local slice = raw
+	if len > TRANSCRIPT_TAIL_BYTES then
+		slice = raw:sub(-TRANSCRIPT_TAIL_BYTES)
+		local nl = slice:find("\n", 1, true)
+		if nl then slice = slice:sub(nl + 1) end
+	end
+
+	local lines = {}
+	for line in slice:gmatch("[^\r\n]+") do
+		if line:sub(1, 1) == "{" then
+			lines[#lines + 1] = line
+		end
+	end
+
+	local steps = 0
+	local last_ts = nil
+	local activity = ""
+	local activity_kind = "idle"
+
+	for i = #lines, 1, -1 do
+		local item = safe_json(lines[i])
+		if item then
+			local si = tonumber(item.step_index)
+			if si and si > steps then steps = si end
+			if not last_ts and type(item.created_at) == "string" then
+				last_ts = item.created_at
+			end
+			if activity == "" and type(item.tool_calls) == "table" and #item.tool_calls > 0 then
+				local tc = item.tool_calls[#item.tool_calls]
+				if type(tc) == "table" then
+					local args = type(tc.args) == "table" and tc.args or {}
+					local summary = str_field(args.toolSummary)
+					local tname = str_field(tc.name)
+					if summary ~= "" then
+						activity = summary
+					elseif tname ~= "" then
+						local p = str_field(args.Path)
+						if p ~= "" then
+							local base = p:match("[^/]+$") or p
+							activity = tname .. " · " .. base
+						else
+							activity = tname
+						end
+					end
+					if activity ~= "" then
+						activity_kind = "tool"
+					end
+				end
+			end
+			if activity == "" and type(item.thinking) == "string" and trim(item.thinking) ~= "" then
+				local first_sentence = trim(item.thinking):match("^([^\n%.!?]+)") or item.thinking
+				activity = one_line(first_sentence, 72)
+				activity_kind = "thinking"
+			end
+			if steps > 0 and activity ~= "" and last_ts then
+				break
+			end
+		end
+	end
+
+	if steps == 0 then steps = #lines end
+	local elapsed_str = ""
+	local t0 = parse_iso_seconds(first_ts)
+	local t1 = parse_iso_seconds(last_ts)
+	if t0 and t1 and t1 >= t0 then
+		elapsed_str = format_elapsed(t1 - t0)
+	end
+
+	local info = {
+		steps = steps,
+		elapsed = elapsed_str,
+		activity = one_line(activity, 84),
+		activity_kind = activity_kind,
+		last_ts = last_ts or "",
+	}
+	if not state.tx_cache[conv_id] then
+		if state.tx_cache_count >= TX_CACHE_MAX then
+			state.tx_cache = {}
+			state.tx_cache_count = 0
+		end
+		state.tx_cache_count = state.tx_cache_count + 1
+	end
+	state.tx_cache[conv_id] = { checked_ms = now_t, len = len, tail = tail_sig, info = info }
+	return info
 end
 
-local function state_dot(st)
-	if st == "working" then return "success" end
-	if st == "waiting" then return "accent" end
-	if st == "stopped" then return "warning" end
-	return "muted"
+-- Extract @mentions, #seq citations, Screenshot: lines, and post kind from board.jsonl.
+local function parse_message_enrich(seq, agent, text, time_str, member_names)
+	local mentions = {}
+	local mention_seen = {}
+	for m in text:gmatch("@([%w_%-]+)") do
+		if m ~= agent and not mention_seen[m] then
+			if m == "all" or m == "coordinator" or member_names[m] then
+				mention_seen[m] = true
+				mentions[#mentions + 1] = m
+			end
+		end
+	end
+
+	local cites = {}
+	local cite_seen = {}
+	for num in text:gmatch("#(%d+)") do
+		local n = tonumber(num)
+		if n and n > 0 and n < seq and not cite_seen[n] then
+			cite_seen[n] = true
+			cites[#cites + 1] = n
+			if #cites >= 4 then break end
+		end
+	end
+
+	-- Extract Screenshot: <abs_path> | <caption?> lines and strip them from clean body.
+	local screenshots = {}
+	local body_lines = {}
+	for line in (text .. "\n"):gmatch("(.-)\n") do
+		local rest = line:match("^%s*[Ss][Cc][Rr][Ee][Ee][Nn][Ss][Hh][Oo][Tt]%s*:%s*(.+)$")
+		if rest then
+			local raw_path, cap = rest:match("^([^|]+)|(.*)$")
+			if not raw_path then
+				raw_path = rest
+				cap = ""
+			end
+			raw_path = trim(raw_path):gsub("^`", ""):gsub("`$", "")
+			cap = trim(cap)
+			local mime = image_mime_for_path(raw_path)
+			if mime then
+				local fname = raw_path:match("[^/]+$") or "frame"
+				screenshots[#screenshots + 1] = {
+					seq = seq,
+					agent = agent,
+					time = time_str,
+					path = raw_path,
+					mime = mime,
+					caption = cap ~= "" and cap or fname,
+					filename = fname,
+				}
+			else
+				body_lines[#body_lines + 1] = line
+			end
+		else
+			body_lines[#body_lines + 1] = line
+		end
+	end
+	local clean_text = trim(table.concat(body_lines, "\n"))
+	if clean_text == "" and #screenshots > 0 then
+		clean_text = screenshots[1].caption
+	end
+
+	local lower = clean_text:lower()
+	local is_stall = lower:find("%[stall%]") ~= nil or lower:find("%[blocked%]") ~= nil
+		or lower:find("needs[_%-%s]you") ~= nil
+	local is_done = lower:match("^%s*@[%w_%-%s]+%[done%]") ~= nil
+		or lower:match("^%s*%*?%*?%[done%]") ~= nil
+		or lower:find("%[done%]") ~= nil
+	local is_brief = (agent == "coordinator") and (#mentions > 0) and (not is_done) and (#clean_text >= 80)
+
+	local kind = "post"
+	if is_stall then
+		kind = "needs"
+	elseif is_done then
+		kind = "done"
+	elseif is_brief then
+		kind = "brief"
+	end
+
+	return {
+		seq = seq,
+		agent = agent,
+		text = text,
+		clean_text = clean_text,
+		time = time_str,
+		mentions = mentions,
+		cites = cites,
+		screenshots = screenshots,
+		kind = kind,
+		is_done = is_done,
+		is_stall = is_stall,
+		is_brief = is_brief,
+		thread_id = nil,
+	}
 end
 
-local function group_tone(st)
-	if st == "done" then return "success" end
-	if st == "in_progress" then return "accent" end
-	if st == "failed" then return "error" end
-	if st == "skipped" then return "muted" end
-	return "warning"
-end
-
-local function group_dot(st)
-	if st == "done" then return "success" end
-	if st == "in_progress" then return "accent" end
-	if st == "failed" then return "error" end
-	return "muted"
-end
-
-local function parse_board_tail(raw)
+local function parse_board_tail(raw, member_names)
 	if type(raw) ~= "string" or raw == "" then
-		return {}, 0, ""
+		return {}, 0, "", {}
 	end
 	local slice = raw
 	if #slice > TAIL_SLICE_BYTES then
@@ -231,12 +468,11 @@ local function parse_board_tail(raw)
 		if line:sub(1, 1) == "{" then
 			local item = safe_json(line)
 			if item and item.seq ~= nil then
-				msgs[#msgs + 1] = {
-					seq = tonumber(item.seq) or 0,
-					agent = tostring(item.agent or "?"),
-					text = tostring(item.text or ""),
-					time = tostring(item.time or ""),
-				}
+				local seq = tonumber(item.seq) or 0
+				local agent = tostring(item.agent or "?")
+				local text = tostring(item.text or "")
+				local tm = tostring(item.time or "")
+				msgs[#msgs + 1] = parse_message_enrich(seq, agent, text, tm, member_names)
 			end
 		end
 	end
@@ -250,53 +486,312 @@ local function parse_board_tail(raw)
 		msgs = trimmed
 	end
 
+	local frames = {}
+	for _, m in ipairs(msgs) do
+		for _, sc in ipairs(m.screenshots) do
+			frames[#frames + 1] = sc
+		end
+	end
+	for i, f in ipairs(frames) do
+		if #frames >= 3 and i == 1 then
+			f.label = "Before #" .. tostring(f.seq)
+		elseif #frames >= 3 and i == #frames then
+			f.label = "Now #" .. tostring(f.seq)
+		elseif #frames == 2 and i == 1 then
+			f.label = "Before #" .. tostring(f.seq)
+		elseif #frames == 2 and i == 2 then
+			f.label = "Now #" .. tostring(f.seq)
+		else
+			f.label = "#" .. tostring(f.seq) .. " (" .. tostring(i) .. ")"
+		end
+	end
+
 	local head = 0
 	local last_time = ""
 	if #msgs > 0 then
 		head = msgs[#msgs].seq
 		last_time = msgs[#msgs].time
 	end
-	return msgs, head, last_time
+	return msgs, head, last_time, frames
 end
 
-local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t)
+-- Bug 1 fix: parse BOTH modern { goal: { title, line }, tasks: { [agent]: str }, threads: [...] }
+-- AND legacy { goal: str, groups: [...] } cleanly without ever emitting "table: 0x...".
+local function parse_plan(plan_doc, members_by_name, messages)
+	local out = {
+		goal_title = "",
+		goal_line = "",
+		tasks = {},
+		threads = {},
+		task_total = 0,
+		task_done = 0,
+	}
+	if type(plan_doc) ~= "table" then
+		return out
+	end
+
+	-- Goal: table { title, line } or plain string.
+	if type(plan_doc.goal) == "table" then
+		out.goal_title = str_field(plan_doc.goal.title)
+		out.goal_line = str_field(plan_doc.goal.line)
+	elseif type(plan_doc.goal) == "string" then
+		out.goal_title = trim(plan_doc.goal)
+	end
+
+	-- Track agents that have posted [done].
+	local done_agents = {}
+	for _, msg in ipairs(messages) do
+		if msg.is_done then
+			done_agents[msg.agent] = true
+		end
+	end
+
+	-- Modern tasks map: { [agent_name] = description }
+	if type(plan_doc.tasks) == "table" then
+		for agent, desc in pairs(plan_doc.tasks) do
+			local a = str_field(agent)
+			if a ~= "" then
+				out.tasks[a] = str_field(desc)
+			end
+		end
+	end
+
+	-- Modern threads array
+	if type(plan_doc.threads) == "table" and #plan_doc.threads > 0 then
+		for i, th in ipairs(plan_doc.threads) do
+			if type(th) == "table" then
+				local tid = str_field(th.id)
+				if tid == "" then tid = "t-" .. tostring(i) end
+				local ttitle = str_field(th.title)
+				if ttitle == "" then ttitle = tid end
+				local tgoal = str_field(th.goal)
+				local task_list = {}
+				if type(th.tasks) == "table" then
+					for _, tn in ipairs(th.tasks) do
+						local s = str_field(tn)
+						if s ~= "" then
+							task_list[#task_list + 1] = s
+						end
+					end
+				end
+				local done_n = 0
+				for _, tn in ipairs(task_list) do
+					local mem = members_by_name[tn]
+					if done_agents[tn] or (mem and mem.state == "killed") then
+						done_n = done_n + 1
+					end
+				end
+				out.threads[#out.threads + 1] = {
+					id = tid,
+					title = ttitle,
+					goal = tgoal,
+					tasks = task_list,
+					done = done_n,
+					total = #task_list,
+				}
+				out.task_total = out.task_total + #task_list
+				out.task_done = out.task_done + done_n
+			end
+		end
+	elseif type(plan_doc.groups) == "table" and #plan_doc.groups > 0 then
+		-- Legacy groups schema
+		for i, g in ipairs(plan_doc.groups) do
+			if type(g) == "table" then
+				local gname = str_field(g.name)
+				if gname == "" then gname = "Group " .. tostring(i) end
+				local owner = str_field(g.owner)
+				local status = str_field(g.status)
+				local task_list = {}
+				if type(g.tasks) == "table" then
+					for _, tn in ipairs(g.tasks) do
+						local s = str_field(tn)
+						if s ~= "" then
+							local maybe_agent = s:match("^([%w_%-]+)%s*:")
+							task_list[#task_list + 1] = maybe_agent or s
+						end
+					end
+				elseif owner ~= "" and owner ~= "—" then
+					task_list[1] = owner
+				end
+				local is_done = (status == "done")
+				local total_n = math.max(1, #task_list)
+				local done_n = is_done and total_n or 0
+				if not is_done and #task_list > 0 then
+					for _, tn in ipairs(task_list) do
+						local mem = members_by_name[tn]
+						if done_agents[tn] or (mem and mem.state == "killed") then
+							done_n = done_n + 1
+						end
+					end
+				end
+				out.threads[#out.threads + 1] = {
+					id = "g-" .. tostring(i),
+					title = gname,
+					goal = str_field(g.summary),
+					tasks = task_list,
+					done = done_n,
+					total = total_n,
+					status = status,
+				}
+				out.task_total = out.task_total + total_n
+				out.task_done = out.task_done + done_n
+			end
+		end
+	end
+
+	return out
+end
+
+local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t, read_tx)
 	local members_doc = safe_json(members_raw) or {}
 	local plan_doc = safe_json(plan_raw)
-	local messages, head, last_post_time = parse_board_tail(board_raw)
 
-	local members = {}
-	local working, waiting, stopped, killed = 0, 0, 0, 0
 	local raw_members = type(members_doc.members) == "table" and members_doc.members or {}
+	local member_names = {}
+	for name in pairs(raw_members) do
+		member_names[tostring(name)] = true
+	end
+
+	local messages, head, last_post_time, frames = parse_board_tail(board_raw, member_names)
+
+	local created_at = tostring(swarm_meta.created_at or "")
+	local members = {}
+	local members_by_name = {}
+	local working, waiting, stopped, killed = 0, 0, 0, 0
+	local coord_last_read = head
+
 	for name, info in pairs(raw_members) do
+		local n = tostring(name)
 		local st = normalize_member_state(info)
 		if st == "working" then
-			working += 1
+			working = working + 1
 		elseif st == "waiting" then
-			waiting += 1
+			waiting = waiting + 1
 		elseif st == "stopped" then
-			stopped += 1
+			stopped = stopped + 1
 		else
-			killed += 1
+			killed = killed + 1
 		end
-		local role = tostring((type(info) == "table" and info.role) or "worker")
+		local role = tostring((type(info) == "table" and info.role) or (n == "coordinator" and "coordinator" or "worker"))
 		local model = type(info) == "table" and (info.applied_model or info.model or info.desired_model) or ""
 		local ws = type(info) == "table" and tostring(info.workspace_mode or "inherit") or "inherit"
 		local last_read = type(info) == "table" and (tonumber(info.last_read_seq) or 0) or 0
-		members[#members + 1] = {
-			name = tostring(name),
+		local m_conv_id = type(info) == "table" and str_field(info.conversation_id) or ""
+		if n == "coordinator" then
+			coord_last_read = last_read
+		end
+		local tx = nil
+		if read_tx and st ~= "killed" and m_conv_id ~= "" then
+			tx = read_member_transcript(m_conv_id, t, created_at)
+		elseif st ~= "killed" and m_conv_id ~= "" and state.tx_cache[m_conv_id] then
+			tx = state.tx_cache[m_conv_id].info
+		end
+		local mem = {
+			name = n,
 			role = role,
 			state = st,
+			is_needs = false,
 			model = tostring(model or ""),
 			short_model = short_model(tostring(model or "")),
 			workspace = ws,
 			last_read_seq = last_read,
+			unread = math.max(0, head - last_read),
+			conversation_id = m_conv_id,
+			steps = tx and tx.steps or 0,
+			elapsed = tx and tx.elapsed or "",
+			activity = tx and tx.activity or "",
+			activity_kind = tx and tx.activity_kind or "idle",
+			thread_id = nil,
 		}
+		members[#members + 1] = mem
+		members_by_name[n] = mem
+	end
+
+	-- Detect live attention / needs_you items:
+	-- 1. Any message with kind=="needs" ([stall]/[blocked]) from a live member without a later coordinator reply.
+	-- 2. Or a recent question directed at @coordinator from a non-killed worker without a later coordinator reply.
+	local last_coord_seq = 0
+	for _, msg in ipairs(messages) do
+		if msg.agent == "coordinator" then
+			last_coord_seq = msg.seq
+		end
+	end
+	local attention = nil
+	for i = #messages, 1, -1 do
+		local msg = messages[i]
+		local mem = members_by_name[msg.agent]
+		if msg.seq > last_coord_seq and msg.agent ~= "coordinator" and mem and mem.state ~= "killed" then
+			local mentions_coord = false
+			for _, mt in ipairs(msg.mentions) do
+				if mt == "coordinator" then mentions_coord = true; break end
+			end
+			local asks_q = mentions_coord and not msg.is_done and msg.clean_text:find("?", 1, true) ~= nil
+			if msg.is_stall or asks_q then
+				msg.kind = "needs"
+				mem.is_needs = true
+				if not attention then
+					attention = {
+						seq = msg.seq,
+						agent = msg.agent,
+						summary = one_line(msg.clean_text, 64),
+					}
+				end
+			end
+		end
+	end
+
+	local plan = parse_plan(plan_doc, members_by_name, messages)
+
+	-- Map each member & message to its thread_id.
+	local agent_thread = {}
+	for _, th in ipairs(plan.threads) do
+		for _, tn in ipairs(th.tasks) do
+			if not agent_thread[tn] then
+				agent_thread[tn] = th.id
+			end
+		end
+	end
+	for _, mem in ipairs(members) do
+		mem.thread_id = agent_thread[mem.name]
+	end
+	for _, msg in ipairs(messages) do
+		if agent_thread[msg.agent] then
+			msg.thread_id = agent_thread[msg.agent]
+		else
+			for _, mt in ipairs(msg.mentions) do
+				if agent_thread[mt] then
+					msg.thread_id = agent_thread[mt]
+					break
+				end
+			end
+		end
+	end
+
+	-- Fallback activity strings when transcript is unavailable.
+	for _, mem in ipairs(members) do
+		if mem.activity == "" then
+			if mem.is_needs and attention and attention.agent == mem.name then
+				mem.activity = "Waiting on @coordinator (#" .. tostring(attention.seq) .. ")"
+			elseif plan.tasks[mem.name] and plan.tasks[mem.name] ~= "" then
+				mem.activity = one_line(plan.tasks[mem.name], 72)
+			elseif mem.name == "coordinator" then
+				mem.activity = mem.unread > 0
+					and ("Standing by · " .. tostring(mem.unread) .. " unread")
+					or "Coordinating swarm"
+			elseif mem.state == "killed" then
+				mem.activity = "Retired"
+			elseif mem.state == "working" then
+				mem.activity = "Working…"
+			else
+				mem.activity = "Standing by"
+			end
+		end
 	end
 
 	table.sort(members, function(a, b)
-		local oa = STATE_ORDER[a.state] or 9
-		local ob = STATE_ORDER[b.state] or 9
-		if oa ~= ob then return oa < ob end
+		local ka = a.is_needs and 0 or (STATE_ORDER[a.state] or 9)
+		local kb = b.is_needs and 0 or (STATE_ORDER[b.state] or 9)
+		if ka ~= kb then return ka < kb end
 		if a.role ~= b.role then
 			if a.role == "coordinator" then return true end
 			if b.role == "coordinator" then return false end
@@ -307,59 +802,53 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		return a.name < b.name
 	end)
 
-	local groups = {}
-	local groups_done = 0
-	if type(plan_doc) == "table" and type(plan_doc.groups) == "table" then
-		for _, g in ipairs(plan_doc.groups) do
-			if type(g) == "table" then
-				local gst = tostring(g.status or "pending")
-				if gst == "done" then groups_done += 1 end
-				groups[#groups + 1] = {
-					name = tostring(g.name or "—"),
-					owner = tostring(g.owner or "—"),
-					status = gst,
-					summary = tostring(g.summary or ""),
-				}
-			end
-		end
-	end
-
 	local title = trim(tostring(members_doc.title or ""))
+	if title == "" and plan.goal_title ~= "" then
+		title = plan.goal_title
+	end
 	if title == "" then
 		title = "Swarm " .. conv_id:sub(1, 8)
 	end
 
-	local created_at = tostring(swarm_meta.created_at or "")
 	local sort_time = last_post_time ~= "" and last_post_time or created_at:gsub("T", " "):gsub("Z$", "")
 	local alive_workers = 0
 	for _, m in ipairs(members) do
 		if m.role ~= "coordinator" and m.state ~= "killed" then
-			alive_workers += 1
+			alive_workers = alive_workers + 1
 		end
 	end
+
+	local board_len = #board_raw
+	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
+	local etag = conv_id .. ":" .. tostring(head) .. ":" .. tostring(board_len)
+		.. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed)
+		.. ":" .. tostring(plan.task_done) .. "/" .. tostring(plan.task_total)
+		.. ":" .. (attention and tostring(attention.seq) or "0")
 
 	local data = {
 		id = conv_id,
 		short_id = conv_id:sub(1, 8),
+		etag = etag,
 		title = title,
 		created_at = created_at,
 		last_post_time = last_post_time,
 		sort_time = sort_time,
 		head = head,
+		coord_last_read = coord_last_read,
+		coord_unread = math.max(0, head - coord_last_read),
 		members = members,
+		members_by_name = members_by_name,
 		working = working,
 		waiting = waiting,
 		stopped = stopped,
 		killed = killed,
 		alive_workers = alive_workers,
-		plan_goal = type(plan_doc) == "table" and tostring(plan_doc.goal or "") or "",
-		groups = groups,
-		groups_done = groups_done,
+		attention = attention,
+		plan = plan,
 		messages = messages,
+		frames = frames,
 	}
 
-	local board_len = #board_raw
-	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
 	state.cache[conv_id] = {
 		swarm_meta = swarm_meta,
 		members_raw = members_raw,
@@ -368,6 +857,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 		board_tail = board_tail,
 		last_checked_ms = t,
 		last_board_ms = t,
+		last_tx_ms = read_tx and t or 0,
 		data = data,
 	}
 	return data
@@ -380,6 +870,7 @@ local function load_swarm(conv_id, opts)
 	local is_open = opts and opts.is_open == true
 	local is_primary = opts and opts.is_primary == true
 	local t = (opts and opts.now) or now_ms()
+	local read_tx = is_open or (is_primary and opts and opts.any_open)
 
 	if cached and not force then
 		local hot = is_primary or is_open
@@ -392,8 +883,9 @@ local function load_swarm(conv_id, opts)
 		cached.last_checked_ms = t
 
 		local meta_changed = (members_raw ~= cached.members_raw) or (plan_raw ~= cached.plan_raw)
+		local tx_due = read_tx and ((t - (cached.last_tx_ms or 0)) >= TRANSCRIPT_POLL_MS)
 		local need_board = meta_changed or (hot and (t - cached.last_board_ms) >= PRIMARY_BOARD_FALLBACK_MS)
-		if not need_board then
+		if not need_board and not tx_due then
 			return cached.data, false
 		end
 
@@ -401,10 +893,10 @@ local function load_swarm(conv_id, opts)
 		cached.last_board_ms = t
 		local board_len = #board_raw
 		local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
-		if not meta_changed and board_len == cached.board_len and board_tail == cached.board_tail then
+		if not meta_changed and not tx_due and board_len == cached.board_len and board_tail == cached.board_tail then
 			return cached.data, false
 		end
-		return parse_and_cache_swarm(conv_id, cached.swarm_meta, members_raw, plan_raw, board_raw, t), true
+		return parse_and_cache_swarm(conv_id, cached.swarm_meta, members_raw, plan_raw, board_raw, t, read_tx), true
 	end
 
 	local swarm_meta = cached and cached.swarm_meta or nil
@@ -422,6 +914,7 @@ local function load_swarm(conv_id, opts)
 	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
 
 	if cached
+		and not read_tx
 		and cached.members_raw == members_raw
 		and cached.plan_raw == plan_raw
 		and cached.board_len == board_len
@@ -432,7 +925,7 @@ local function load_swarm(conv_id, opts)
 		return cached.data, false
 	end
 
-	return parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t), true
+	return parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw, board_raw, t, read_tx), true
 end
 
 local function has_open_blocks()
@@ -449,6 +942,7 @@ local function has_open_blocks()
 			any = true
 		else
 			state.blocks[id] = nil
+			state.block_states[id] = nil
 			state.block_swarms[id] = nil
 		end
 	end
@@ -464,6 +958,9 @@ local function widget_summary()
 	if not sw then
 		return "Swarm · —", "muted", 0
 	end
+	if sw.attention then
+		return string.format("Swarm · !@%s · #%d", sw.attention.agent, sw.head), "warn", 1
+	end
 	if sw.working > 0 then
 		return string.format("Swarm · %d run · #%d", sw.working, sw.head), "accent", 1
 	end
@@ -477,22 +974,15 @@ local function build_widget_card()
 	local rows = {}
 	local sw = primary_swarm()
 	if not sw then
-		rows[#rows + 1] = {
-			heading = true,
-			text = "Antigravity Swarm",
-		}
-		rows[#rows + 1] = {
-			text = "Активных роёв пока нет",
-			tone = "muted",
-		}
+		rows[#rows + 1] = { heading = true, text = "Antigravity Swarm" }
+		rows[#rows + 1] = { text = "Активных роёв пока нет", tone = "muted" }
 		rows[#rows + 1] = {
 			id = "ctrl",
-			label = "Alt+S",
+			label = "Alt+S · клик по виджету",
 			text = "",
 			tone = "muted",
 			actions = {
 				{ id = "refresh", label = "Обновить" },
-				{ id = "open", label = "Открыть" },
 			},
 		}
 		return rows
@@ -504,49 +994,56 @@ local function build_widget_card()
 		label = "#" .. tostring(sw.head),
 	}
 
-	local status_str = string.format("%d run · %d wait · %d killed", sw.working, sw.waiting, sw.killed)
+	local status_str = string.format("%d run · %d wait · %d retired", sw.working, sw.waiting, sw.killed)
 	rows[#rows + 1] = {
 		label = "Ростер",
 		text = status_str,
 		tone = sw.working > 0 and "accent" or "muted",
 	}
 
-	if #sw.groups > 0 then
-		local frac = sw.groups_done / #sw.groups
+	if sw.plan.task_total > 0 then
+		local frac = sw.plan.task_done / sw.plan.task_total
 		rows[#rows + 1] = {
 			label = "План",
-			text = string.format("%d/%d готово", sw.groups_done, #sw.groups),
+			text = string.format("%d/%d задач", sw.plan.task_done, sw.plan.task_total),
 			meter = frac,
-			tone = sw.groups_done == #sw.groups and "accent" or nil,
+			tone = sw.plan.task_done == sw.plan.task_total and "accent" or nil,
 		}
 	end
 
-	-- Active or most recent members
+	if sw.attention then
+		rows[#rows + 1] = {
+			label = "! @" .. sw.attention.agent,
+			text = truncate(sw.attention.summary, 48),
+			tone = "warn",
+		}
+	end
+
 	local shown_members = 0
 	for _, m in ipairs(sw.members) do
 		local include = m.state ~= "killed" or (sw.working == 0 and sw.waiting == 0 and shown_members < 4)
-		if include and #rows < 24 then
+		if include and #rows < 22 then
+			local detail = m.activity ~= "" and one_line(m.activity, 34) or (m.state .. " · #" .. tostring(m.last_read_seq))
 			rows[#rows + 1] = {
-				label = truncate(m.name .. " · " .. m.short_model, 64),
-				text = m.state .. " · #" .. tostring(m.last_read_seq),
-				tone = m.state == "working" and "accent" or "muted",
+				label = truncate("@" .. m.name .. " · " .. m.short_model, 52),
+				text = detail,
+				tone = m.is_needs and "warn" or (m.state == "working" and "accent" or "muted"),
 			}
-			shown_members += 1
+			shown_members = shown_members + 1
 			if shown_members >= 6 then break end
 		end
 	end
 
-	-- Latest 3 board posts
 	if #sw.messages > 0 and #rows < 27 then
-		rows[#rows + 1] = { heading = true, text = "Последние сообщения" }
+		rows[#rows + 1] = { heading = true, text = "Последние сигналы" }
 		local from = math.max(1, #sw.messages - 2)
 		for i = #sw.messages, from, -1 do
 			if #rows >= 30 then break end
 			local msg = sw.messages[i]
 			rows[#rows + 1] = {
-				label = truncate("#" .. tostring(msg.seq) .. " · " .. msg.agent, 48),
-				text = one_line(msg.text, 56),
-				tone = "muted",
+				label = truncate("#" .. tostring(msg.seq) .. " · @" .. msg.agent, 48),
+				text = one_line(msg.clean_text, 54),
+				tone = msg.kind == "needs" and "warn" or "muted",
 			}
 		end
 	end
@@ -554,15 +1051,13 @@ local function build_widget_card()
 	local time_label = short_time(sw.last_post_time)
 	rows[#rows + 1] = {
 		id = "ctrl",
-		label = time_label ~= "" and time_label or sw.short_id,
+		label = "Alt+S · " .. (time_label ~= "" and time_label or sw.short_id),
 		text = "",
 		tone = "muted",
 		actions = {
 			{ id = "refresh", label = "Обновить" },
-			{ id = "open", label = "Борда" },
 		},
 	}
-
 	return rows
 end
 
@@ -572,6 +1067,7 @@ local function build_widget_view()
 		text = text,
 		tone = tone,
 		value = val,
+		command = "plugin.swarm-board.open",
 		card = build_widget_card(),
 	}
 end
@@ -590,10 +1086,12 @@ local function notify_views(swarms_changed, force)
 				local ok = pcall(function() block_cx:render() end)
 				if not ok then
 					state.blocks[id] = nil
+					state.block_states[id] = nil
 					state.block_swarms[id] = nil
 				end
 			else
 				state.blocks[id] = nil
+				state.block_states[id] = nil
 				state.block_swarms[id] = nil
 			end
 		end
@@ -667,6 +1165,7 @@ local function refresh_swarms(force_discovery)
 			force = force_discovery,
 			is_open = open_swarm_ids[conv_id] == true,
 			is_primary = conv_id == prev_primary_id,
+			any_open = any_open,
 			now = t,
 		})
 		if sw then
@@ -678,12 +1177,29 @@ local function refresh_swarms(force_discovery)
 	sort_swarms(list)
 
 	if need_discovery then
+		local live_cids = {}
+		for _, sw in ipairs(list) do
+			for _, m in ipairs(sw.members) do
+				if m.conversation_id ~= "" then
+					live_cids[m.conversation_id] = true
+				end
+			end
+		end
 		for conv_id in pairs(state.cache) do
 			if not by_id[conv_id] then
 				state.cache[conv_id] = nil
 				any_changed = true
 			end
 		end
+		local tx_kept = 0
+		for cid in pairs(state.tx_cache) do
+			if not live_cids[cid] then
+				state.tx_cache[cid] = nil
+			else
+				tx_kept = tx_kept + 1
+			end
+		end
+		state.tx_cache_count = tx_kept
 	end
 
 	if not any_changed then
@@ -706,12 +1222,12 @@ local function refresh_swarms(force_discovery)
 	notify_views(any_changed, force_discovery)
 end
 
--- Prebuild initial empty widget view so `render` stays strictly O(1) with zero allocations.
+-- Prebuild initial widget view so render() is strictly O(1).
 state.widget_view = build_widget_view()
 
 tern.chrome.widget("swarm", {
 	name = "Swarm Board",
-	description = "Живой статус Antigravity /swarm: воркеры, план и последние сообщения борды",
+	description = "Живой статус Antigravity /swarm: Hive, воркеры, план и сигналы борды",
 	icon = "layers",
 	styles = { "text", "ring" },
 	render = function()
@@ -719,20 +1235,16 @@ tern.chrome.widget("swarm", {
 	end,
 })
 
-tern.on("widget_action", function(ev, cx)
+tern.on("widget_action", function(ev)
 	if ev.widget ~= "swarm" then return false end
 	if ev.act == "refresh" then
 		refresh_swarms(true)
 		return true
 	end
-	if ev.act == "open" then
-		if cx and cx.new_block then
-			cx:new_block("swarm-board.board", {})
-		end
-		return true
-	end
 	return false
 end)
+
+-- ---------- Block Helpers ----------
 
 local function resolve_swarm(bstate)
 	if bstate.swarm_id and state.by_id[bstate.swarm_id] then
@@ -754,11 +1266,21 @@ local function swarm_index(id)
 	return 1
 end
 
+local function effective_replay_seq(bstate, sw)
+	if not sw or sw.head <= 0 then return 0 end
+	if bstate.is_live or not bstate.replay_seq then
+		return sw.head
+	end
+	if bstate.replay_seq < 1 then return 1 end
+	if bstate.replay_seq > sw.head then return sw.head end
+	return bstate.replay_seq
+end
+
 local function truncate_message_body(text)
 	local lines = {}
 	local total = 0
 	for line in (text .. "\n"):gmatch("(.-)\n") do
-		total += 1
+		total = total + 1
 		if total <= PREVIEW_LINES then
 			lines[#lines + 1] = line
 		else
@@ -780,319 +1302,1234 @@ local function truncate_message_body(text)
 	return joined, cut
 end
 
-local function collect_agents(messages)
-	local counts = {}
-	local order = {}
-	for i = #messages, 1, -1 do
-		local a = messages[i].agent
-		if not counts[a] then
-			counts[a] = 0
-			order[#order + 1] = a
-		end
-		counts[a] += 1
+local function get_frame_blob(bstate, cx, frame)
+	if not cx or not cx.blob or not frame or not frame.path then return nil end
+	bstate.frame_blobs = bstate.frame_blobs or {}
+	local hit = bstate.frame_blobs[frame.path]
+	if hit ~= nil then
+		return hit or nil
 	end
-	return order, counts
+	if (bstate.frame_blobs_count or 0) >= FRAME_BLOB_MAX then
+		bstate.frame_blobs = {}
+		bstate.frame_blobs_count = 0
+	end
+	local bytes = safe_read(frame.path, MAX_IMAGE_BYTES)
+	if not bytes or #bytes == 0 then
+		bstate.frame_blobs[frame.path] = false
+		bstate.frame_blobs_count = (bstate.frame_blobs_count or 0) + 1
+		return nil
+	end
+	local ok, id = pcall(function()
+		return cx:blob(bytes, frame.mime)
+	end)
+	if ok and id then
+		bstate.frame_blobs[frame.path] = id
+		bstate.frame_blobs_count = (bstate.frame_blobs_count or 0) + 1
+		return id
+	end
+	bstate.frame_blobs[frame.path] = false
+	bstate.frame_blobs_count = (bstate.frame_blobs_count or 0) + 1
+	return nil
 end
 
-local function build_board_view(bstate)
-	local sw = resolve_swarm(bstate)
-	local parts = {}
-
-	-- Top toolbar
-	local nav_buttons = {
-		ui.button("Всё", {
-			variant = bstate.tab == "all" and "primary" or "default",
-			keys = { "1" },
-			actions = { click = "tab:all" },
-		}),
-		ui.button("Ростер", {
-			variant = bstate.tab == "roster" and "primary" or "default",
-			keys = { "2" },
-			actions = { click = "tab:roster" },
-		}),
-		ui.button("Борда", {
-			variant = bstate.tab == "board" and "primary" or "default",
-			keys = { "3" },
-			actions = { click = "tab:board" },
-		}),
-		ui.button(bstate.show_killed and "Скрыть убитых" or "Показать убитых", {
-			variant = bstate.show_killed and "default" or "quiet",
-			keys = { "k" },
-			actions = { click = "toggle:killed" },
-		}),
-		ui.button(bstate.newest_first and "Новые ↑" or "Хронология ↓", {
-			variant = "quiet",
-			keys = { "f" },
-			actions = { click = "toggle:order" },
-		}),
-		ui.button("Обновить", {
-			variant = "default",
-			keys = { "r" },
-			actions = { click = "refresh" },
-		}),
-		ui.button("Закрыть", {
-			variant = "quiet",
-			keys = { "q" },
-			actions = { click = "close" },
-		}),
+local function bee_image_node(bstate, cx, name, art_state, scale, click_act)
+	local frame = (art_state == "working" or art_state == "needs_you") and (bstate.wing_frame or 0) or 0
+	local blob, w, h = bees.get_bee_blob(bstate, cx, name, art_state, frame, scale)
+	if not blob then
+		return ui.el("span", { class = "sb-seq-tag", text = "@" .. tostring(name):sub(1, 3) })
+	end
+	local props = {
+		blob = blob,
+		w = w,
+		h = h,
+		alt = "@" .. tostring(name),
+		actions = { click = click_act or "noop" },
 	}
+	return ui.el("div", { class = "sb-bee-img s" .. tostring(scale) }, {
+		ui.node("image", props),
+	})
+end
 
-	if #state.swarms > 1 and sw then
-		local idx = swarm_index(sw.id)
-		table.insert(nav_buttons, 6, ui.button("◀", {
-			variant = "quiet",
-			title = "Предыдущий рой ([)",
-			disabled = idx >= #state.swarms,
-			actions = { click = "swarm:next" },
-		}))
-		table.insert(nav_buttons, 7, ui.button("▶", {
-			variant = "quiet",
-			title = "Более новый рой (])",
-			disabled = idx <= 1,
-			actions = { click = "swarm:prev" },
-		}))
+local function bee_tile_node(bstate, cx, name, art_state, scale, click_act)
+	local cls = "sb-bee-tile s" .. tostring(scale) .. " " .. bees.tile_class(name)
+	if art_state == "killed" then
+		cls = cls .. " retired"
 	end
+	return ui.el("div", { class = cls }, {
+		bee_image_node(bstate, cx, name, art_state, scale, click_act),
+	})
+end
 
-	if not sw then
-		parts[#parts + 1] = ui.row({
-			ui.text(ui.span("Antigravity Swarm Board", "strong accent")),
-			ui.badge("Нет активных роёв", "muted"),
-		})
-		parts[#parts + 1] = ui.row(nav_buttons)
-		parts[#parts + 1] = ui.card("Ожидание /swarm", {
-			ui.text(ui.span("Запусти /swarm в AGY — борда подхватит его автоматически из ~/.gemini/antigravity-cli/brain.", "muted")),
-		}, { icon = "layers" })
-		return { main = ui.col(parts) }
-	end
-
-	local idx = swarm_index(sw.id)
-	local header_badges = {
-		ui.text(ui.span(sw.title, "strong")),
-		ui.badge(
-			sw.working > 0 and ("ACTIVE · " .. tostring(sw.working) .. " run")
-				or (sw.alive_workers > 0 and "IDLE" or "DONE"),
-			sw.working > 0 and "accent" or (sw.alive_workers > 0 and "info" or "success")
-		),
-		ui.badge("#" .. tostring(sw.head), "muted"),
+local function btn(text, act, extra_cls, title, disabled, key)
+	local cls = "sb-btn"
+	if extra_cls and extra_cls ~= "" then cls = cls .. " " .. extra_cls end
+	if disabled then cls = cls .. " disabled" end
+	local props = {
+		class = cls,
+		text = text,
+		title = title,
+		key = key,
 	}
-	if #state.swarms > 1 then
-		header_badges[#header_badges + 1] = ui.badge(tostring(idx) .. "/" .. tostring(#state.swarms), "muted")
+	if not disabled and act then
+		props.actions = { click = act }
 	end
+	return ui.el("button", props)
+end
 
-	parts[#parts + 1] = ui.row(header_badges)
-	parts[#parts + 1] = ui.row(nav_buttons)
+-- Build Hive / Mentions rasterization model at the active replay_seq.
+local function build_hive_model(bstate, sw, seq)
+	local done_at_seq = {}
+	local active_msg = nil
+	local wait_links = {}
+	local mention_counts = {}
+	local mention_edges_map = {}
 
-	-- Stats strip
-	local stat_items = {
-		{ label = "В работе", value = sw.working, tone = sw.working > 0 and "accent" or "muted" },
-		{ label = "Ожидают", value = sw.waiting, tone = sw.waiting > 0 and "info" or "muted" },
-		{ label = "Завершены", value = sw.killed, tone = "muted" },
-		{ label = "Сообщений", value = "#" .. tostring(sw.head), sub = short_time(sw.last_post_time) },
-	}
-	if #sw.groups > 0 then
-		stat_items[#stat_items + 1] = {
-			label = "План",
-			value = string.format("%d/%d", sw.groups_done, #sw.groups),
-			tone = sw.groups_done == #sw.groups and "success" or "accent",
-		}
-	end
-	parts[#parts + 1] = ui.stats(stat_items)
-
-	-- Plan card
-	if (bstate.tab == "all" or bstate.tab == "roster") and (sw.plan_goal ~= "" or #sw.groups > 0) then
-		local plan_children = {}
-		if sw.plan_goal ~= "" then
-			plan_children[#plan_children + 1] = ui.text({
-				ui.span("Цель: ", "muted strong"),
-				ui.span(sw.plan_goal),
-			})
-		end
-		if #sw.groups > 0 then
-			local g_rows = {}
-			for i, g in ipairs(sw.groups) do
-				g_rows[#g_rows + 1] = {
-					id = "g:" .. tostring(i),
-					cells = {
-						{ text = g.name, dot = group_dot(g.status) },
-						{ text = g.owner },
-						{ badge = { text = g.status, tone = group_tone(g.status) } },
-						{ text = truncate(g.summary, 96) },
-					},
-				}
+	for _, msg in ipairs(sw.messages) do
+		if msg.seq <= seq then
+			active_msg = msg
+			if msg.is_done then
+				done_at_seq[msg.agent] = true
 			end
-			plan_children[#plan_children + 1] = ui.table({
-				{ id = "group", head = "Этап", grow = 1 },
-				{ id = "owner", head = "Воркер" },
-				{ id = "status", head = "Статус" },
-				{ id = "summary", head = "Описание", grow = 2 },
-			}, g_rows)
+			for _, mt in ipairs(msg.mentions) do
+				if mt ~= "all" and sw.members_by_name[mt] then
+					local key = msg.agent .. "\0" .. mt
+					local e = mention_edges_map[key]
+					if not e then
+						e = { from_name = msg.agent, to_name = mt, weight = 0, last_seq = 0, kind = "mention" }
+						mention_edges_map[key] = e
+					end
+					e.weight = e.weight + 1
+					e.last_seq = msg.seq
+					if msg.kind == "needs" then
+						e.kind = "wait"
+					end
+					mention_counts[msg.agent] = (mention_counts[msg.agent] or 0) + 1
+					mention_counts[mt] = (mention_counts[mt] or 0) + 1
+				end
+			end
 		end
-		parts[#parts + 1] = ui.card("План роя", plan_children, {
-			icon = "plan",
-			meta = string.format("%d/%d", sw.groups_done, #sw.groups),
-		})
 	end
 
-	-- Roster card
-	if bstate.tab == "all" or bstate.tab == "roster" then
-		local r_rows = {}
-		local hidden_killed = 0
-		for _, m in ipairs(sw.members) do
-			if m.state == "killed" and not bstate.show_killed then
-				hidden_killed += 1
+	-- Determine member art state at seq.
+	local function member_art_at(m)
+		if bstate.is_live then
+			return bees.art_state(m.name, m.state, m.is_needs)
+		end
+		if m.name == "coordinator" then return "landed" end
+		if m.is_needs and sw.attention and seq >= sw.attention.seq then return "needs_you" end
+		if done_at_seq[m.name] then
+			return m.state == "killed" and "killed" or "parked"
+		end
+		if active_msg and active_msg.agent == m.name then return "working" end
+		return bees.art_state(m.name, m.state, false)
+	end
+
+	local retired_members = {}
+	local live_workers = {}
+	for _, m in ipairs(sw.members) do
+		if m.role ~= "coordinator" then
+			if m.state == "killed" then
+				retired_members[#retired_members + 1] = m
 			else
-				local is_filtered = bstate.agent_filter == m.name
-				r_rows[#r_rows + 1] = {
-					id = "m:" .. m.name,
-					cells = {
-						{ text = m.name, dot = state_dot(m.state) },
-						{ badge = { text = m.state, tone = state_tone(m.state) } },
-						{ text = m.short_model },
-						{ text = "#" .. tostring(m.last_read_seq) },
-						{
-							button = {
-								text = is_filtered and "Сброс" or "Сообщения",
-								act = is_filtered and "agent:all" or ("agent:" .. m.name),
-								variant = is_filtered and "primary" or "quiet",
-							},
-						},
-					},
+				live_workers[#live_workers + 1] = m
+			end
+		end
+	end
+
+	-- Build cells (up to 5 thread hexes + 1 Retired hex if retired members exist, else up to 6 thread hexes).
+	local cells = {}
+	local assigned = {}
+	local max_threads = (#retired_members > 0) and 5 or 6
+	local total_tasks = 0
+	local total_done = 0
+
+	if #sw.plan.threads > 0 then
+		for i = 1, math.min(#sw.plan.threads, max_threads) do
+			local th = sw.plan.threads[i]
+			local all_names = {}
+			local live_in_th = {}
+			local any_working = false
+			local any_needs = false
+			local th_done = 0
+			for _, tn in ipairs(th.tasks) do
+				local m = sw.members_by_name[tn]
+				if m and m.role ~= "coordinator" then
+					all_names[#all_names + 1] = m.name
+					assigned[m.name] = true
+					if m.state ~= "killed" then
+						live_in_th[#live_in_th + 1] = m
+						if m.state == "working" then any_working = true end
+						if m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)) then
+							any_needs = true
+						end
+					end
+					if done_at_seq[m.name] or (bstate.is_live and m.state == "killed") then
+						th_done = th_done + 1
+					end
+				else
+					if th.status == "done" then th_done = th_done + 1 end
+				end
+			end
+			-- If all task members in this thread were retired, still show up to 2 of them inside the done thread.
+			local display_mems = live_in_th
+			if #display_mems == 0 then
+				display_mems = {}
+				for _, tn in ipairs(th.tasks) do
+					local m = sw.members_by_name[tn]
+					if m and m.role ~= "coordinator" then
+						display_mems[#display_mems + 1] = m
+					end
+				end
+			end
+
+			local th_total = math.max(1, #th.tasks)
+			total_tasks = total_tasks + th_total
+			total_done = total_done + th_done
+			local prog = th_done / th_total
+
+			local visible_bees = {}
+			for j = 1, math.min(2, #display_mems) do
+				local m = display_mems[j]
+				visible_bees[#visible_bees + 1] = {
+					name = m.name,
+					art_state = member_art_at(m),
+					is_needs = m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)),
+					label = "@" .. truncate(m.name, 10),
+				}
+			end
+			local overflow = math.max(0, #display_mems - #visible_bees)
+
+			local kind = "idle"
+			local sub = string.format("%d/%d", th_done, th_total)
+			local sub_tone = "muted"
+			if any_needs then
+				kind = "warn"
+				sub = "needs you"
+				sub_tone = "warn"
+			elseif prog >= 1.0 then
+				kind = "done"
+				sub = sub .. " done"
+				sub_tone = "ok"
+			elseif any_working then
+				kind = "active"
+				sub = sub .. " active"
+				sub_tone = "cyan"
+			end
+
+			cells[#cells + 1] = {
+				id = th.id,
+				title = truncate(th.title, 15),
+				sub = sub,
+				sub_tone = sub_tone,
+				prog = prog,
+				kind = kind,
+				selected = bstate.thread_filter == th.id,
+				bees = visible_bees,
+				all_names = all_names,
+				overflow = overflow,
+			}
+		end
+	end
+
+	-- Put any unassigned live workers into an "Active" hex if space remains.
+	local unassigned = {}
+	for _, m in ipairs(live_workers) do
+		if not assigned[m.name] then
+			unassigned[#unassigned + 1] = m
+		end
+	end
+	if #unassigned > 0 and #cells < max_threads then
+		local visible_bees = {}
+		local all_names = {}
+		local any_working, any_needs = false, false
+		for i, m in ipairs(unassigned) do
+			all_names[#all_names + 1] = m.name
+			if m.state == "working" then any_working = true end
+			if m.is_needs then any_needs = true end
+			if i <= 2 then
+				visible_bees[#visible_bees + 1] = {
+					name = m.name,
+					art_state = member_art_at(m),
+					is_needs = m.is_needs,
+					label = "@" .. truncate(m.name, 10),
 				}
 			end
 		end
+		cells[#cells + 1] = {
+			id = "_active",
+			title = "Workers",
+			sub = tostring(#unassigned) .. " live",
+			sub_tone = any_needs and "warn" or (any_working and "cyan" or "muted"),
+			prog = 0,
+			kind = any_needs and "warn" or (any_working and "active" or "idle"),
+			selected = false,
+			bees = visible_bees,
+			all_names = all_names,
+			overflow = math.max(0, #unassigned - #visible_bees),
+		}
+	end
 
-		local roster_children = {}
-		if #r_rows > 0 then
-			roster_children[#roster_children + 1] = ui.table({
-				{ id = "member", head = "Участник", grow = 1 },
-				{ id = "state", head = "Статус" },
-				{ id = "model", head = "Модель", grow = 1 },
-				{ id = "seq", head = "Прочитано" },
-				{ id = "filter", head = "" },
-			}, r_rows)
-		else
-			roster_children[#roster_children + 1] = ui.text(ui.span("Нет активных участников — нажми [k], чтобы показать завершённых.", "muted"))
+	-- Add Retired hex if any killed workers exist.
+	if #retired_members > 0 and #cells < 6 then
+		local visible_bees = {}
+		local all_names = {}
+		for i, m in ipairs(retired_members) do
+			all_names[#all_names + 1] = m.name
+			if i <= 2 then
+				visible_bees[#visible_bees + 1] = {
+					name = m.name,
+					art_state = "killed",
+					is_needs = false,
+					label = "@" .. truncate(m.name, 10),
+				}
+			end
 		end
-		if hidden_killed > 0 then
-			roster_children[#roster_children + 1] = ui.text(ui.span(
-				string.format("Скрыто завершённых воркеров: %d (клавиша k или кнопка «Показать убитых»)", hidden_killed),
-				"muted"
-			))
-		end
+		cells[#cells + 1] = {
+			id = "_retired",
+			title = "Retired",
+			sub = tostring(#retired_members) .. " retired",
+			sub_tone = "muted",
+			prog = 0,
+			kind = "retired",
+			selected = false,
+			bees = visible_bees,
+			all_names = all_names,
+			overflow = math.max(0, #retired_members - #visible_bees),
+		}
+	end
 
-		parts[#parts + 1] = ui.card("Ростер", roster_children, {
-			icon = "agents",
-			meta = string.format("%d active / %d total", sw.working + sw.waiting, #sw.members),
+	-- Center Queen hex
+	local coord = sw.members_by_name["coordinator"]
+	local overall_prog = total_tasks > 0 and (total_done / total_tasks) or (sw.killed > 0 and sw.alive_workers == 0 and 1 or 0)
+	local needs_now = sw.attention ~= nil and (bstate.is_live or seq >= sw.attention.seq)
+	local c_sub = total_tasks > 0
+		and (string.format("%d/%d", total_done, total_tasks) .. (needs_now and " · !" or " done"))
+		or (needs_now and "needs you" or ("#" .. tostring(seq)))
+	local center = {
+		id = "all",
+		title = "Coordinator",
+		sub = c_sub,
+		sub_tone = needs_now and "warn" or (overall_prog >= 1 and "ok" or "muted"),
+		prog = overall_prog,
+		selected = bstate.agent_filter == "coordinator",
+		bee = {
+			name = "coordinator",
+			art_state = coord and member_art_at(coord) or "landed",
+			is_needs = needs_now,
+			label = "@coordinator",
+		},
+	}
+
+	-- Beams & waiting_on arrows
+	local beams = {}
+	if needs_now and sw.attention then
+		beams[#beams + 1] = {
+			from_agent = sw.attention.agent,
+			to_id = "all",
+			kind = "wait",
+		}
+	end
+	if active_msg then
+		local beam_msg = active_msg
+		-- If the latest message is a wait arrow, also shine the previous Ember beam if available.
+		if needs_now and active_msg.kind == "needs" and #sw.messages >= 2 then
+			for i = #sw.messages, 1, -1 do
+				if sw.messages[i].seq < seq and #sw.messages[i].mentions > 0 then
+					beam_msg = sw.messages[i]
+					break
+				end
+			end
+		end
+		for _, mt in ipairs(beam_msg.mentions) do
+			if mt ~= "all" and sw.members_by_name[mt] then
+				beams[#beams + 1] = {
+					from_agent = beam_msg.agent,
+					to_agent = mt,
+					kind = "beam",
+				}
+			end
+		end
+	end
+
+	-- Mentions graph nodes & edges
+	local mentions_nodes = {}
+	for _, m in ipairs(sw.members) do
+		if m.name ~= "coordinator" then
+			mentions_nodes[#mentions_nodes + 1] = {
+				name = m.name,
+				art_state = member_art_at(m),
+				is_needs = m.is_needs and (bstate.is_live or (sw.attention and seq >= sw.attention.seq)),
+				selected = bstate.agent_filter == m.name,
+				count = mention_counts[m.name] or 0,
+			}
+		end
+	end
+	local mentions_edges = {}
+	for _, e in pairs(mention_edges_map) do
+		local kind = e.kind
+		if active_msg and e.last_seq == active_msg.seq and kind ~= "wait" then
+			kind = "beam"
+		end
+		mentions_edges[#mentions_edges + 1] = {
+			from_name = e.from_name,
+			to_name = e.to_name,
+			kind = kind,
+			weight = e.weight,
+		}
+	end
+	table.sort(mentions_edges, function(a, b)
+		if a.from_name ~= b.from_name then return a.from_name < b.from_name end
+		return a.to_name < b.to_name
+	end)
+
+	return {
+		mode = bstate.graph_mode,
+		center = center,
+		cells = cells,
+		beams = beams,
+		mentions_nodes = mentions_nodes,
+		mentions_edges = mentions_edges,
+	}
+end
+
+-- Rasterize and cache Hive/Mentions backdrop blobs in a bounded 12-entry cache
+-- so toggling Hive<->Mentions and scrubbing Replay back/forth reuses blobs without re-uploading.
+local function get_hive_rendered(bstate, cx, sw, seq)
+	local cache_key = table.concat({
+		sw.etag,
+		tostring(seq),
+		bstate.graph_mode,
+		tostring(bstate.thread_filter or ""),
+		tostring(bstate.agent_filter or ""),
+		tostring(bstate.is_live),
+	}, "|")
+
+	bstate.hive_cache_map = bstate.hive_cache_map or {}
+	bstate.hive_cache_order = bstate.hive_cache_order or {}
+	local hit = bstate.hive_cache_map[cache_key]
+	if hit then
+		bstate.hive_cache = hit
+		return hit
+	end
+
+	local model = build_hive_model(bstate, sw, seq)
+	local res = hive.render(model)
+	local blob_id = nil
+	if cx and cx.blob then
+		local ok, id = pcall(function()
+			return cx:blob(res.png, "image/png")
+		end)
+		if ok and id then
+			blob_id = id
+		end
+	end
+	local entry = {
+		key = cache_key,
+		blob = blob_id,
+		width = res.width,
+		height = res.height,
+		slots = res.slots,
+	}
+	if #bstate.hive_cache_order >= HIVE_CACHE_MAX then
+		local oldest = table.remove(bstate.hive_cache_order, 1)
+		if oldest then
+			bstate.hive_cache_map[oldest] = nil
+		end
+	end
+	bstate.hive_cache_map[cache_key] = entry
+	bstate.hive_cache_order[#bstate.hive_cache_order + 1] = cache_key
+	bstate.hive_cache = entry
+	return entry
+end
+
+-- Choose the member shown in the pinned live telemetry strip.
+local function pick_telemetry_member(bstate, sw)
+	if bstate.focused_bee and sw.members_by_name[bstate.focused_bee] then
+		return sw.members_by_name[bstate.focused_bee]
+	end
+	if sw.attention and sw.members_by_name[sw.attention.agent] then
+		return sw.members_by_name[sw.attention.agent]
+	end
+	for _, m in ipairs(sw.members) do
+		if m.state == "working" then return m end
+	end
+	return sw.members[1]
+end
+
+-- ---------- View Builders ----------
+
+local function build_signals_tab(bstate, cx, sw, seq)
+	local q = trim(bstate.query or ""):lower()
+	local filtered = {}
+	for _, m in ipairs(sw.messages) do
+		local ok = (m.seq <= seq)
+		if ok and bstate.thread_filter and m.thread_id ~= bstate.thread_filter then
+			ok = false
+		end
+		if ok and bstate.agent_filter then
+			local match_a = (m.agent == bstate.agent_filter)
+			if not match_a then
+				for _, mt in ipairs(m.mentions) do
+					if mt == bstate.agent_filter then match_a = true; break end
+				end
+			end
+			if not match_a then ok = false end
+		end
+		if ok and bstate.kind_filter == "brief" and m.kind ~= "brief" then ok = false end
+		if ok and bstate.kind_filter == "done" and not m.is_done then ok = false end
+		if ok and bstate.kind_filter == "media" and #m.screenshots == 0 then ok = false end
+		if ok and q ~= "" then
+			local hay = ("#" .. tostring(m.seq) .. " @" .. m.agent .. " " .. table.concat(m.mentions, " ") .. " " .. m.clean_text):lower()
+			if not hay:find(q, 1, true) then ok = false end
+		end
+		if ok then
+			filtered[#filtered + 1] = m
+		end
+	end
+
+	local has_filter = (bstate.thread_filter ~= nil) or (bstate.agent_filter ~= nil)
+		or (bstate.kind_filter ~= "all") or (q ~= "")
+
+	-- Search & quick filter chips
+	local search_row_children = {
+		ui.el("input", {
+			type = "search",
+			key = "wire_search",
+			class = "sb-search-input",
+			value = bstate.query or "",
+			placeholder = "Filter #seq, @agent, text…",
+		}),
+	}
+	if has_filter then
+		search_row_children[#search_row_children + 1] = btn("Reset", "filter:clear", "xs", "Clear all filters (0)")
+	end
+
+	local chips = {
+		btn("All", "kind:all", "xs" .. (bstate.kind_filter == "all" and " active" or "")),
+		btn("Briefs", "kind:brief", "xs" .. (bstate.kind_filter == "brief" and " active" or "")),
+		btn("[done]", "kind:done", "xs" .. (bstate.kind_filter == "done" and " active" or "")),
+		btn("Media (" .. tostring(#sw.frames) .. ")", "kind:media", "xs" .. (bstate.kind_filter == "media" and " active" or "")),
+	}
+
+	local filter_box_children = {
+		ui.el("div", { class = "sb-search-row" }, search_row_children),
+		ui.el("div", { class = "sb-chips-row" }, chips),
+	}
+
+	if bstate.thread_filter or bstate.agent_filter then
+		local desc = "Showing " .. tostring(#filtered) .. " signals"
+		if bstate.thread_filter then desc = desc .. " · #" .. bstate.thread_filter end
+		if bstate.agent_filter then desc = desc .. " · @" .. bstate.agent_filter end
+		filter_box_children[#filter_box_children + 1] = ui.el("div", { class = "sb-active-filter" }, {
+			ui.el("span", { text = desc }),
+			btn("× Clear", "filter:clear", "xs quiet"),
 		})
 	end
 
-	-- Board messages card
-	if bstate.tab == "all" or bstate.tab == "board" then
-		local board_children = {}
-		local agents, counts = collect_agents(sw.messages)
-		local filter_btns = {
-			ui.button("Все (" .. tostring(#sw.messages) .. ")", {
-				variant = bstate.agent_filter == nil and "primary" or "default",
-				actions = { click = "agent:all" },
-			}),
-		}
-		for i = 1, math.min(7, #agents) do
-			local a = agents[i]
-			filter_btns[#filter_btns + 1] = ui.button(a .. " (" .. tostring(counts[a]) .. ")", {
-				variant = bstate.agent_filter == a and "primary" or "quiet",
-				actions = { click = "agent:" .. a },
-			})
+	-- Order & slice messages
+	local limit = bstate.msg_limit or 40
+	local start_i = math.max(1, #filtered - limit + 1)
+	local display = {}
+	if bstate.newest_first then
+		for i = #filtered, start_i, -1 do
+			display[#display + 1] = filtered[i]
 		end
-		filter_btns[#filter_btns + 1] = ui.button(
-			bstate.msg_limit <= 25 and "Показать 60" or "Показать 25",
-			{ variant = "quiet", actions = { click = "toggle:limit" } }
-		)
-		board_children[#board_children + 1] = ui.row(filter_btns)
-
-		local filtered = {}
-		for _, m in ipairs(sw.messages) do
-			if not bstate.agent_filter or m.agent == bstate.agent_filter then
-				filtered[#filtered + 1] = m
-			end
+	else
+		for i = start_i, #filtered do
+			display[#display + 1] = filtered[i]
 		end
+	end
 
-		local start_i = math.max(1, #filtered - bstate.msg_limit + 1)
-		local display = {}
-		if bstate.newest_first then
-			for i = #filtered, start_i, -1 do
-				display[#display + 1] = filtered[i]
-			end
-		else
-			for i = start_i, #filtered do
-				display[#display + 1] = filtered[i]
-			end
-		end
-
-		if #display == 0 then
-			board_children[#board_children + 1] = ui.text(ui.span("Сообщений по выбранному фильтру нет.", "muted"))
-		else
-			for _, m in ipairs(display) do
-				local expanded = bstate.expanded[m.seq] == true
-				local body_text = m.text
-				local was_cut = false
-				if not expanded then
-					body_text, was_cut = truncate_message_body(m.text)
-				end
-
-				local msg_head = {
-					ui.span("#" .. tostring(m.seq) .. " ", "num muted"),
-					ui.span(m.agent, m.agent == "coordinator" and "strong accent" or "strong"),
-				}
-				if m.time ~= "" then
-					msg_head[#msg_head + 1] = ui.span("  ·  " .. short_time(m.time), "muted")
-				end
-
-				local msg_nodes = {
-					ui.md(body_text),
-				}
-				if was_cut or expanded then
-					msg_nodes[#msg_nodes + 1] = ui.row({
-						ui.button(expanded and "Свернуть" or "Развернуть целиком", {
-							variant = "quiet",
-							actions = { click = "msg:" .. tostring(m.seq) },
-						}),
+	local feed_nodes = {}
+	if #display == 0 then
+		feed_nodes[#feed_nodes + 1] = ui.el("div", { class = "sb-empty" }, {
+			ui.el("div", { class = "sb-empty-title", text = "No matching signals" }),
+			ui.el("div", { text = "Clear filters or step Replay forward to inspect board posts." }),
+		})
+	else
+		local unread_drawn = false
+		for idx, m in ipairs(display) do
+			if bstate.newest_first and not unread_drawn and sw.coord_unread > 0 and idx > 1 then
+				local prev = display[idx - 1]
+				if prev.seq > sw.coord_last_read and m.seq <= sw.coord_last_read then
+					unread_drawn = true
+					feed_nodes[#feed_nodes + 1] = ui.el("div", { class = "sb-unread-div" }, {
+						ui.el("span", { class = "sb-unread-line" }),
+						ui.el("span", { text = "New above · " .. tostring(sw.coord_unread) .. " unread since #" .. tostring(sw.coord_last_read) }),
+						ui.el("span", { class = "sb-unread-line" }),
 					})
 				end
-
-				board_children[#board_children + 1] = ui.section(msg_head, msg_nodes)
 			end
+
+			local mem = sw.members_by_name[m.agent]
+			local art = mem and (mem.state == "killed" and "killed" or "landed") or "landed"
+			local head_left = {
+				bee_tile_node(bstate, cx, m.agent, art, 1, "bee:" .. m.agent),
+				ui.el("span", { class = "sb-seq-tag", text = "#" .. tostring(m.seq) }),
+				ui.el("span", {
+					class = "sb-author" .. (m.agent == "coordinator" and " queen" or ""),
+					text = "@" .. m.agent,
+				}),
+			}
+			if #m.mentions > 0 then
+				local mt_parts = {}
+				for i = 1, math.min(2, #m.mentions) do
+					mt_parts[#mt_parts + 1] = "@" .. m.mentions[i]
+				end
+				if #m.mentions > 2 then mt_parts[#mt_parts + 1] = "+" .. tostring(#m.mentions - 2) end
+				head_left[#head_left + 1] = ui.el("span", {
+					class = "sb-target",
+					text = "→ " .. table.concat(mt_parts, " "),
+				})
+			end
+			if m.thread_id then
+				head_left[#head_left + 1] = ui.el("span", {
+					class = "sb-thread-pill",
+					text = "#" .. m.thread_id,
+					actions = { click = "thread:" .. m.thread_id },
+				})
+			end
+			if m.kind == "needs" then
+				head_left[#head_left + 1] = ui.el("span", { class = "sb-kind needs", text = "needs-you" })
+			elseif m.kind == "done" then
+				head_left[#head_left + 1] = ui.el("span", { class = "sb-kind done", text = "[done]" })
+			elseif m.kind == "brief" then
+				head_left[#head_left + 1] = ui.el("span", { class = "sb-kind brief", text = "brief" })
+			end
+
+			local expanded = bstate.expanded[m.seq] == true
+			local body_text = m.clean_text
+			local was_cut = false
+			if not expanded then
+				body_text, was_cut = truncate_message_body(m.clean_text)
+			end
+
+			local card_cls = "sb-sig-card"
+			if m.kind == "needs" then card_cls = card_cls .. " blocker" end
+			if not bstate.is_live and m.seq == seq then card_cls = card_cls .. " replay-head" end
+			if bstate.jump_seq == m.seq then card_cls = card_cls .. " focused-jump" end
+
+			local card_children = {
+				ui.el("div", { class = "sb-sig-head" }, {
+					ui.el("div", { class = "sb-sig-left" }, head_left),
+					ui.el("span", { class = "sb-sig-time", text = short_time(m.time) }),
+				}),
+				ui.el("div", { class = "sb-sig-body", text = body_text }),
+			}
+
+			-- Inline Screenshot: media chips (native click-to-zoom lightbox + Reel jump)
+			if #m.screenshots > 0 then
+				local media_nodes = {}
+				for _, sc in ipairs(m.screenshots) do
+					local fblob = get_frame_blob(bstate, cx, sc)
+					local chip_children = {}
+					if fblob then
+						-- No click action on image -> Tern native lightbox zoom on click!
+						chip_children[#chip_children + 1] = ui.el("div", { class = "sb-media-thumb" }, {
+							ui.node("image", { blob = fblob, alt = sc.caption }),
+						})
+					end
+					chip_children[#chip_children + 1] = ui.el("div", { class = "sb-media-meta" }, {
+						ui.el("span", { class = "sb-media-cap", text = sc.caption }),
+						ui.el("span", { class = "sb-media-sub", text = sc.filename .. (fblob and " · click preview to zoom" or " · unreadable") }),
+					})
+					-- Find frame index in sw.frames for Reel jump
+					local f_idx = 1
+					for fi, fr in ipairs(sw.frames) do
+						if fr.path == sc.path and fr.seq == sc.seq then f_idx = fi; break end
+					end
+					chip_children[#chip_children + 1] = btn("Reel →", "reel:" .. tostring(f_idx), "xs")
+					media_nodes[#media_nodes + 1] = ui.el("div", { class = "sb-media-chip" }, chip_children)
+				end
+				card_children[#card_children + 1] = ui.el("div", { class = "sb-media-strip" }, media_nodes)
+			end
+
+			-- Footer: Fold/Expand + clickable #seq jump pills
+			local foot_nodes = {}
+			if was_cut or expanded then
+				foot_nodes[#foot_nodes + 1] = btn(expanded and "Fold" or "Expand", "msg:" .. tostring(m.seq), "xs quiet")
+			end
+			for _, cseq in ipairs(m.cites) do
+				foot_nodes[#foot_nodes + 1] = btn("#" .. tostring(cseq), "jump:" .. tostring(cseq), "xs quiet", "Jump replay to #" .. tostring(cseq))
+			end
+			if #foot_nodes > 0 then
+				card_children[#card_children + 1] = ui.el("div", { class = "sb-sig-foot" }, foot_nodes)
+			end
+
+			feed_nodes[#feed_nodes + 1] = ui.el("article", { class = card_cls, key = "sig_" .. tostring(m.seq) }, card_children)
 		end
 
-		local meta = bstate.agent_filter
-			and ("фильтр: " .. bstate.agent_filter .. " · " .. tostring(#display) .. "/" .. tostring(#filtered))
-			or ("показано " .. tostring(#display) .. " из последних " .. tostring(#sw.messages))
+		if #filtered > limit then
+			feed_nodes[#feed_nodes + 1] = btn(
+				"Show more (" .. tostring(#filtered - limit) .. " older)",
+				"toggle:limit",
+				"xs quiet"
+			)
+		end
+	end
 
-		parts[#parts + 1] = ui.card("Лента борды", board_children, {
-			icon = "sessions",
-			meta = meta,
+	return {
+		ui.el("div", { class = "sb-filter-box" }, filter_box_children),
+		ui.el("div", { class = "sb-feed", key = "feed" }, feed_nodes),
+	}
+end
+
+local function build_reel_tab(bstate, cx, sw)
+	local frames = sw.frames or {}
+	if #frames == 0 then
+		return {
+			ui.el("div", { class = "sb-tab-pad" }, {
+				ui.el("div", { class = "sb-empty" }, {
+					ui.el("div", { class = "sb-empty-title", text = "No media frames yet" }),
+					ui.el("div", { text = "Post a line starting with `Screenshot: <abs_path_in_brain> | <caption>` to inspect visual checkpoints here with native lightbox zoom." }),
+				}),
+			}),
+		}
+	end
+
+	local idx = bstate.reel_index or #frames
+	if idx < 1 then idx = 1 end
+	if idx > #frames then idx = #frames end
+	local cur = frames[idx]
+	local prev = idx > 1 and frames[idx - 1] or frames[1]
+
+	local frame_btns = {}
+	for i, f in ipairs(frames) do
+		frame_btns[#frame_btns + 1] = btn(
+			f.label,
+			"reel:" .. tostring(i),
+			"xs" .. (i == idx and " active" or "")
+		)
+	end
+
+	local head_right = {}
+	if #frames >= 2 then
+		head_right[#head_right + 1] = btn(
+			bstate.reel_compare and "Single" or "Compare Prev/Now",
+			"toggle:compare",
+			"xs" .. (bstate.reel_compare and " active" or "")
+		)
+	end
+
+	local card_body
+	if bstate.reel_compare and #frames >= 2 then
+		local prev_blob = get_frame_blob(bstate, cx, prev)
+		local cur_blob = get_frame_blob(bstate, cx, cur)
+		card_body = ui.el("div", { class = "sb-reel-compare" }, {
+			ui.el("div", { class = "sb-reel-pane" }, {
+				ui.el("span", { class = "sb-reel-pane-lbl", text = "Prev · " .. prev.label }),
+				prev_blob and ui.node("image", { blob = prev_blob, alt = prev.caption })
+					or ui.el("div", { class = "sb-empty", text = "Unavailable" }),
+			}),
+			ui.el("div", { class = "sb-reel-pane" }, {
+				ui.el("span", { class = "sb-reel-pane-lbl now", text = "Now · " .. cur.label }),
+				cur_blob and ui.node("image", { blob = cur_blob, alt = cur.caption })
+					or ui.el("div", { class = "sb-empty", text = "Unavailable" }),
+			}),
+		})
+	else
+		local cur_blob = get_frame_blob(bstate, cx, cur)
+		card_body = ui.el("div", { class = "sb-reel-img-box" }, {
+			cur_blob and ui.node("image", { blob = cur_blob, alt = cur.caption })
+				or ui.el("div", { class = "sb-empty", text = "Image not accessible under brain/" }),
 		})
 	end
 
-	return { main = ui.col(parts) }
+	return {
+		ui.el("div", { class = "sb-tab-pad" }, {
+			ui.el("div", { class = "sb-reel-head" }, {
+				ui.el("div", { class = "sb-reel-frames" }, frame_btns),
+				ui.el("div", { class = "sb-reel-frames" }, head_right),
+			}),
+			ui.el("div", { class = "sb-reel-card" }, {
+				card_body,
+				ui.el("div", { class = "sb-reel-caption" }, {
+					ui.el("div", { class = "sb-author", text = cur.caption }),
+					ui.el("div", {
+						class = "sb-roster-sub",
+						text = "@" .. cur.agent .. " · #" .. tostring(cur.seq) .. " · " .. short_time(cur.time) .. " · click image to zoom",
+					}),
+				}),
+			}),
+		}),
+	}
+end
+
+local function build_roster_tab(bstate, cx, sw)
+	local buckets = {
+		needs = {},
+		working = {},
+		waiting = {},
+		retired = {},
+	}
+	for _, m in ipairs(sw.members) do
+		if m.is_needs then
+			buckets.needs[#buckets.needs + 1] = m
+		elseif m.state == "working" then
+			buckets.working[#buckets.working + 1] = m
+		elseif m.state == "killed" then
+			buckets.retired[#buckets.retired + 1] = m
+		else
+			buckets.waiting[#buckets.waiting + 1] = m
+		end
+	end
+
+	local nodes = {}
+	local function add_section(label, tone_cls, list, is_retired)
+		if #list == 0 then return end
+		local hdr_children = {
+			ui.el("span", { text = label .. " (" .. tostring(#list) .. ")" }),
+		}
+		if is_retired then
+			hdr_children[#hdr_children + 1] = btn(
+				bstate.show_killed and "Hide (k)" or "Show (k)",
+				"toggle:killed",
+				"xs quiet"
+			)
+		end
+		nodes[#nodes + 1] = ui.el("div", { class = "sb-section-hdr " .. (tone_cls or "") }, hdr_children)
+		if is_retired and not bstate.show_killed then
+			return
+		end
+		for _, m in ipairs(list) do
+			local art = bees.art_state(m.name, m.state, m.is_needs)
+			local cls = "sb-roster-card"
+			if m.is_needs then cls = cls .. " warn" end
+			if is_retired then cls = cls .. " retired" end
+			if bstate.agent_filter == m.name then cls = cls .. " selected" end
+
+			local right_badge
+			if m.unread > 0 and not is_retired then
+				right_badge = ui.el("span", { class = "sb-unread-pill", text = tostring(m.unread) })
+			else
+				right_badge = ui.el("span", { class = "sb-roster-sub", text = m.is_needs and "needs-you" or m.state })
+			end
+
+			local sub_parts = { m.short_model }
+			if m.steps > 0 then sub_parts[#sub_parts + 1] = tostring(m.steps) .. " steps" end
+			if m.elapsed ~= "" then sub_parts[#sub_parts + 1] = m.elapsed end
+			sub_parts[#sub_parts + 1] = "#" .. tostring(m.last_read_seq)
+
+			local act_cls = "sb-roster-act" .. (m.is_needs and " warn" or (m.state == "working" and " working" or ""))
+
+			nodes[#nodes + 1] = ui.el("div", {
+				class = cls,
+				key = "ros_" .. m.name,
+				actions = { click = "bee:" .. m.name },
+			}, {
+				bee_tile_node(bstate, cx, m.name, art, 2, "bee:" .. m.name),
+				ui.el("div", { class = "sb-roster-info" }, {
+					ui.el("div", { class = "sb-roster-top" }, {
+						ui.el("span", { class = "sb-roster-name", text = "@" .. m.name }),
+						right_badge,
+					}),
+					ui.el("div", { class = act_cls, text = m.activity }),
+					ui.el("div", { class = "sb-roster-sub", text = table.concat(sub_parts, " · ") }),
+				}),
+			})
+		end
+	end
+
+	add_section("Needs You", "warn", buckets.needs, false)
+	add_section("Working", "cyan", buckets.working, false)
+	add_section("Standing By", "", buckets.waiting, false)
+	add_section("Retired", "", buckets.retired, true)
+
+	return { ui.el("div", { class = "sb-tab-pad" }, nodes) }
+end
+
+local function build_board_view(bstate, cx)
+	local sw = resolve_swarm(bstate)
+
+	if not sw then
+		return {
+			main = ui.el("div", { class = "sb-root" }, {
+				ui.el("div", { class = "sb-island" }, {
+					ui.el("div", { class = "sb-topbar" }, {
+						ui.el("div", { class = "sb-top-left" }, {
+							bee_tile_node(bstate, cx, "coordinator", "landed", 1, "noop"),
+							ui.el("span", { class = "sb-title", text = "Antigravity Swarm Board" }),
+						}),
+						ui.el("div", { class = "sb-top-right" }, {
+							btn("↻ Refresh", "refresh", "xs"),
+							btn("×", "close", "xs quiet"),
+						}),
+					}),
+					ui.el("div", { class = "sb-empty" }, {
+						ui.el("div", { class = "sb-empty-title", text = "Ожидание /swarm" }),
+						ui.el("div", { text = "Запусти /swarm в AGY — Hive подхватит его автоматически из ~/.gemini/antigravity-cli/brain." }),
+					}),
+				}),
+			}),
+		}
+	end
+
+	local seq = effective_replay_seq(bstate, sw)
+	local idx = swarm_index(sw.id)
+
+	-- 1. Top Bar
+	local top_left = {
+		ui.el("div", { class = "sb-brand" }, {
+			bee_tile_node(bstate, cx, "coordinator", "landed", 1, "filter:clear"),
+			ui.el("span", { class = "sb-title", text = sw.title }),
+		}),
+	}
+	if #state.swarms > 1 then
+		top_left[#top_left + 1] = ui.el("div", { class = "sb-switcher" }, {
+			btn("◀", "swarm:next", "xs quiet", "Older swarm ([)", idx >= #state.swarms),
+			ui.el("span", { class = "sb-switcher-count", text = tostring(idx) .. "/" .. tostring(#state.swarms) }),
+			btn("▶", "swarm:prev", "xs quiet", "Newer swarm (])", idx <= 1),
+		})
+	end
+
+	local done_str = sw.plan.task_total > 0
+		and string.format("%d/%d done · head #%d", sw.plan.task_done, sw.plan.task_total, sw.head)
+		or string.format("%d run · %d wait · #%d", sw.working, sw.waiting, sw.head)
+
+	local top_right = {
+		ui.el("span", { class = "sb-live-pill" .. (bstate.is_live and "" or " replay") }, {
+			ui.el("span", { class = "sb-live-dot" }),
+			ui.el("span", { text = bstate.is_live and "Live" or ("Replay #" .. tostring(seq)) }),
+		}),
+		ui.el("span", { class = "sb-meta-chip", text = done_str }),
+	}
+	if sw.attention then
+		top_right[#top_right + 1] = btn(
+			"! @" .. sw.attention.agent .. " #" .. tostring(sw.attention.seq),
+			"jump:attention",
+			"xs warn",
+			"Jump to attention item"
+		)
+	end
+	top_right[#top_right + 1] = btn("↻", "refresh", "xs quiet", "Refresh (r)")
+	top_right[#top_right + 1] = btn("×", "close", "xs quiet", "Close (q / Esc)")
+
+	local topbar = ui.el("header", { class = "sb-topbar" }, {
+		ui.el("div", { class = "sb-top-left" }, top_left),
+		ui.el("div", { class = "sb-top-right" }, top_right),
+	})
+
+	-- 2. LEFT SIDEBAR (~42%): Tabs + Telemetry + Signals/Reel/Roster
+	local tabs_bar = ui.el("div", { class = "sb-tabs-bar" }, {
+		ui.el("div", { class = "sb-seg" }, {
+			ui.el("button", {
+				class = "sb-seg-btn" .. (bstate.tab == "signals" and " active" or ""),
+				text = "Signals (" .. tostring(#sw.messages) .. ")",
+				actions = { click = "tab:signals" },
+			}),
+			ui.el("button", {
+				class = "sb-seg-btn" .. (bstate.tab == "reel" and " active" or ""),
+				text = "Reel (" .. tostring(#sw.frames) .. ")",
+				actions = { click = "tab:reel" },
+			}),
+			ui.el("button", {
+				class = "sb-seg-btn" .. (bstate.tab == "roster" and " active" or ""),
+				text = "Roster (" .. tostring(#sw.members) .. ")",
+				actions = { click = "tab:roster" },
+			}),
+		}),
+		btn(
+			bstate.newest_first and "Newest ↓" or "Oldest ↑",
+			"toggle:order",
+			"xs",
+			"Toggle order (f)"
+		),
+	})
+
+	-- Pinned live telemetry card
+	local fm = pick_telemetry_member(bstate, sw)
+	local tx_strip = nil
+	if fm then
+		local f_art = bees.art_state(fm.name, fm.state, fm.is_needs)
+		local step_txt = {}
+		if fm.steps > 0 then step_txt[#step_txt + 1] = tostring(fm.steps) .. " steps" end
+		if fm.elapsed ~= "" then step_txt[#step_txt + 1] = fm.elapsed end
+		if #step_txt == 0 then step_txt[1] = fm.state end
+
+		local live_node
+		if fm.state == "working" and not fm.is_needs then
+			live_node = ui.el("div", { class = "sb-tx-live" }, {
+				ui.node("shimmer", { text = fm.activity }),
+			})
+		else
+			live_node = ui.el("div", {
+				class = "sb-tx-live" .. (fm.is_needs and " warn" or " muted"),
+				text = fm.activity,
+			})
+		end
+
+		tx_strip = ui.el("div", {
+			class = "sb-tx-strip" .. (fm.is_needs and " warn" or ""),
+			actions = { click = "bee:" .. fm.name },
+		}, {
+			bee_tile_node(bstate, cx, fm.name, f_art, 2, "bee:" .. fm.name),
+			ui.el("div", { class = "sb-tx-meta" }, {
+				ui.el("div", { class = "sb-tx-top" }, {
+					ui.el("span", { class = "sb-tx-who", text = "@" .. fm.name .. " · " .. fm.short_model }),
+					ui.el("span", { class = "sb-tx-steps", text = table.concat(step_txt, " · ") }),
+				}),
+				live_node,
+			}),
+		})
+	end
+
+	local sidebar_children = { tabs_bar }
+	if tx_strip then sidebar_children[#sidebar_children + 1] = tx_strip end
+
+	local tab_nodes
+	if bstate.tab == "reel" then
+		tab_nodes = build_reel_tab(bstate, cx, sw)
+	elseif bstate.tab == "roster" then
+		tab_nodes = build_roster_tab(bstate, cx, sw)
+	else
+		tab_nodes = build_signals_tab(bstate, cx, sw, seq)
+	end
+	for _, n in ipairs(tab_nodes) do
+		sidebar_children[#sidebar_children + 1] = n
+	end
+
+	local sidebar = ui.el("aside", { class = "sb-sidebar" }, sidebar_children)
+
+	-- 3. RIGHT HERO STAGE (~58%): Goal Strip + Hive Canvas + Legend + Replay Bar
+	local kicker_parts = { "Mission" }
+	if sw.plan.task_total > 0 then
+		kicker_parts[#kicker_parts + 1] = string.format("%d/%d done", sw.plan.task_done, sw.plan.task_total)
+	end
+	kicker_parts[#kicker_parts + 1] = tostring(sw.working) .. " working"
+	kicker_parts[#kicker_parts + 1] = tostring(sw.waiting) .. " waiting"
+	if sw.attention then
+		kicker_parts[#kicker_parts + 1] = "1 needs @coordinator"
+	end
+
+	local goal_left_children = {
+		ui.el("div", { class = "sb-kicker", text = table.concat(kicker_parts, " · ") }),
+		ui.el("div", {
+			class = "sb-goal-title",
+			text = sw.plan.goal_title ~= "" and sw.plan.goal_title or sw.title,
+		}),
+	}
+	if sw.plan.goal_line ~= "" then
+		goal_left_children[#goal_left_children + 1] = ui.el("div", { class = "sb-goal-line", text = sw.plan.goal_line })
+	end
+
+	local goal_strip = ui.el("div", { class = "sb-goal-strip" }, {
+		ui.el("div", { class = "sb-goal-left" }, goal_left_children),
+		ui.el("div", { class = "sb-seg" }, {
+			ui.el("button", {
+				class = "sb-seg-btn" .. (bstate.graph_mode == "hive" and " active" or ""),
+				text = "Hive",
+				actions = { click = "gmode:hive" },
+			}),
+			ui.el("button", {
+				class = "sb-seg-btn" .. (bstate.graph_mode == "mentions" and " active" or ""),
+				text = "Mentions",
+				actions = { click = "gmode:mentions" },
+			}),
+		}),
+	})
+
+	-- Rasterized Hive/Mentions PNG + overlaid interactive hex & pixel-bee buttons
+	local rendered = get_hive_rendered(bstate, cx, sw, seq)
+	local overlay_nodes = {}
+	for _, slot in ipairs(rendered.slots) do
+		local slot_cls = (slot.is_mentions and "sb-ment-slot " or "sb-hex-slot ") .. slot.slot_class
+		local bee_scale = slot.is_queen and 3 or 2
+		-- For 2-bee hexes, keep 2x crisp pixel bees unless narrow; never below 1x.
+		local bees_row = {}
+		for _, b in ipairs(slot.bees) do
+			local click_act = "bee:" .. b.name
+			local hit_cls = "sb-bee-hit" .. (bstate.focused_bee == b.name and " focused" or "")
+			local hit_children = {
+				bee_image_node(bstate, cx, b.name, b.art_state, bee_scale, click_act),
+			}
+			if not slot.is_queen or slot.is_mentions then
+				hit_children[#hit_children + 1] = ui.el("span", {
+					class = "sb-bee-lbl" .. (b.is_needs and " warn" or ""),
+					text = b.label or ("@" .. b.name),
+				})
+			end
+			bees_row[#bees_row + 1] = ui.el("div", {
+				class = hit_cls,
+				title = "@" .. b.name,
+				actions = { click = click_act },
+			}, hit_children)
+		end
+		if (slot.overflow or 0) > 0 then
+			bees_row[#bees_row + 1] = ui.el("span", {
+				class = "sb-bee-more",
+				text = "+" .. tostring(slot.overflow),
+			})
+		end
+
+		local slot_children = {}
+		if slot.is_mentions then
+			-- Mentions orbit: bee + label (plus count subtitle if non-zero)
+			for _, bn in ipairs(bees_row) do slot_children[#slot_children + 1] = bn end
+			if slot.sub and slot.sub ~= "" and not slot.is_queen then
+				slot_children[#slot_children + 1] = ui.el("span", { class = "sb-hex-sub", text = slot.sub })
+			end
+		elseif slot.is_queen then
+			-- Queen center hex: 3x Queen bee on top, Coordinator + progress below
+			slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
+			slot_children[#slot_children + 1] = ui.el("div", {
+				class = "sb-hex-head",
+				actions = { click = "filter:clear" },
+			}, {
+				ui.el("span", { class = "sb-hex-title", text = slot.title }),
+				ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
+			})
+		else
+			-- Worker/Thread hex: Title + status on top, up to 2 crisp 2x bees + +N below
+			local hex_act = (slot.id == "_retired" or slot.id == "_active") and "tab:roster" or ("thread:" .. slot.id)
+			slot_children[#slot_children + 1] = ui.el("div", {
+				class = "sb-hex-head",
+				actions = { click = hex_act },
+			}, {
+				ui.el("span", { class = "sb-hex-title", text = slot.title }),
+				ui.el("span", { class = "sb-hex-sub " .. (slot.sub_tone or ""), text = slot.sub }),
+			})
+			slot_children[#slot_children + 1] = ui.el("div", { class = "sb-hex-bees" }, bees_row)
+		end
+
+		overlay_nodes[#overlay_nodes + 1] = ui.el("div", {
+			class = slot_cls,
+			key = "slot_" .. slot.slot_class .. "_" .. tostring(slot.id),
+		}, slot_children)
+	end
+
+	local hive_canvas
+	if rendered.blob then
+		hive_canvas = ui.el("div", { class = "sb-hive-frame" }, {
+			ui.node("image", {
+				blob = rendered.blob,
+				w = rendered.width,
+				h = rendered.height,
+				alt = "Swarm Hive topology",
+				actions = { click = "filter:clear" },
+			}, overlay_nodes),
+		})
+	else
+		hive_canvas = ui.el("div", { class = "sb-empty", text = "Rendering Hive…" })
+	end
+
+	-- Legend Strip
+	local filter_readout = bstate.thread_filter and ("Filtered: #" .. bstate.thread_filter)
+		or (bstate.agent_filter and ("Filtered: @" .. bstate.agent_filter) or "Click hex or bee to filter")
+
+	local legend_strip = ui.el("div", { class = "sb-legend" }, {
+		ui.el("div", { class = "sb-legend-items" }, {
+			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar ok" }), ui.el("span", { text = "Tasks done" }) }),
+			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar ember" }), ui.el("span", { text = "Active beam" }) }),
+			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-bar warn" }), ui.el("span", { text = "Waiting on" }) }),
+			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-dot cyan" }), ui.el("span", { text = "Working" }) }),
+			ui.el("span", { class = "sb-lg-item" }, { ui.el("span", { class = "sb-lg-dot muted" }), ui.el("span", { text = "Retired" }) }),
+		}),
+		ui.el("span", { text = filter_readout }),
+	})
+
+	-- Bottom Replay Transport Bar
+	local head = math.max(1, sw.head)
+	local replay_frac = sw.head > 0 and (seq / sw.head) or 1
+	local replay_bar = ui.el("div", { class = "sb-replay-bar" }, {
+		ui.el("div", { class = "sb-tr-group" }, {
+			btn("|◀", "replay:first", "xs", "First post", seq <= 1),
+			btn("◀", "replay:prev", "xs", "Previous post (,)", seq <= 1),
+			btn(bstate.playing and "❚❚" or "▶", "replay:play", "xs" .. (bstate.playing and " active" or ""), "Play / Pause (p)"),
+			btn("▶", "replay:next", "xs", "Next post (.)", seq >= head),
+			btn("▶|", "replay:live", "xs", "Jump to latest (l)", bstate.is_live),
+		}),
+		ui.el("div", { class = "sb-tr-progress" }, {
+			ui.el("span", { text = "#1" }),
+			ui.el("div", { class = "sb-tr-meter" }, { ui.progress(replay_frac, "") }),
+			ui.el("span", { text = "#" .. tostring(sw.head) }),
+		}),
+		ui.el("span", { class = "sb-seq-pill", text = string.format("Seq #%d / %d", seq, sw.head) }),
+		btn("● Live", "replay:live", "xs" .. (bstate.is_live and " active" or ""), "Snap to live"),
+	})
+
+	local stage = ui.el("section", { class = "sb-stage" }, {
+		goal_strip,
+		ui.el("div", { class = "sb-hive-wrap" }, { hive_canvas }),
+		legend_strip,
+		replay_bar,
+	})
+
+	-- Flipped Variant B order: LEFT Sidebar (~42%) + RIGHT Hero Hive (~58%)
+	return {
+		main = ui.el("div", { class = "sb-root" }, {
+			ui.el("div", { class = "sb-island" }, {
+				topbar,
+				ui.el("div", { class = "sb-grid" }, {
+					sidebar,
+					stage,
+				}),
+			}),
+		}),
+	}
+end
+
+-- ---------- Playback & Action Handling ----------
+
+local function stop_replay(bstate)
+	bstate.playing = false
+	if bstate.play_timer then
+		pcall(function() bstate.play_timer:cancel() end)
+		bstate.play_timer = nil
+	end
+end
+
+local function schedule_replay_step(bstate)
+	if not bstate.playing then return end
+	bstate.play_timer = tern.timer(REPLAY_STEP_MS, function()
+		bstate.play_timer = nil
+		if not bstate.playing or not state.blocks[bstate.id] then return end
+		local sw = resolve_swarm(bstate)
+		if not sw or sw.head <= 0 then
+			stop_replay(bstate)
+			return
+		end
+		local nxt = (bstate.replay_seq or 1) + 1
+		if nxt >= sw.head then
+			bstate.replay_seq = sw.head
+			bstate.is_live = true
+			stop_replay(bstate)
+		else
+			bstate.replay_seq = nxt
+			bstate.is_live = false
+			schedule_replay_step(bstate)
+		end
+		if bstate.cx then
+			pcall(function() bstate.cx:render() end)
+		end
+	end)
 end
 
 local function handle_action(bstate, act, cx)
-	if act == "refresh" then
+	if act == "noop" then
+		return false
+	elseif act == "refresh" then
 		refresh_swarms(true)
 		return true
 	elseif act == "close" then
+		stop_replay(bstate)
 		if cx and cx.exit then
 			cx:exit(0)
 		end
 		return true
-	elseif act == "tab:all" then
-		bstate.tab = "all"
+	elseif act == "tab:signals" then
+		bstate.tab = "signals"
+		return true
+	elseif act == "tab:reel" then
+		bstate.tab = "reel"
 		return true
 	elseif act == "tab:roster" then
 		bstate.tab = "roster"
 		return true
-	elseif act == "tab:board" then
-		bstate.tab = "board"
+	elseif act == "gmode:hive" then
+		bstate.graph_mode = "hive"
+		return true
+	elseif act == "gmode:mentions" then
+		bstate.graph_mode = "mentions"
 		return true
 	elseif act == "toggle:killed" then
 		bstate.show_killed = not bstate.show_killed
@@ -1101,46 +2538,155 @@ local function handle_action(bstate, act, cx)
 		bstate.newest_first = not bstate.newest_first
 		return true
 	elseif act == "toggle:limit" then
-		bstate.msg_limit = bstate.msg_limit <= 25 and 60 or 25
+		bstate.msg_limit = (bstate.msg_limit or 40) + 40
 		return true
-	elseif act == "swarm:next" then
-		if #state.swarms > 1 then
-			local idx = swarm_index(bstate.swarm_id)
-			local nxt = math.min(#state.swarms, idx + 1)
-			bstate.swarm_id = state.swarms[nxt].id
-			state.block_swarms[bstate.id] = bstate.swarm_id
-			bstate.agent_filter = nil
-			bstate.expanded = {}
-		end
+	elseif act == "toggle:compare" then
+		bstate.reel_compare = not bstate.reel_compare
 		return true
-	elseif act == "swarm:prev" then
-		if #state.swarms > 1 then
-			local idx = swarm_index(bstate.swarm_id)
-			local prev = math.max(1, idx - 1)
-			bstate.swarm_id = state.swarms[prev].id
-			state.block_swarms[bstate.id] = bstate.swarm_id
-			bstate.agent_filter = nil
-			bstate.expanded = {}
-		end
-		return true
-	elseif act == "agent:all" then
+	elseif act == "filter:clear" then
+		bstate.thread_filter = nil
 		bstate.agent_filter = nil
+		bstate.kind_filter = "all"
+		bstate.query = ""
+		bstate.jump_seq = nil
 		return true
-	elseif act:sub(1, 6) == "agent:" then
-		local target = act:sub(7)
-		if bstate.agent_filter == target then
+	elseif act:sub(1, 5) == "kind:" then
+		bstate.kind_filter = act:sub(6)
+		return true
+	elseif act:sub(1, 7) == "thread:" then
+		local tid = act:sub(8)
+		if bstate.thread_filter == tid then
+			bstate.thread_filter = nil
+		else
+			bstate.thread_filter = tid
+			bstate.agent_filter = nil
+			bstate.tab = "signals"
+		end
+		return true
+	elseif act:sub(1, 4) == "bee:" then
+		local name = act:sub(5)
+		bstate.focused_bee = name
+		if bstate.agent_filter == name then
 			bstate.agent_filter = nil
 		else
-			bstate.agent_filter = target
+			bstate.agent_filter = name
+			bstate.thread_filter = nil
 			if bstate.tab == "roster" then
-				bstate.tab = "all"
+				bstate.tab = "signals"
 			end
 		end
 		return true
 	elseif act:sub(1, 4) == "msg:" then
-		local seq = tonumber(act:sub(5))
-		if seq then
-			bstate.expanded[seq] = not bstate.expanded[seq]
+		local s = tonumber(act:sub(5))
+		if s then bstate.expanded[s] = not bstate.expanded[s] end
+		return true
+	elseif act:sub(1, 5) == "reel:" then
+		local fi = tonumber(act:sub(6))
+		if fi then
+			bstate.reel_index = fi
+			bstate.tab = "reel"
+		end
+		return true
+	elseif act == "jump:attention" then
+		local sw = resolve_swarm(bstate)
+		if sw and sw.attention then
+			stop_replay(bstate)
+			bstate.is_live = true
+			bstate.replay_seq = sw.head
+			bstate.focused_bee = sw.attention.agent
+			bstate.agent_filter = nil
+			bstate.thread_filter = nil
+			bstate.kind_filter = "all"
+			bstate.query = ""
+			bstate.jump_seq = sw.attention.seq
+			bstate.tab = "signals"
+		end
+		return true
+	elseif act:sub(1, 5) == "jump:" then
+		local target_seq = tonumber(act:sub(6))
+		local sw = resolve_swarm(bstate)
+		if target_seq and sw and sw.head > 0 then
+			stop_replay(bstate)
+			bstate.replay_seq = math.max(1, math.min(sw.head, target_seq))
+			bstate.is_live = (bstate.replay_seq >= sw.head)
+			bstate.jump_seq = bstate.replay_seq
+			bstate.expanded[bstate.replay_seq] = true
+			bstate.tab = "signals"
+		end
+		return true
+	elseif act == "replay:first" then
+		local sw = resolve_swarm(bstate)
+		if sw and sw.head > 0 then
+			stop_replay(bstate)
+			bstate.replay_seq = 1
+			bstate.is_live = (sw.head <= 1)
+		end
+		return true
+	elseif act == "replay:prev" then
+		local sw = resolve_swarm(bstate)
+		if sw and sw.head > 0 then
+			stop_replay(bstate)
+			local cur = effective_replay_seq(bstate, sw)
+			bstate.replay_seq = math.max(1, cur - 1)
+			bstate.is_live = (bstate.replay_seq >= sw.head)
+		end
+		return true
+	elseif act == "replay:next" then
+		local sw = resolve_swarm(bstate)
+		if sw and sw.head > 0 then
+			stop_replay(bstate)
+			local cur = effective_replay_seq(bstate, sw)
+			bstate.replay_seq = math.min(sw.head, cur + 1)
+			bstate.is_live = (bstate.replay_seq >= sw.head)
+		end
+		return true
+	elseif act == "replay:live" then
+		local sw = resolve_swarm(bstate)
+		stop_replay(bstate)
+		bstate.is_live = true
+		if sw then bstate.replay_seq = sw.head end
+		return true
+	elseif act == "replay:play" then
+		local sw = resolve_swarm(bstate)
+		if not sw or sw.head <= 1 then return false end
+		if bstate.playing then
+			stop_replay(bstate)
+		else
+			local cur = effective_replay_seq(bstate, sw)
+			if cur >= sw.head then
+				bstate.replay_seq = 1
+			else
+				bstate.replay_seq = cur
+			end
+			bstate.is_live = false
+			bstate.playing = true
+			schedule_replay_step(bstate)
+		end
+		return true
+	elseif act == "swarm:next" or act == "swarm:prev" then
+		if #state.swarms > 1 then
+			stop_replay(bstate)
+			local idx = swarm_index(bstate.swarm_id)
+			local nxt = act == "swarm:next" and math.min(#state.swarms, idx + 1) or math.max(1, idx - 1)
+			bstate.swarm_id = state.swarms[nxt].id
+			state.block_swarms[bstate.id] = bstate.swarm_id
+			bstate.thread_filter = nil
+			bstate.agent_filter = nil
+			bstate.kind_filter = "all"
+			bstate.query = ""
+			bstate.focused_bee = nil
+			bstate.expanded = {}
+			bstate.is_live = true
+			bstate.replay_seq = nil
+			bstate.reel_index = nil
+			bstate.jump_seq = nil
+			bstate.bee_blobs = {}
+			bstate.bee_blobs_count = 0
+			bstate.frame_blobs = {}
+			bstate.frame_blobs_count = 0
+			bstate.hive_cache = nil
+			bstate.hive_cache_map = {}
+			bstate.hive_cache_order = {}
 		end
 		return true
 	end
@@ -1151,18 +2697,50 @@ tern.block.define("board", {
 	init = function(cx)
 		local id = tostring(cx.pane or cx)
 		state.blocks[id] = cx
-		refresh_swarms(true)
-		return {
+		local bstate = {
 			id = id,
 			cx = cx,
 			swarm_id = state.swarms[1] and state.swarms[1].id or nil,
-			tab = "all",
+			tab = "signals",
+			graph_mode = "hive",
 			show_killed = false,
 			newest_first = true,
-			msg_limit = 25,
+			msg_limit = 40,
+			thread_filter = nil,
 			agent_filter = nil,
+			kind_filter = "all",
+			query = "",
+			focused_bee = nil,
 			expanded = {},
+			is_live = true,
+			replay_seq = nil,
+			playing = false,
+			play_timer = nil,
+			reel_index = nil,
+			reel_compare = false,
+			jump_seq = nil,
+			wing_frame = 0,
+			bee_blobs = {},
+			bee_blobs_count = 0,
+			frame_blobs = {},
+			frame_blobs_count = 0,
+			hive_cache = nil,
+			hive_cache_map = {},
+			hive_cache_order = {},
 		}
+		state.block_states[id] = bstate
+		if bstate.swarm_id then
+			state.block_swarms[id] = bstate.swarm_id
+		end
+		refresh_swarms(true)
+		return bstate
+	end,
+
+	unmount = function(bstate)
+		stop_replay(bstate)
+		state.blocks[bstate.id] = nil
+		state.block_states[bstate.id] = nil
+		state.block_swarms[bstate.id] = nil
 	end,
 
 	title = function(bstate)
@@ -1179,29 +2757,42 @@ tern.block.define("board", {
 	font = "sans",
 
 	event = function(bstate, ev, cx)
-		if type(ev) == "table" and ev.ev == "action" and type(ev.act) == "string" then
-			local changed = handle_action(bstate, ev.act, cx or bstate.cx)
-			if changed then
+		if type(ev) ~= "table" then return false end
+		if ev.ev == "action" and type(ev.act) == "string" then
+			if ev.act == "escape" or ev.act == "submit" then
+				if ev.act == "escape" then
+					bstate.query = ""
+				end
+				if cx and cx.frame then
+					pcall(function() cx:frame({ { "focus", tern.json.null } }) end)
+				end
 				return true
 			end
+			return handle_action(bstate, ev.act, cx or bstate.cx)
+		elseif ev.ev == "change" and type(ev.id) == "string" and ev.id:find("wire_search", 1, true) then
+			bstate.query = tostring(ev.value or "")
+			return true
 		end
 		return false
 	end,
 
 	key = function(bstate, key, cx)
-		if type(key) ~= "table" or key.ctrl then return false end
+		if type(key) ~= "table" or key.ctrl or key.alt or key.meta then return false end
 		local name = key.name
 		if name == "r" then
 			refresh_swarms(true)
 			return true
 		elseif name == "1" then
-			bstate.tab = "all"
+			bstate.tab = "signals"
 			return true
 		elseif name == "2" then
-			bstate.tab = "roster"
+			bstate.tab = "reel"
 			return true
 		elseif name == "3" then
-			bstate.tab = "board"
+			bstate.tab = "roster"
+			return true
+		elseif name == "h" then
+			bstate.graph_mode = (bstate.graph_mode == "hive") and "mentions" or "hive"
 			return true
 		elseif name == "k" then
 			bstate.show_killed = not bstate.show_killed
@@ -1210,13 +2801,25 @@ tern.block.define("board", {
 			bstate.newest_first = not bstate.newest_first
 			return true
 		elseif name == "0" then
-			bstate.agent_filter = nil
-			return true
+			return handle_action(bstate, "filter:clear", cx or bstate.cx)
 		elseif name == "[" then
 			return handle_action(bstate, "swarm:next", cx or bstate.cx)
 		elseif name == "]" then
 			return handle_action(bstate, "swarm:prev", cx or bstate.cx)
-		elseif name == "q" or name == "escape" then
+		elseif name == "," or name == "left" then
+			return handle_action(bstate, "replay:prev", cx or bstate.cx)
+		elseif name == "." or name == "right" then
+			return handle_action(bstate, "replay:next", cx or bstate.cx)
+		elseif name == "p" or name == "space" then
+			return handle_action(bstate, "replay:play", cx or bstate.cx)
+		elseif name == "l" then
+			return handle_action(bstate, "replay:live", cx or bstate.cx)
+		elseif name == "q" then
+			return handle_action(bstate, "close", cx or bstate.cx)
+		elseif name == "escape" then
+			if bstate.thread_filter or bstate.agent_filter or bstate.kind_filter ~= "all" or (bstate.query and bstate.query ~= "") then
+				return handle_action(bstate, "filter:clear", cx or bstate.cx)
+			end
 			return handle_action(bstate, "close", cx or bstate.cx)
 		end
 		return false
@@ -1225,7 +2828,8 @@ tern.block.define("board", {
 	view = function(bstate, cx)
 		bstate.cx = cx
 		state.blocks[bstate.id] = cx
-		local ok, result = pcall(build_board_view, bstate)
+		state.block_states[bstate.id] = bstate
+		local ok, result = pcall(build_board_view, bstate, cx)
 		if ok then return result end
 		tern.log.error("swarm-board", "board.view failed", tostring(result))
 		return { main = ui.text(ui.span("Swarm Board error: " .. tostring(result), "error")) }
@@ -1238,5 +2842,23 @@ local function tick()
 	tern.timer(interval, tick)
 end
 
+-- Gentle wing-flap toggle for open panes with active working bees (O(1) cached blobs).
+local function wing_tick()
+	local any_working = false
+	for id, bstate in pairs(state.block_states) do
+		local block_cx = state.blocks[id]
+		if block_cx and bstate then
+			local sw = bstate.swarm_id and state.by_id[bstate.swarm_id] or nil
+			if sw and (sw.working > 0 or sw.attention ~= nil) then
+				any_working = true
+				bstate.wing_frame = 1 - (bstate.wing_frame or 0)
+				pcall(function() block_cx:render() end)
+			end
+		end
+	end
+	tern.timer(any_working and WING_TICK_MS or IDLE_POLL_MS, wing_tick)
+end
+
 refresh_swarms(true)
 tern.timer(IDLE_POLL_MS, tick)
+tern.timer(IDLE_POLL_MS, wing_tick)
