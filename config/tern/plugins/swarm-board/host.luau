@@ -23,9 +23,9 @@ local REPLAY_STEP_MS = 900
 local MAX_FILE_BYTES = 4 * 1024 * 1024
 local MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
 local MAX_IMAGE_BYTES = 8 * 1024 * 1024
-local TAIL_SLICE_BYTES = 384 * 1024
+local TAIL_SLICE_BYTES = 128 * 1024
 local TRANSCRIPT_TAIL_BYTES = 48 * 1024
-local MAX_STORED_MESSAGES = 120
+local MAX_STORED_MESSAGES = 80
 local PREVIEW_CHARS = 340
 local PREVIEW_LINES = 6
 local TX_CACHE_MAX = 256
@@ -828,6 +828,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	local data = {
 		id = conv_id,
 		short_id = conv_id:sub(1, 8),
+		is_full = true,
 		etag = etag,
 		title = title,
 		created_at = created_at,
@@ -851,6 +852,7 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 
 	state.cache[conv_id] = {
 		swarm_meta = swarm_meta,
+		is_full = true,
 		members_raw = members_raw,
 		plan_raw = plan_raw,
 		board_len = board_len,
@@ -863,28 +865,146 @@ local function parse_and_cache_swarm(conv_id, swarm_meta, members_raw, plan_raw,
 	return data
 end
 
+-- Lightweight metadata-only parse (swarm.json + members.json) for non-open historical swarms.
+-- Avoids reading/parsing 60+ dead board.jsonl files during discovery so ticks stay < 50 ms.
+local function parse_and_cache_light(conv_id, swarm_meta, members_raw, t)
+	local members_doc = safe_json(members_raw) or {}
+	local raw_members = type(members_doc.members) == "table" and members_doc.members or {}
+	local created_at = tostring(swarm_meta.created_at or "")
+	local members = {}
+	local members_by_name = {}
+	local working, waiting, stopped, killed = 0, 0, 0, 0
+	local head_hint = 0
+	local coord_last_read = 0
+
+	for name, info in pairs(raw_members) do
+		local n = tostring(name)
+		local st = normalize_member_state(info)
+		if st == "working" then
+			working = working + 1
+		elseif st == "waiting" then
+			waiting = waiting + 1
+		elseif st == "stopped" then
+			stopped = stopped + 1
+		else
+			killed = killed + 1
+		end
+		local role = tostring((type(info) == "table" and info.role) or (n == "coordinator" and "coordinator" or "worker"))
+		local model = type(info) == "table" and (info.applied_model or info.model or info.desired_model) or ""
+		local last_read = type(info) == "table" and (tonumber(info.last_read_seq) or 0) or 0
+		if last_read > head_hint then head_hint = last_read end
+		if n == "coordinator" then coord_last_read = last_read end
+		local m_conv_id = type(info) == "table" and str_field(info.conversation_id) or ""
+		local mem = {
+			name = n,
+			role = role,
+			state = st,
+			is_needs = false,
+			model = tostring(model or ""),
+			short_model = short_model(tostring(model or "")),
+			workspace = type(info) == "table" and tostring(info.workspace_mode or "inherit") or "inherit",
+			last_read_seq = last_read,
+			unread = 0,
+			conversation_id = m_conv_id,
+			steps = 0,
+			elapsed = "",
+			activity = st == "killed" and "Retired" or (st == "working" and "Working…" or "Standing by"),
+			activity_kind = "idle",
+			thread_id = nil,
+		}
+		members[#members + 1] = mem
+		members_by_name[n] = mem
+	end
+
+	local alive_workers = 0
+	for _, m in ipairs(members) do
+		if m.role ~= "coordinator" and m.state ~= "killed" then
+			alive_workers = alive_workers + 1
+		end
+	end
+
+	local title = trim(tostring(members_doc.title or ""))
+	if title == "" then title = "Swarm " .. conv_id:sub(1, 8) end
+	local sort_time = created_at:gsub("T", " "):gsub("Z$", "")
+
+	local data = {
+		id = conv_id,
+		short_id = conv_id:sub(1, 8),
+		is_full = false,
+		etag = conv_id .. ":light:" .. tostring(head_hint) .. ":" .. tostring(working) .. ":" .. tostring(waiting) .. ":" .. tostring(killed),
+		title = title,
+		created_at = created_at,
+		last_post_time = "",
+		sort_time = sort_time,
+		head = head_hint,
+		coord_last_read = coord_last_read,
+		coord_unread = math.max(0, head_hint - coord_last_read),
+		members = members,
+		members_by_name = members_by_name,
+		working = working,
+		waiting = waiting,
+		stopped = stopped,
+		killed = killed,
+		alive_workers = alive_workers,
+		attention = nil,
+		plan = { goal_title = "", goal_line = "", tasks = {}, threads = {}, task_total = 0, task_done = 0 },
+		messages = {},
+		frames = {},
+	}
+
+	state.cache[conv_id] = {
+		swarm_meta = swarm_meta,
+		is_full = false,
+		members_raw = members_raw,
+		plan_raw = "",
+		board_len = 0,
+		board_tail = "",
+		last_checked_ms = t,
+		last_board_ms = 0,
+		last_tx_ms = 0,
+		data = data,
+	}
+	return data
+end
+
 local function load_swarm(conv_id, opts)
 	local dir = BRAIN_DIR .. "/" .. conv_id .. "/.system_generated/swarm"
 	local cached = state.cache[conv_id]
 	local force = opts and opts.force == true
 	local is_open = opts and opts.is_open == true
 	local is_primary = opts and opts.is_primary == true
+	local want_full = (opts and opts.full == true) or is_open or is_primary
 	local t = (opts and opts.now) or now_ms()
 	local read_tx = is_open or (is_primary and opts and opts.any_open)
 
-	if cached and not force then
-		local hot = is_primary or is_open
-		if not hot and (t - cached.last_checked_ms) < BACKGROUND_POLL_MS then
+	-- Fast path for non-full historical swarms: only check swarm.json + members.json.
+	if not want_full then
+		if cached and not force and (t - cached.last_checked_ms) < BACKGROUND_POLL_MS then
 			return cached.data, false
 		end
+		local swarm_meta = cached and cached.swarm_meta or nil
+		if not swarm_meta then
+			local swarm_raw = safe_read(dir .. "/swarm.json")
+			if not swarm_raw then return nil, false end
+			swarm_meta = safe_json(swarm_raw) or {}
+		end
+		local members_raw = safe_read(dir .. "/members.json") or ""
+		if cached and cached.members_raw == members_raw then
+			cached.last_checked_ms = t
+			return cached.data, false
+		end
+		return parse_and_cache_light(conv_id, swarm_meta, members_raw, t), true
+	end
 
+	-- Full path for active / primary / open swarms.
+	if cached and cached.is_full and not force then
 		local members_raw = safe_read(dir .. "/members.json") or ""
 		local plan_raw = safe_read(dir .. "/plan.json") or ""
 		cached.last_checked_ms = t
 
 		local meta_changed = (members_raw ~= cached.members_raw) or (plan_raw ~= cached.plan_raw)
 		local tx_due = read_tx and ((t - (cached.last_tx_ms or 0)) >= TRANSCRIPT_POLL_MS)
-		local need_board = meta_changed or (hot and (t - cached.last_board_ms) >= PRIMARY_BOARD_FALLBACK_MS)
+		local need_board = meta_changed or ((t - cached.last_board_ms) >= PRIMARY_BOARD_FALLBACK_MS)
 		if not need_board and not tx_due then
 			return cached.data, false
 		end
@@ -914,6 +1034,7 @@ local function load_swarm(conv_id, opts)
 	local board_tail = board_len > 128 and board_raw:sub(-128) or board_raw
 
 	if cached
+		and cached.is_full
 		and not read_tx
 		and cached.members_raw == members_raw
 		and cached.plan_raw == plan_raw
@@ -1156,16 +1277,14 @@ local function refresh_swarms(force_discovery)
 		end
 	end
 
-	local prev_primary_id = state.swarms[1] and state.swarms[1].id or nil
 	local list = {}
 	local by_id = {}
 	local any_changed = false
+	-- Pass 1: fast lightweight metadata for all swarms (< 20 ms across 60+ swarms).
 	for _, conv_id in ipairs(ids) do
 		local sw, changed = load_swarm(conv_id, {
 			force = force_discovery,
-			is_open = open_swarm_ids[conv_id] == true,
-			is_primary = conv_id == prev_primary_id,
-			any_open = any_open,
+			full = false,
 			now = t,
 		})
 		if sw then
@@ -1175,6 +1294,46 @@ local function refresh_swarms(force_discovery)
 		end
 	end
 	sort_swarms(list)
+
+	-- Pass 2: full parse (plan.json + 128 KiB board.jsonl + transcripts) ONLY for
+	-- the primary swarm, any open pane's swarm, and up to 2 active working swarms.
+	local hot_ids = {}
+	if list[1] then hot_ids[list[1].id] = true end
+	for sid in pairs(open_swarm_ids) do
+		if by_id[sid] then hot_ids[sid] = true end
+	end
+	local extra_working = 0
+	for _, sw in ipairs(list) do
+		if sw.working > 0 and not hot_ids[sw.id] then
+			hot_ids[sw.id] = true
+			extra_working = extra_working + 1
+			if extra_working >= 2 then break end
+		end
+	end
+	local upgraded = false
+	for i, sw in ipairs(list) do
+		if hot_ids[sw.id] then
+			local full_sw, changed = load_swarm(sw.id, {
+				force = force_discovery,
+				full = true,
+				is_open = open_swarm_ids[sw.id] == true,
+				is_primary = (i == 1),
+				any_open = any_open,
+				now = t,
+			})
+			if full_sw then
+				list[i] = full_sw
+				by_id[sw.id] = full_sw
+				if changed then
+					any_changed = true
+					upgraded = true
+				end
+			end
+		end
+	end
+	if upgraded then
+		sort_swarms(list)
+	end
 
 	if need_discovery then
 		local live_cids = {}
@@ -1246,17 +1405,43 @@ end)
 
 -- ---------- Block Helpers ----------
 
+-- Upgrade a lightweight historical swarm to full parse on demand (when viewed or switched to).
+local function ensure_swarm_full(conv_id, read_tx)
+	if not conv_id then return nil end
+	local cur = state.by_id[conv_id]
+	if cur and cur.is_full then return cur end
+	local sw = load_swarm(conv_id, {
+		force = true,
+		full = true,
+		is_open = true,
+		any_open = read_tx == true,
+		now = now_ms(),
+	})
+	if sw then
+		state.by_id[conv_id] = sw
+		for i, s in ipairs(state.swarms) do
+			if s.id == conv_id then
+				state.swarms[i] = sw
+				break
+			end
+		end
+		return sw
+	end
+	return cur
+end
+
 local function resolve_swarm(bstate)
 	if bstate.swarm_id and state.by_id[bstate.swarm_id] then
 		state.block_swarms[bstate.id] = bstate.swarm_id
-		return state.by_id[bstate.swarm_id]
+		return ensure_swarm_full(bstate.swarm_id, true)
 	end
 	local sw = state.swarms[1]
 	if sw then
 		bstate.swarm_id = sw.id
 		state.block_swarms[bstate.id] = sw.id
+		return ensure_swarm_full(sw.id, true)
 	end
-	return sw
+	return nil
 end
 
 local function swarm_index(id)
@@ -2731,8 +2916,10 @@ tern.block.define("board", {
 		state.block_states[id] = bstate
 		if bstate.swarm_id then
 			state.block_swarms[id] = bstate.swarm_id
+			ensure_swarm_full(bstate.swarm_id, true)
+		else
+			refresh_swarms(true)
 		end
-		refresh_swarms(true)
 		return bstate
 	end,
 
@@ -2859,6 +3046,13 @@ local function wing_tick()
 	tern.timer(any_working and WING_TICK_MS or IDLE_POLL_MS, wing_tick)
 end
 
-refresh_swarms(true)
-tern.timer(IDLE_POLL_MS, tick)
+-- Defer initial discovery off module load so `tern plugin check` (<250ms) and `load` (<2000ms)
+-- finish in < 5 ms with zero synchronous disk I/O.
+local function initial_tick()
+	refresh_swarms(true)
+	local interval = has_open_blocks() and ACTIVE_POLL_MS or IDLE_POLL_MS
+	tern.timer(interval, tick)
+end
+
+tern.timer(50, initial_tick)
 tern.timer(IDLE_POLL_MS, wing_tick)
