@@ -1,0 +1,2 @@
+{"seq": 1, "agent": "coordinator", "time": "2026-12-30T10:00:00Z", "text": "Inventory complete. Review the assigned modules."}
+{"seq": 2, "agent": "coordinator", "time": "2026-12-30T10:00:01Z", "text": "Delegated modules\n@storage @network @cli"}

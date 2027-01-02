@@ -1,0 +1,24 @@
+# Same two conversation directories as lifecycle.txt. Native virtual clock, including CSS transitions.
+size 1800 1080 1
+ready
+theme dark "ember"
+ui-font-size 19
+ui-font "JetBrainsMono Nerd Font Mono"
+plugins fixtures
+wait 300
+plugins run plugin.swarm-board.open
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"
+click ".sb-first"
+plugins expect "PLANNING"
+plugins expect "1 agent"
+wait 1700
+key p
+plugins expect "Ⅱ"
+record start Tern-Swarm-Lifecycle-r2 fps 25
+wait 36960
+record stop
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"

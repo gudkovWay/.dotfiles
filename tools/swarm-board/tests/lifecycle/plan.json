@@ -1,0 +1,90 @@
+{
+  "goal": {
+    "title": "Land fork fixes, plan APK updates and open upstream PRs",
+    "line": "Verify each branch before collecting reports."
+  },
+  "threads": [
+    {
+      "id": "fork",
+      "title": "Fork fixes",
+      "tasks": [
+        "fork"
+      ]
+    },
+    {
+      "id": "apk",
+      "title": "APK plan",
+      "tasks": [
+        "apk"
+      ]
+    },
+    {
+      "id": "upstream",
+      "title": "Upstream PRs",
+      "tasks": [
+        "upstream"
+      ]
+    },
+    {
+      "id": "test-safety",
+      "title": "Test safety",
+      "tasks": [
+        "test-safety"
+      ]
+    },
+    {
+      "id": "packages",
+      "title": "Packages",
+      "tasks": [
+        "packages"
+      ]
+    },
+    {
+      "id": "policy",
+      "title": "Session policy",
+      "tasks": [
+        "policy"
+      ]
+    },
+    {
+      "id": "updater",
+      "title": "Updater",
+      "tasks": [
+        "updater"
+      ]
+    },
+    {
+      "id": "docs",
+      "title": "PR notes",
+      "tasks": [
+        "docs"
+      ]
+    },
+    {
+      "id": "signing",
+      "title": "Signing",
+      "tasks": [
+        "signing"
+      ]
+    },
+    {
+      "id": "chrome",
+      "title": "Chrome UI",
+      "tasks": [
+        "chrome"
+      ]
+    }
+  ],
+  "tasks": {
+    "fork": "Verify the fork changes",
+    "apk": "Plan the APK release",
+    "upstream": "Open upstream pull requests",
+    "test-safety": "Check all 58 layout tests",
+    "packages": "Lock package dependencies",
+    "policy": "Review owner permissions",
+    "updater": "Verify the update path",
+    "docs": "Draft release notes",
+    "signing": "Check release signing",
+    "chrome": "Check the window chrome"
+  }
+}

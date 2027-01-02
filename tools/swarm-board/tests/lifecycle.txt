@@ -1,0 +1,157 @@
+# Mount lifecycle/ and architecture/ as separate AGY conversation fixtures (see mission.txt).
+size 1800 1080 1
+ready
+theme dark "ember"
+ui-font-size 19
+ui-font "JetBrainsMono Nerd Font Mono"
+plugins fixtures
+wait 300
+plugins run plugin.swarm-board.open
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"
+plugins expect "Roster  15"
+plugins expect "10 tasks sealed across 3 branches"
+plugins expect "5/5"
+plugins expect "3/3"
+plugins expect "2/2"
+plugins expect "00:29"
+plugins expect "00:28"
+wait 1700
+shot complete
+click ".sb-branch"
+plugins expect "Showing 12 signals · #fork"
+shot branch
+key 0
+click ".at-1"
+plugins expect "PLANNING"
+plugins expect "1 agent"
+plugins expect "Roster  1"
+plugins expect "164%"
+click ".sb-tab.roster"
+plugins expect "Working (1)"
+click ".sb-tab.signals"
+plugins expect "Mission started"
+click ".at-12"
+plugins expect "14 agents"
+plugins expect "Roster  14"
+plugins expect "1 needs coordinator"
+plugins expect "@test-safety needs you"
+plugins expect "202%"
+wait 1800
+shot needs
+click ".sb-details"
+plugins expect "Replay #12"
+plugins expect "Fold"
+key 0
+click ".at-13"
+plugins expect "Hatching a specialist"
+plugins expect "@repair joins Fork fixes"
+plugins expect "15 agents"
+wait 400
+shot hatching
+key ArrowRight
+plugins expect "Sharing knowledge"
+plugins expect "@test-safety → @repair"
+wait 400
+shot sharing
+click ".at-16"
+plugins expect "Repairing the cell"
+plugins expect "@repair is patching 3 failed cases."
+wait 400
+shot repair
+key ArrowRight
+plugins expect "Cell restored"
+plugins expect "@test-safety can rerun the suite."
+shot restored
+click ".fit"
+plugins expect "100%"
+click ".plus"
+plugins expect "125%"
+click ".minus"
+plugins expect "100%"
+click ".at-24"
+plugins expect "Replay #24"
+plugins expect "✓  All 58 tests passed"
+plugins expect "00:29"
+plugins expect "00:28"
+key l
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"
+plugins expect "Roster  15"
+click ".sb-mentions-btn"
+plugins expect "MENTIONS"
+wait 1550
+shot mentions
+click ".sb-hive-btn"
+click ".sb-all"
+plugins expect "All (2)"
+click ".sb-picker-search-wrap .sb-btn"
+plugins expect "●  Complete"
+plugins expect "●  Idle"
+wait 350
+shot boards
+click ".sb-picker-input"
+type "Architecture"
+plugins expect "1 match"
+shot filtered
+key Enter
+plugins expect "Audit desktop and mobile architecture"
+plugins expect "#36"
+plugins expect "0/12 done"
+wait 1600
+shot switched
+move 110 730
+wheel 0 580
+wait 500
+shot scrolled
+click ".sb-branch:last-child"
+plugins expect "Showing 0 signals · #window"
+key 0
+move 110 730
+wheel 0 -580
+wait 500
+click ".board-1"
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"
+plugins expect "Roster  15"
+plugins expect "#11"
+click ".sb-tab.reel"
+plugins expect "No media frames yet"
+click ".sb-tab.roster"
+plugins expect "Standing By"
+click ".sb-tab.signals"
+click ".sb-help"
+plugins expect "Inspector tabs"
+click ".sb-compact"
+plugins expect "›  Sidebar"
+shot compact
+click ".sb-expand"
+plugins expect "Collapse sidebar"
+key /
+wait 150
+type "nonexistent-activity"
+plugins expect "No matching signals"
+key Escape
+plugins expect "Reports collected"
+size 710 920 1
+wait 1600
+shot narrow
+click ".sb-nav-toggle"
+plugins expect "Close navigation"
+shot navigation
+click ".sb-branch"
+plugins expect "Showing 12 signals · #fork"
+key 0
+click ".sb-boards-btn"
+plugins expect "All (2)"
+key Escape
+key ]
+plugins expect "Audit desktop and mobile architecture"
+key [
+plugins expect "✓  Mission complete"
+plugins expect "10/10 done"
+plugins expect "15 agents"
+plugins expect "Roster  15"

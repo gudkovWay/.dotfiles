@@ -1,0 +1,30 @@
+{"seq": 1, "agent": "coordinator", "time": "2026-12-30T10:00:00Z", "text": "Mission started\nPlanning three parallel branches."}
+{"seq": 2, "agent": "coordinator", "time": "2026-12-30T10:00:02Z", "text": "Delegated Fork fixes\n@fork + @runtime"}
+{"seq": 3, "agent": "coordinator", "time": "2026-12-30T10:00:03Z", "text": "Delegated APK plan\n@apk + @build"}
+{"seq": 4, "agent": "coordinator", "time": "2026-12-30T10:00:04Z", "text": "Delegated Upstream PRs\n@upstream"}
+{"seq": 5, "agent": "fork", "time": "2026-12-30T10:00:05Z", "text": "Delegated Test safety\n@test-safety"}
+{"seq": 6, "agent": "apk", "time": "2026-12-30T10:00:06Z", "text": "Delegated Packages\n@packages"}
+{"seq": 7, "agent": "fork", "time": "2026-12-30T10:00:07Z", "text": "Delegated Session policy\n@policy"}
+{"seq": 8, "agent": "apk", "time": "2026-12-30T10:00:08Z", "text": "Delegated Updater\n@updater + @ui"}
+{"seq": 9, "agent": "upstream", "time": "2026-12-30T10:00:09Z", "text": "Delegated PR notes\n@docs"}
+{"seq": 10, "agent": "packages", "time": "2026-12-30T10:00:10Z", "text": "Delegated Signing\n@signing"}
+{"seq": 11, "agent": "updater", "time": "2026-12-30T10:00:11Z", "text": "Delegated Chrome UI\n@chrome"}
+{"seq": 12, "agent": "test-safety", "time": "2026-12-30T10:00:12Z", "text": "@coordinator [blocked] Needs coordinator\n3 of 58 layout tests failed. Can you send a specialist?"}
+{"seq": 13, "agent": "coordinator", "time": "2026-12-30T10:00:14Z", "text": "Repair approved\n@repair join @test-safety to fix the failing cases."}
+{"seq": 14, "agent": "test-safety", "time": "2026-12-30T10:00:16Z", "text": "Sharing context with @repair\nPassing on 3 failing layout cases."}
+{"seq": 15, "agent": "runtime", "time": "2026-12-30T10:00:18Z", "text": "[done] Runtime checks passed\nReturning results to @fork."}
+{"seq": 16, "agent": "repair", "time": "2026-12-30T10:00:19Z", "text": "Repairing Test safety\nPatching 3 failed cases."}
+{"seq": 17, "agent": "repair", "time": "2026-12-30T10:00:22Z", "text": "[done] Repair complete\n@test-safety can rerun the suite."}
+{"seq": 18, "agent": "policy", "time": "2026-12-30T10:00:23Z", "text": "[done] Owner rules verified\nReport to @fork"}
+{"seq": 19, "agent": "test-safety", "time": "2026-12-30T10:00:24Z", "text": "Running verification\nChecking all 58 layout tests."}
+{"seq": 20, "agent": "signing", "time": "2026-12-30T10:00:25Z", "text": "[done] Signing checks passed\nReport to @packages"}
+{"seq": 21, "agent": "docs", "time": "2026-12-30T10:00:26Z", "text": "[done] Release notes drafted\nReport to @upstream"}
+{"seq": 22, "agent": "chrome", "time": "2026-12-30T10:00:27Z", "text": "[done] Layout fix verified\nReport to @updater"}
+{"seq": 23, "agent": "test-safety", "time": "2026-12-30T10:00:28Z", "text": "[done] All 58 tests passed\nReport to @fork"}
+{"seq": 24, "agent": "packages", "time": "2026-12-30T10:00:29Z", "text": "[done] Dependencies locked\nReport to @apk"}
+{"seq": 25, "agent": "fork", "time": "2026-12-30T10:00:30Z", "text": "[done] Fork fixes verified\nReport to @coordinator"}
+{"seq": 26, "agent": "updater", "time": "2026-12-30T10:00:31Z", "text": "[done] Update flow verified\nReport to @apk"}
+{"seq": 27, "agent": "upstream", "time": "2026-12-30T10:00:32Z", "text": "[done] Pull requests opened\nReport to @coordinator"}
+{"seq": 28, "agent": "apk", "time": "2026-12-30T10:00:34Z", "text": "[done] APK plan ready\nReport to @coordinator"}
+{"seq": 29, "agent": "coordinator", "time": "2026-12-30T10:00:35Z", "text": "Mission complete\nAll ten tasks verified."}
+{"seq": 30, "agent": "coordinator", "time": "2026-12-30T10:00:37Z", "text": "Reports collected\nThree branches closed."}

@@ -1,0 +1,83 @@
+{
+  "title": "Architecture audit",
+  "members": {
+    "coordinator": {
+      "role": "coordinator",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "storage": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "network": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "cli": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "window": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "audio": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "docs": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "layout": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "sync": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "mobile": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "plugins": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "tests": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    },
+    "build": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 2
+    }
+  }
+}

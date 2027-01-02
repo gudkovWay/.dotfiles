@@ -3,214 +3,51 @@
 local bees = require("./bees")
 local M = {}
 
-local ceil = math.ceil
-local sqrt = math.sqrt
-local cos = math.cos
-local sin = math.sin
-local min = math.min
-local max = math.max
-local abs = math.abs
-local fmt = string.format
-local tconcat = table.concat
+local fmt, join = string.format, table.concat
 local PI = math.pi
-
--- Coordinate space (5:4 aspect ratio) and natural display dimensions.
-local W = 480
-local H = 384
-local DISPLAY_W = 560
-local DISPLAY_H = 448
-local K = sqrt(3) * 0.5
-local OX = 240
-local OY = 192
-
-M.WIDTH = DISPLAY_W
-M.HEIGHT = DISPLAY_H
-M.VIEW_W = W
-M.VIEW_H = H
-
--- Strict Tern dark-ember hex palette.
-local COL_CELL = "#2c313a"
-local COL_QUEEN = "#2a2530"
-local COL_RET = "#21252b"
-local COL_BORDER = "#4b5263"
-
-local COL_EMBER = "#ff8f71"
-local COL_WARN = "#f2c36a"
-local COL_WARN_FILL = "#423f38"
-local COL_CYAN = "#4bc8d7"
-local COL_CYAN_FILL = "#2f3e47"
-local COL_BLUE = "#7caef8"
-
-local function clamp(v, lo, hi)
-	if v < lo then return lo end
-	if v > hi then return hi end
-	return v
-end
-
-local function n1(v)
-	return fmt("%.1f", v)
-end
-
--- Flat-top hex vertices starting at angle a0_deg (default 0 = right vertex).
-local function hex_vertices(cx, cy, r, a0_deg)
-	local verts = {}
-	local base = a0_deg or 0
-	for k = 0, 5 do
-		local rad = (base + 60 * k) * PI / 180
-		verts[k + 1] = { cx + r * cos(rad), cy + r * sin(rad) }
-	end
-	return verts
-end
-
-local function hex_points_str(cx, cy, r, a0_deg)
-	local verts = hex_vertices(cx, cy, r, a0_deg)
-	local parts = {}
-	for i = 1, 6 do
-		parts[i] = n1(verts[i][1]) .. "," .. n1(verts[i][2])
-	end
-	return tconcat(parts, " ")
-end
-
--- Precompute the subtle flat-top hex wallpaper once at module load.
-local function build_bg_hex_grid_path()
-	local r = 22
-	local dx = r * 1.5
-	local dy = r * K * 2
-	local segs = {}
-	for col_i = -1, ceil(W / dx) + 1 do
-		local x = col_i * dx
-		local y_off = (col_i % 2 ~= 0) and (dy * 0.5) or 0
-		for row_i = -1, ceil(H / dy) + 1 do
-			local y = row_i * dy + y_off
-			local v = hex_vertices(x, y, r, 0)
-			segs[#segs + 1] = fmt(
-				"M%s %sL%s %sL%s %sL%s %s",
-				n1(v[1][1]), n1(v[1][2]),
-				n1(v[2][1]), n1(v[2][2]),
-				n1(v[3][1]), n1(v[3][2]),
-				n1(v[4][1]), n1(v[4][2])
-			)
+local GOLD, CYAN, CORAL, MINT = "#ffc66a", "#75dfef", "#ff8b75", "#87dfb2"
+local palette = { "#b89bff", "#72dfec", "#f79abb", "#ffba80", "#86d7ac", "#8fafff" }
+local fill = { "#252336", "#172a32", "#30212e", "#312520", "#192d28", "#1c2537" }
+local HEX = "M-50-86.6H50L100 0 50 86.6H-50L-100 0Z"
+local HALF = "M0-86.6H50L100 0 50 86.6H0"
+-- sbRepair follows these vertices with the worker just outside the seam.
+local CRACK = "M42-86L45-70 61-54 55-39 77-25 65-7 78 9 60 23 68 36 51 51 55 65 44 86"
+local defs = [[<defs>
+<radialGradient id="honey"><stop stop-color="#ffb832" stop-opacity=".52"/><stop offset="1" stop-color="#ffad39" stop-opacity="0"/></radialGradient>
+<radialGradient id="alert"><stop stop-color="#ff654f" stop-opacity=".58"/><stop offset="1" stop-color="#ff7f66" stop-opacity="0"/></radialGradient>
+<clipPath id="cell"><path d="]] .. HEX .. [["/></clipPath></defs>]]
+local function wax()
+	local out = {'<g clip-path="url(#cell)">'}
+	for i = -5, 5 do
+		for j = -4, 4 do
+			local color = ({"#544630","#4b422e","#3e392b","#443c2b"})[(i*i+j*3+i*j)%4+1]
+			out[#out+1] = fmt('<path transform="translate(%.1f %.1f) scale(.16)" fill="%s" d="%s"/>',
+				i*25.5, (j + (i%2)*.5)*29.44, color, HEX)
 		end
 	end
-	return '<path d="' .. tconcat(segs) .. '" fill="none" stroke="#abb2bf" stroke-opacity="0.065" stroke-width="0.9"/>'
+	return join(out) .. "</g>"
 end
+local WAX = wax()
 
-local BG_GRID_SVG = build_bg_hex_grid_path()
-
--- Partial completion perimeter along the 6 hex edges starting at -120 deg (top-left).
-local function svg_hex_progress(out, cx, cy, r, frac, col)
-	local p = clamp(frac or 0, 0, 1)
-	if p <= 0.005 then return end
-	local verts = hex_vertices(cx, cy, r, -120)
-	local edge_len = r
-	local rem = p * edge_len * 6
-	local pts = { n1(verts[1][1]) .. "," .. n1(verts[1][2]) }
-	for k = 1, 6 do
-		if rem <= 0 then break end
-		local a = verts[k]
-		local b = verts[(k % 6) + 1]
-		local t = min(1, rem / edge_len)
-		local ex = a[1] + (b[1] - a[1]) * t
-		local ey = a[2] + (b[2] - a[2]) * t
-		pts[#pts + 1] = n1(ex) .. "," .. n1(ey)
-		rem = rem - edge_len
-	end
-	out[#out + 1] = fmt(
-		'<polyline points="%s" fill="none" stroke="%s" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>',
-		tconcat(pts, " "), col
-	)
-end
-
--- Curved quadratic Bezier link with optional dashes, glow, arrowhead, or end dot.
-local function svg_curved_link(out, ax, ay, bx, by, pad_a, pad_b, bend, col, stroke_op, stroke_w, dashed, arrow, end_dot, glow)
-	local dx = bx - ax
-	local dy = by - ay
-	local dist = sqrt(dx * dx + dy * dy)
-	if dist < 4 then return end
-	local vx, vy = dx / dist, dy / dist
-	local x1 = ax + vx * pad_a
-	local y1 = ay + vy * pad_a
-	local x2 = bx - vx * pad_b
-	local y2 = by - vy * pad_b
-	local mx = (x1 + x2) * 0.5 - vy * bend
-	local my = (y1 + y2) * 0.5 + vx * bend
-
-	local hl = sqrt((x2 - mx) * (x2 - mx) + (y2 - my) * (y2 - my))
-	if hl < 0.01 then hl = 1 end
-	local tx, ty = (x2 - mx) / hl, (y2 - my) / hl
-
-	local ex = arrow and (x2 - tx * 7.5) or x2
-	local ey = arrow and (y2 - ty * 7.5) or y2
-	local d_attr = fmt("M%s %s Q%s %s %s %s", n1(x1), n1(y1), n1(mx), n1(my), n1(ex), n1(ey))
-
-	if glow then
-		out[#out + 1] = fmt(
-			'<path d="%s" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="%s" stroke-linecap="round"/>',
-			d_attr, col, n1((stroke_w or 2.4) * 2.4)
-		)
-	end
-
-	local dash_attr = dashed and ' stroke-dasharray="6.5 4.5"' or ""
-	local op_attr = (stroke_op and stroke_op < 0.99) and fmt(' stroke-opacity="%.2f"', stroke_op) or ""
-	out[#out + 1] = fmt(
-		'<path d="%s" fill="none" stroke="%s"%s stroke-width="%s" stroke-linecap="round"%s/>',
-		d_attr, col, op_attr, n1(stroke_w or 2.2), dash_attr
-	)
-
-	if arrow then
-		local base_x = x2 - tx * 9.5
-		local base_y = y2 - ty * 9.5
-		local p1x, p1y = base_x - ty * 4.5, base_y + tx * 4.5
-		local p2x, p2y = base_x + ty * 4.5, base_y - tx * 4.5
-		local fill_op = (stroke_op and stroke_op < 0.99) and fmt(' fill-opacity="%.2f"', stroke_op) or ""
-		out[#out + 1] = fmt(
-			'<polygon points="%s,%s %s,%s %s,%s" fill="%s"%s/>',
-			n1(x2), n1(y2), n1(p1x), n1(p1y), n1(p2x), n1(p2y), col, fill_op
-		)
-	end
-
-	if end_dot then
-		out[#out + 1] = fmt(
-			'<circle cx="%s" cy="%s" r="5.6" fill="%s" fill-opacity="0.24"/>',
-			n1(x2), n1(y2), col
-		)
-		out[#out + 1] = fmt(
-			'<circle cx="%s" cy="%s" r="3.1" fill="%s"/>',
-			n1(x2), n1(y2), col
-		)
-	end
-end
-
--- Clockwise from noon in the reference's 960 x 748 field. The native hit
--- regions in swarm-board.css use the same centers, independent of UI zoom.
-local RING = {
-	{ 480, 182, 234, 89 }, { 646, 278, 867, 222 }, { 646, 470, 879, 486 },
-	{ 480, 566, 726, 662 }, { 314, 470, 94, 525 }, { 314, 278, 81, 257 },
-}
-local HEX = hex_points_str(0, 0, 104, -120)
-
-local function lattice()
-	local grid, wax = {}, { '<g id="wax" clip-path="url(#inside)">' }
-	local tones = { "#694c2a", "#79592f", "#74532d", "#815e31" }
-	for col = -7, 7 do
-		for row = -5, 5 do
-			local x, y = col * 54, (row + (col % 2) * 0.5) * 36 * sqrt(3)
-			local fade = 1 - (x / 455) ^ 2 - (y / 354) ^ 2
-			if fade > 0 then
-				grid[#grid + 1] = fmt('<polygon points="%s" stroke-opacity="%.3f"/>',
-					hex_points_str(x + 480, y + 374, 35), fade * 0.09)
-			end
-			if abs(col) <= 4 and abs(row) <= 4 then
-				local tone = tones[(col * col + row * 3 + col * row) % 4 + 1]
-				wax[#wax + 1] = fmt('<polygon points="%s" fill="%s" stroke="#412e20" stroke-width="1.4"/>',
-					hex_points_str(col * 22.5, (row + (col % 2) * 0.5) * 15 * sqrt(3), 14.7), tone)
-			end
+local function grid()
+	local paths = {}
+	for x = -11, 11 do
+		for y = -7, 7 do
+			paths[#paths+1] = fmt("M%.1f %.1fl-18 31.18h-36l-18-31.18",560+x*54+36,380+(y+x%2*.5)*62.36)
 		end
 	end
-	return '<g fill="none" stroke="#b1b6c0" stroke-width="1.3">' .. tconcat(grid) .. '</g>',
-		'<clipPath id="inside"><polygon points="' .. HEX .. '"/></clipPath>' .. tconcat(wax) .. '</g>'
+	-- The wallpaper belongs to the viewport, not the camera's fit rectangle.
+	return [[<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="760" viewBox="0 0 1120 760" preserveAspectRatio="xMidYMid slice">
+<defs><radialGradient id="lattice" r="72%"><stop stop-color="#27303e" stop-opacity=".65"/>
+<stop offset=".67" stop-color="#242b38" stop-opacity=".55"/><stop offset="1" stop-color="#1d2330" stop-opacity=".28"/></radialGradient></defs>
+<rect width="1120" height="760" fill="var(--sb-field, #0b0d12)"/><path fill="none" stroke="url(#lattice)" stroke-width="1" d="]]..join(paths)..'"/></svg>'
 end
-local FIELD, WAX = lattice()
+M.wallpaper = grid()
+local function label(out, text, y, size, color, x, mono)
+	local escaped = text:gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;")
+	out[#out+1] = fmt('<text x="%d" y="%d" text-anchor="middle" font-family="%s" font-size="%d" font-weight="600" fill="%s">%s</text>',
+		x or 0, y, mono and "monospace" or "Geist", size, color or "#f4f5fa", escaped)
+end
 
 -- Integer silhouettes keep the same wing, crown and stripe rhythm as the
 -- small roster sprites. Each pair of wings pivots independently of the body.
@@ -237,292 +74,222 @@ local function sprite(out, b, queen, moving, pollen)
 	out[#out + 1] = "</g></g>"
 end
 
-local function flower(out, x, y, b)
-	out[#out + 1] = fmt('<g transform="translate(%d %d)"><g class="hv-bloom"><circle r="60" fill="url(#halo)"/>', x, y)
-	out[#out + 1] = fmt([[<path fill="#69966b" d="M-2 12h4v19h5v-5h14v6h-5v5H4v4h-5v-5h-12v-4h-5v-8h8v4h8z"/>
-<path fill="%s" d="M-5-22H5v4h9v4h5v8h3V6h-4v9h-6v4H5v4H-6v-4h-8v-4h-5V6h-3V-6h4v-9h5v-4h8z"/>
-<path fill="#fff" fill-opacity=".38" d="M-13-12h8v4h-8zm-19 8h3v3h-3zm55-16h3v3h-3z"/>
-<path fill="#ffba49" d="M-7-7H7V7H-7z"/><path fill="#fff2a7" d="M-5-5H5V0H-5z"/></g>]], bees.color(b.name))
-	if b.file then
-		-- Only the model's ASCII filename token enters markup.
-		out[#out + 1] = fmt('<text x="0" y="60" text-anchor="middle" font-family="monospace" font-size="14" fill="#b9b9c5">%.14s</text>', b.file)
+local function at(out, x, y, b, moving, queen)
+	out[#out+1] = fmt('<g transform="translate(%d %d)">',x,y)
+	sprite(out,b,queen,moving,false)
+	out[#out+1] = "</g>"
+end
+
+local function egg(out, x, y, scale)
+	out[#out+1] = fmt([[<g transform="translate(%d %d) scale(%.2f)"><g class="hv-egg">
+<circle r="65" fill="url(#honey)"/><path d="%s" fill="#ffbc4e" stroke="#ffe5a1" stroke-width="8" transform="scale(.31)"/>
+<path d="M-12-26l7 9-4 8 13 8-7 9 9 5-3 13" fill="none" stroke="#8e461b" stroke-width="3"/>
+<path d="M-22-3l10-17H7" fill="none" stroke="#fff3bf" stroke-width="3"/></g></g>]],x,y,scale,HEX)
+end
+
+local function treatment(out, repair, moving)
+	local step = repair.step
+	local helper = { name = repair.helper }
+	if step == 1 then
+		egg(out,-159,0,1)
+		label(out,"@"..repair.helper,56,12,GOLD,-159,true)
+	elseif step == 2 then
+		out[#out+1] = '<g class="hv-join">'
+		sprite(out,helper,false,moving,false)
+		out[#out+1] = [[</g><g class="hv-handshake"><path d="M-85-11Q-48-55-10-12" fill="none" stroke="#ffd26a" stroke-width="1.6"/>
+<g class="hv-share"><circle r="20" fill="url(#honey)"/><circle r="3" fill="#fff1a3"/><path d="M-10-4h4m-2-2v4m13-8h6m-3-3v6" stroke="#ffd161" stroke-width="1.5"/></g></g>]]
+	elseif step >= 3 then
+		out[#out+1] = '<g class="'..(step==3 and 'hv-solder' or 'hv-restored')..'"><path d="'..CRACK..'" fill="none" stroke="#ffbf48" stroke-width="5" stroke-linejoin="round" pathLength="260" stroke-dasharray="260 260"/><path d="'..CRACK..'" fill="none" stroke="#fff2aa" stroke-width="1.4" pathLength="260" stroke-dasharray="260 260"/></g>'
+		out[#out+1] = '<g class="'..(step==3 and 'hv-repair' or 'hv-land')..'"><circle r="34" fill="url(#honey)"/>'
+		sprite(out,helper,false,moving,false)
+		out[#out+1] = "</g>"
 	end
-	out[#out + 1] = "</g>"
 end
 
--- Rotate a normalized, curved flight onto the route then undo that basis
--- around the sprite. This keeps both the pixel art and its text upright.
-local function flight(out, b, x, y, tx, ty, returning)
-	local dx, dy = tx - x, ty - y
-	local deg = math.atan2(dy, dx) * 180 / PI
-	local scale = sqrt(dx * dx + dy * dy) / 200
-	out[#out + 1] = fmt('<g transform="translate(%.1f %.1f) rotate(%.2f) scale(%.4f 1)">', x, y, deg, scale)
-	if not returning then
-		out[#out + 1] = '<path d="M0 0Q96 -56 200 0" stroke="#ffcf71" stroke-opacity=".5" stroke-dasharray="2 6" stroke-width="2" fill="none"/>'
+local function build(out,c)
+	local pair = #c.bees==2
+	local path, length = pair and HALF or HEX, pair and 300 or 600
+	out[#out+1] = '<g class="hv-build">'
+	egg(out,-c.dx/2,-c.dy/2,.56)
+	for j,b in ipairs(c.bees) do
+		-- Mirror the entire second route, not the clock: bees follow
+		-- disjoint edges and the two traces meet at the bottom.
+		out[#out+1] = fmt('<g class="%s" transform="scale(%d 1)">',pair and "hv-half" or "hv-full",j==2 and -1 or 1)
+		out[#out+1] = fmt('<path d="%s" fill="none" stroke="#ffb342" stroke-width="9" stroke-opacity=".28" stroke-dasharray="%d %d"/><path d="%s" fill="none" stroke="#ffd475" stroke-width="5" stroke-dasharray="%d %d"/>',path,length,length,path,length,length)
+		out[#out+1] = '<g class="hv-tip"><circle r="32" fill="url(#honey)"/>'
+		sprite(out,b,false,true,false)
+		out[#out+1] = "</g></g>"
 	end
-	out[#out + 1] = fmt('<g class="%s"><g transform="scale(%.4f 1) rotate(%.2f) scale(%d 1)">',
-		returning and "hv-home" or "hv-flight", 1 / scale, -deg, dx > 0 and -1 or 1)
-	sprite(out, b, false, true, true)
-	out[#out + 1] = "</g></g></g>"
+	label(out,"Building",12,14,GOLD,0,true)
+	out[#out+1] = '</g><g class="hv-arrive">'
 end
 
-local HALO = '<radialGradient id="halo"><stop stop-color="#ffce77" stop-opacity=".26"/><stop offset="1" stop-color="#ffce77" stop-opacity="0"/></radialGradient>'
-local ROOT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 748" width="960" height="748">'
-local function route(id, pos, bx, b)
-	local out = { ROOT, '<defs>', HALO, '</defs><g fill="var(--sb-gold, #ffcb63)">' }
-	flower(out, pos[3], pos[4], b)
-	flight(out, b, pos[1] + bx, pos[2] + 9, pos[3], pos[4], false)
-	out[#out + 1] = "</g></svg>"
-	return { id = id, name = b.name, svg = tconcat(out) }
-end
-
-local function rim(out, cell, center)
-	local sealed = cell.kind == "done"
-	local retired = cell.kind == "retired"
-	local stroke = cell.selected and COL_EMBER or (cell.kind == "warn" and "#ff957d" or (retired and "#858e9c" or "#ffcb63"))
-	local width = center and 6 or 3
-	local fill = center and "#302433" or (retired and COL_RET or "#342f2c")
-	out[#out + 1] = fmt('<polygon points="%s" fill="%s"/>', HEX, fill)
+local function cell_svg(c, model)
+	local out = {'<svg xmlns="http://www.w3.org/2000/svg" width="440" height="400" viewBox="-220 -200 440 400">',defs,'<g fill="var(--sb-gold, #ffc66a)">'}
+	local queen, sealed, repair = c.is_queen, c.kind=="done", c.repair
+	local restored = repair and repair.step==4
+	local damaged = (repair and not restored) or (c.kind=="warn" and c.sub=="needs you")
+	local tone = queen and GOLD or palette[c.hue]
+	local edge = (sealed or restored) and MINT or damaged and CORAL or tone
+	local color = queen and "#2c2419" or damaged and "#432f31" or fill[c.hue]
+	local moving = model.moving
+	if queen or damaged or c.selected then
+		out[#out+1] = fmt('<circle r="165" fill="url(#%s)" opacity="%.2f"/>', damaged and "alert" or "honey",damaged and .95 or .4)
+	end
+	if model.mode=="mentions" then
+		out[#out+1] = fmt('<circle r="%d" fill="%s" stroke="%s" stroke-width="%d"/>',queen and 82 or 69,color,c.selected and GOLD or edge,c.selected and 4 or 2)
+		at(out,0,-14,c.bees[1],moving,queen)
+		label(out,c.title,23,14)
+		label(out,c.sub,43,12,edge)
+		return join(out).."</g></svg>"
+	end
+	out[#out+1] = fmt('<path d="%s" fill="%s" stroke="%s" stroke-width="%s"/>',HEX,color,edge,queen and "2.5" or "1.7")
 	if sealed then
-		out[#out + 1] = '<use href="#wax"/>'
-		if cell.fresh then
-			out[#out + 1] = '<g clip-path="url(#inside)"><rect class="hv-wax" x="-105" y="-91" width="210" height="182" fill="#342f2c"/></g>'
+		out[#out+1] = WAX
+		if c.fresh then out[#out+1] = '<path class="hv-wax" d="'..HEX..'" fill="'..color..'"/>' end
+	end
+	if sealed or restored or c.selected or (queen and model.phase==6) then
+		out[#out+1] = fmt('<path d="%s" fill="none" stroke="%s" transform="scale(.95)" stroke-width="3"/>',HEX,c.selected and GOLD or MINT)
+	elseif not queen and not c.building then
+		out[#out+1] = fmt('<path d="%s" fill="none" stroke="%s" transform="scale(.95)" stroke-width="3" stroke-dasharray="%d 600"/>',HEX,tone,math.max(78,c.prog*600))
+	end
+	if queen then
+		at(out,0,-21,c.bee,moving,true)
+		label(out,model.phase==6 and "Complete" or "Coordinator",32,17)
+		label(out,c.sub,55,13,GOLD,0,true)
+		if model.phase==6 then
+			for i=1,32 do
+				local angle,r = i*PI/16,108+((i*29)%76)
+				out[#out+1] = fmt('<g transform="translate(%.1f %.1f) scale(%.1f)"><path class="hv-spark%d" d="M-4 0H4M0-4V4" stroke="#ffce77" stroke-width="1.6"/></g>',
+					r*math.cos(angle),r*math.sin(angle),.4+i%4*.24,i%2)
+			end
 		end
+	else
+		local dx, dy = c.dx, c.dy
+		local angle = math.atan2(dy,dx)*180/PI
+		-- Keep the hinge on the shared edge while reversing only the glyph.
+		local chevron = c.fresh and "M3-5L-2 0 3 5" or "M-3-5L2 0 -3 5"
+		out[#out+1] = fmt('<g transform="rotate(%.1f) translate(-95 0)"><circle r="10" fill="#0b0d12"/><path d="%s" fill="none" stroke="%s" stroke-width="2.5"/></g>',angle,chevron,c.fresh and GOLD or edge)
+		if damaged then
+			out[#out+1] = '<path d="'..CRACK..'" stroke="#100e19" stroke-width="8" stroke-linejoin="round" fill="none"/><path d="'..CRACK..'M65-7l-12 5-9-9M60 23l12 4 8-9M61-54l11 6 10-10" stroke="#ff725a" stroke-width="3" fill="none"/>'
+		end
+		if c.building then build(out,c) end
+		label(out,c.short,-42,16,nil,(damaged or restored) and -12 or 0)
+		if sealed then
+			out[#out+1] = '<g class="'..(c.fresh and "hv-stamp" or "hv-rest")..'"><circle r="41" fill="url(#honey)"/><path d="'..HEX..'" transform="scale(.21)" fill="#ffc459" stroke="#ffe095" stroke-width="7"/><path d="M-10 0l7 7 14-15" stroke="#783e15" stroke-width="4" fill="none"/></g>'
+			if c.fresh then out[#out+1]='<g class="hv-arrive">' end
+			label(out,"Sealed",45,14,MINT)
+			if c.fresh then
+				out[#out+1]='</g><g class="hv-report">'
+				label(out,"Reporting",45,14,CYAN)
+				out[#out+1]="</g>"
+			end
+			if c.fresh and c.bees[1] then
+				out[#out+1] = fmt('<g transform="rotate(%.2f)"><g class="hv-report"><path d="M-18 0Q-90-45-177 0" fill="none" stroke="#ffcf71" stroke-dasharray="3 6" stroke-width="2"/><g class="hv-home"><g transform="rotate(%.2f)">',angle,-angle)
+				sprite(out,c.bees[1],false,true,true)
+				out[#out+1] = "</g></g></g></g>"
+			end
+		else
+			local status = repair and ({"Waiting","Sharing","Repairing","Restored"})[repair.step]
+				or damaged and "Needs you" or c.kind=="active" and "Working" or c.sub
+			if damaged and (not repair or repair.step==1) then
+				out[#out+1] = '<circle cx="-45" cy="-9" r="10" fill="#ffc568"/>'
+				label(out,"!",-4,15,"#372321",-45)
+			end
+			for j,b in ipairs(c.bees) do
+				local x = #c.bees == 1 and 0 or j*72-108
+				at(out,x,-6,b,b.active and moving)
+				local color = b.is_needs and CORAL or b.delivered and MINT or b.active and "#e6e8f4" or "#acb5c7"
+				label(out,b.label,31,#c.bees>1 and 10 or 11,color,x-((damaged or restored) and 9 or 0),true)
+				if b.delivered then
+					out[#out+1] = fmt('<path transform="translate(%d 0)" d="M-5 0l4 4 7-8" stroke="%s" stroke-width="2" fill="none"/>',x+23,MINT)
+				end
+			end
+			label(out,status,56,14,restored and MINT or (damaged or c.kind=="warn") and CORAL or CYAN,(damaged or restored) and -16 or 0)
+			if repair then treatment(out,repair,moving) end
+		end
+		if c.building then out[#out+1] = "</g>" end
 	end
-	local trace = cell.building and 'class="hv-build" stroke-dasharray="625 625"' or ""
-	out[#out + 1] = fmt('<polygon %s points="%s" fill="none" stroke="%s" stroke-opacity=".18" stroke-width="%d" stroke-linejoin="round"/>', trace, HEX, stroke, width + 6)
-	out[#out + 1] = fmt('<polygon %s points="%s" fill="none" stroke="%s" stroke-width="%d" stroke-linejoin="round"%s/>',
-		trace, HEX, stroke, width, retired and ' stroke-dasharray="7 5"' or "")
-	if center or sealed or cell.selected then
-		out[#out + 1] = fmt('<polygon points="%s" fill="none" stroke="#fff1b1" stroke-linejoin="round" stroke-width="%d" %s/>',
-			center and HEX or hex_points_str(0, 0, 97), center and 2 or 4,
-			center and (cell.building and trace or 'stroke-dasharray="26 13"') or "")
-	end
-	if cell.building then
-		out[#out + 1] = '<g class="hv-tip"><circle r="35" fill="url(#halo)"/><circle r="4" fill="#fff1ac"/><path d="M-11 3h3v3h-3zm13-17h3v3H2zm7 20h2v2H9z" fill="#ffc154"/>'
-		if not center and cell.bees[1] then sprite(out, cell.bees[1], false, false, false) end
-		out[#out + 1] = "</g>"
-	end
-	if center or (cell.prog > 0 and not sealed) then
-		svg_hex_progress(out, 0, 0, 97, cell.prog, "#a8db76")
-	end
+	return join(out).."</g></svg>"
 end
 
-local function render_hive(model)
-	local out = { ROOT, '<defs>', HALO, WAX, '</defs><rect width="960" height="748" fill="var(--sb-field, #20262e)"/>', FIELD }
-	local slots, flights, routes = {}, {}, {}
-	local c = model.center
-	c.building = model.phase == 1
-	out[#out + 1] = '<g transform="translate(480 374)">'
-	rim(out, c, true)
-	out[#out + 1] = '<g transform="translate(0 -19)">'
-	sprite(out, c.bee, true, model.moving and model.phase < 6, false)
-	out[#out + 1] = "</g></g>"
-	slots[1] = { slot_class = "hv-slot-c", id = c.id, title = c.title, sub = c.sub, sub_tone = c.sub_tone, is_queen = true, bees = { c.bee } }
-	local count = 0
-	for _, cell in ipairs(model.cells) do
-		if cell.kind == "done" then count = count + #cell.bees end
-	end
-	local returned = 0
-	for i, cell in ipairs(model.cells) do
-		local pos = RING[i]
-		local x, y = pos[1], pos[2]
-		out[#out + 1] = fmt('<g transform="translate(%d %d)">', x, y)
-		rim(out, cell, false)
-		local home = model.phase >= 5 and cell.kind == "done"
-		if home then
-			out[#out + 1] = [[<g class="hv-stamp"><polygon points="-27,0 -14,-24 14,-24 27,0 14,24 -14,24" fill="#ffbe43" stroke="#ffe19a" stroke-width="3"/>
-<path d="M-11 0l8 8 15-17" stroke="#80461c" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" fill="none"/></g>]]
+-- Doubled axial coordinates: (q, 2r+q). One edge is always 190.5 units.
+local dirs = {{-1,-1},{1,-1},{0,2},{-1,1},{1,1},{0,-2}}
+local function place(c, parent, occupied, order)
+	for _,i in ipairs(order) do
+		local d = dirs[i]
+		local q, v = parent.q+d[1],parent.v+d[2]
+		if math.abs(q)<=6 and math.abs(v)<=10 and not occupied[q*32+v] then
+			c.q,c.v,c.dx,c.dy = q,v,d[1]*165,d[2]*95
+			occupied[q*32+v] = true
+			return true
 		end
-		-- Launch from the outer dock so the flight doesn't cross a coworker.
-		local outer = pos[3] > x and #cell.bees or 1
-		local pilot = cell.bees[outer] and cell.bees[outer].active and outer or 3 - outer
-		if cell.building then pilot = 1 end
-		for j, b in ipairs(cell.bees) do
-			local bx = #cell.bees == 2 and (j * 80 - 120) or 0
-			if home then
-				local angle = (-105 + 360 * returned / count) * PI / 180
-				local tx, ty = 480 + 107 * cos(angle), 374 + 107 * sin(angle)
-				returned = returned + 1
-				if model.phase == 5 then
-					flight(flights, b, x + bx, y + 9, tx, ty, true)
-				else
-					flights[#flights + 1] = fmt('<g transform="translate(%.1f %.1f)">', tx, ty)
-					sprite(flights, b, false, false, false)
-					flights[#flights + 1] = "</g>"
-				end
-			elseif b.active and j == pilot then
-				out[#out + 1] = fmt('<polygon points="%s" fill="none" stroke="%s" stroke-width="1.5"/><circle cx="%d" cy="9" r="3" fill="%s"/>',
-					hex_points_str(bx, 9, 13), bees.color(b.name), bx, bees.color(b.name))
-				local layer = route(i, pos, bx, b)
-				layer.building = cell.building
-				routes[#routes + 1] = layer
+	end
+	return false
+end
+
+local order = {1,2,3,4,5,6}
+local function layout(model)
+	local center = model.center
+	center.q,center.v,center.is_queen,center.bees = 0,0,true,{center.bee}
+	local slots, by_id, occupied = {center}, {}, {[0]=true}
+	local pending = model.cells
+	if model.mode=="mentions" then
+		pending = {}
+		center.title="@coordinator"
+		for i,b in ipairs(model.mentions_nodes) do
+			pending[i]={id=b.name,title="@"..b.name,sub=b.count..(b.count==1 and " link" or " links"),bees={b},hue=(i-1)%6+1,selected=b.selected}
+		end
+	end
+	for _,c in ipairs(pending) do
+		local parent = by_id[c.parent] or center
+		local prefer = order
+		if parent~=center then
+			-- On the next tier, grow back toward the horizontal axis first.
+			if parent.q<0 then
+				prefer = parent.v < -1 and {4,1,3,6,2,5} or {1,4,6,3,2,5}
+			elseif parent.q>0 then
+				prefer = parent.v < -1 and {5,2,3,6,1,4} or {2,5,6,3,1,4}
 			else
-				out[#out + 1] = fmt('<g transform="translate(%d 9)">', bx)
-				sprite(out, b, false, b.active, b.delivered and cell.kind ~= "done")
-				out[#out + 1] = "</g>"
+				prefer = {5,4,3,1,2,6}
 			end
 		end
-		out[#out + 1] = "</g>"
-		cell.slot_class = "hv-slot-" .. tostring(i)
-		cell.sub_tone = cell.kind == "done" and "ok" or (cell.kind == "active" or cell.kind == "warn") and "warn" or "muted"
-		slots[#slots + 1] = cell
+		if not place(c,parent,occupied,prefer) then
+			-- Flat plans beyond the first six fan out on the nearest free edge.
+			for _,p in ipairs(slots) do
+				if place(c,p,occupied,order) then break end
+			end
+		end
+		if c.q then
+			by_id[c.id]=c
+			table.insert(slots,c)
+		end
 	end
-	out[#out + 1] = tconcat(flights)
-	out[#out + 1] = "</svg>"
-	return { svg = tconcat(out), mime = "image/svg+xml", width = 960, height = 748, slots = slots, flights = routes }
+	return slots
 end
 
--- Fixed 8-point orbit coordinates for Mentions mode (matches `.hv-ment-*`).
-local MENT_RX = 166
-local MENT_RY = 132
-local MENT_ANGLES = { -150, -105, -60, -15, 30, 75, 120, 165 }
-
-local function ment_xy(idx)
-	local rad = MENT_ANGLES[idx] * PI / 180
-	return OX + cos(rad) * MENT_RX, OY + sin(rad) * MENT_RY
-end
-
--- Generates crisp theme-aware SVG for either "hive" or "mentions" mode and returns
--- { svg, mime, slots, width, height }.
 function M.render(model)
-	if model.mode == "hive" then return render_hive(model) end
-	-- Include `var(--sb-canvas, #282c34)` so tern-surface's Plates::follows_theme
-	-- returns true and mounts the SVG synchronously with zero worker measurement.
-	local out = {
-		fmt('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d">', W, H, DISPLAY_W, DISPLAY_H),
-		fmt('<rect x="0" y="0" width="%d" height="%d" rx="10" fill="var(--sb-canvas, #282c34)"/>', W, H),
-		BG_GRID_SVG,
-	}
-
-	local slots = {}
-	do
-		-- Mentions graph mode: Coordinator at center + up to 8 members evenly spread around orbit.
-		local MENT_DISTRIB = {
-			[1] = { 1 },
-			[2] = { 1, 5 },
-			[3] = { 1, 3, 6 },
-			[4] = { 1, 3, 5, 7 },
-			[5] = { 1, 2, 4, 6, 8 },
-			[6] = { 1, 2, 3, 5, 6, 7 },
-			[7] = { 1, 2, 3, 4, 5, 6, 7 },
-			[8] = { 1, 2, 3, 4, 5, 6, 7, 8 },
-		}
-		local pos = {}
-		pos["coordinator"] = { x = OX, y = OY, r = 42 }
-
-		-- Subtle orbit guide ring
-		out[#out + 1] = fmt(
-			'<circle cx="%d" cy="%d" r="148" fill="none" stroke="#abb2bf" stroke-opacity="0.09" stroke-width="1" stroke-dasharray="4 6"/>',
-			OX, OY
-		)
-
-		local ring = model.mentions_nodes or {}
-		local n_ring = min(#ring, 8)
-		local slot_indices = MENT_DISTRIB[n_ring] or {}
-		for i = 1, n_ring do
-			local node = ring[i]
-			local si = slot_indices[i] or i
-			local x, y = ment_xy(si)
-			pos[node.name] = { x = x, y = y, r = 29, slot_idx = si }
-		end
-
-		-- Edges first (behind circles)
-		for idx, edge in ipairs(model.mentions_edges or {}) do
-			local a = pos[edge.from_name]
-			local b = pos[edge.to_name]
-			if a and b and edge.from_name ~= edge.to_name then
-				local bend = (idx % 2 == 0) and -16 or 16
-				if edge.kind == "wait" then
-					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, -18, COL_WARN, 0.95, 2.3, true, true, false, false)
-				elseif edge.kind == "beam" then
-					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, COL_EMBER, 0.98, 2.6, false, false, true, true)
-				else
-					local w = min(3.0, 1.3 + (edge.weight or 1) * 0.35)
-					svg_curved_link(out, a.x, a.y, b.x, b.y, a.r + 3, b.r + 4, bend, COL_BLUE, 0.76, w, false, true, false, false)
-				end
+	local slots = layout(model)
+	local background = {'<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="760" viewBox="0 0 1120 760"><g fill="var(--sb-field, #0b0d12)">'}
+	local pos = {}
+	for i,c in ipairs(slots) do
+		pos[c.is_queen and "coordinator" or c.id] = c
+		c.slot_class = (model.mode=="mentions" and "hv-ment-" or "hv-slot-")..(i==1 and "c" or tostring(i-1))
+		c.svg = cell_svg(c,model)
+	end
+	if model.mode=="mentions" then
+		for _,e in ipairs(model.mentions_edges) do
+			local a,b = pos[e.from_name],pos[e.to_name]
+			if a and b then
+				local x,y = 560+a.q*165,380+a.v*95
+				local dx,dy = (b.q-a.q)*165,(b.v-a.v)*95
+				local len = math.sqrt(dx*dx+dy*dy)
+				local color = e.kind=="wait" and CORAL or e.kind=="beam" and GOLD or "#7884b5"
+				background[#background+1] = fmt('<g transform="translate(%d %d) rotate(%.1f)"><path d="M0 0Q%d-30 %d 0" stroke="%s" stroke-width="%.1f" fill="none"/><path d="M%d-24l9 6-10 4" fill="%s"/></g>',x,y,math.atan2(dy,dx)*180/PI,len/2,len,color,math.min(4,1+e.weight*.6),len-(b.is_queen and 96 or 84),color)
 			end
-		end
-
-		-- Center queen circle
-		local c = model.center
-		if c.selected then
-			out[#out + 1] = fmt(
-				'<circle cx="%d" cy="%d" r="45" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="5"/>',
-				OX, OY, COL_EMBER
-			)
-		end
-		out[#out + 1] = fmt(
-			'<circle cx="%d" cy="%d" r="42" fill="%s" stroke="%s" stroke-opacity="%s" stroke-width="%s"/>',
-			OX, OY, COL_QUEEN, COL_EMBER, c.selected and "1.0" or "0.35", c.selected and "2.4" or "1.6"
-		)
-		slots[#slots + 1] = {
-			slot_class = "hv-ment-c",
-			id = "coordinator",
-			title = "@coordinator",
-			sub = c.sub,
-			sub_tone = c.sub_tone,
-			is_queen = true,
-			is_selected = c.selected == true,
-			is_mentions = true,
-			bees = { c.bee },
-			overflow = 0,
-		}
-
-		-- Ring member circles
-		for i = 1, n_ring do
-			local node = ring[i]
-			local p = pos[node.name]
-			local fill = node.is_needs and COL_WARN_FILL
-				or (node.art_state == "killed" and COL_RET)
-				or (node.art_state == "working" and COL_CYAN_FILL)
-				or COL_CELL
-			local rim = node.selected and COL_EMBER
-				or (node.is_needs and COL_WARN)
-				or (node.art_state == "working" and COL_CYAN)
-				or COL_BORDER
-			local rim_op = node.selected and "1.0"
-				or (node.is_needs and "0.90")
-				or (node.art_state == "working" and "0.60")
-				or "0.85"
-			if node.selected then
-				out[#out + 1] = fmt(
-					'<circle cx="%s" cy="%s" r="32" fill="none" stroke="%s" stroke-opacity="0.22" stroke-width="5"/>',
-					n1(p.x), n1(p.y), COL_EMBER
-				)
-			end
-			out[#out + 1] = fmt(
-				'<circle cx="%s" cy="%s" r="29" fill="%s" stroke="%s" stroke-opacity="%s" stroke-width="%s"/>',
-				n1(p.x), n1(p.y), fill, rim, rim_op, node.selected and "2.4" or "1.5"
-			)
-			slots[#slots + 1] = {
-				slot_class = "hv-ment-" .. tostring((p.slot_idx or i) - 1),
-				id = node.name,
-				title = "@" .. node.name,
-				sub = node.count and (tostring(node.count) .. "×") or "",
-				sub_tone = node.is_needs and "warn" or "muted",
-				is_queen = false,
-				is_selected = node.selected == true,
-				is_mentions = true,
-				bees = { {
-					name = node.name,
-					art_state = node.art_state,
-					is_needs = node.is_needs,
-					label = "@" .. node.name,
-				} },
-				overflow = 0,
-			}
 		end
 	end
-
-	out[#out + 1] = "</svg>"
-	return {
-		svg = tconcat(out),
-		mime = "image/svg+xml",
-		width = DISPLAY_W,
-		height = DISPLAY_H,
-		slots = slots,
-	}
+	return {slots=slots, grid=join(background).."</g></svg>"}
 end
 
 return M

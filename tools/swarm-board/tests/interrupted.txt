@@ -5,13 +5,20 @@ plugins fixtures
 wait 250
 plugins run plugin.swarm-board.open
 plugins expect "1/2 stopped"
-plugins expect "1/2 done · 2 agents · 1/1 cell"
+plugins expect "1/2 done"
+plugins expect "3 agents"
+plugins expect "Roster  3"
+hover ".hv-slot-1.warn"
 click ".sb-tr-group .sb-btn"
 plugins expect "Replay #101"
-plugins expect "0/2 done · 1 agent · 1/1 cell"
+plugins expect "0/2 done"
+plugins expect "2 agents"
+plugins expect "1/1 cell"
 key ArrowRight
 plugins expect "Replay #104"
-plugins expect "1/2 done · 1 agent · 1/1 cell"
+plugins expect "1/2 done"
+plugins expect "2 agents"
+plugins expect "1/1 cell"
 key ArrowRight
 plugins expect "1/2 stopped"
 key ArrowLeft

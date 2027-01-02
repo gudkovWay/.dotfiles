@@ -1,0 +1,17 @@
+{
+  "goal": "Audit desktop and mobile architecture",
+  "tasks": {
+    "storage": "Review storage",
+    "network": "Review network",
+    "cli": "Review cli",
+    "window": "Review window",
+    "audio": "Review audio",
+    "docs": "Review docs",
+    "layout": "Review layout",
+    "sync": "Review sync",
+    "mobile": "Review mobile",
+    "plugins": "Review plugins",
+    "tests": "Review tests",
+    "build": "Review build"
+  }
+}

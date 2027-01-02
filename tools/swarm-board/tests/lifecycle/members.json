@@ -1,0 +1,95 @@
+{
+  "title": "Tern Fork Wave 1",
+  "members": {
+    "coordinator": {
+      "role": "coordinator",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "fork": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "apk": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "upstream": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "test-safety": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "packages": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "policy": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "updater": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "docs": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "signing": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "chrome": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "runtime": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "build": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "ui": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    },
+    "repair": {
+      "role": "worker",
+      "phase": "RUNNING",
+      "wake_mode": "waiting",
+      "last_read_seq": 30
+    }
+  }
+}
